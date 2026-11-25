@@ -113,6 +113,7 @@ public:
   virtual uint32_t get_tail_block_num() const override;
   virtual bool is_at_live_sync() override;
   virtual graphene::net::pending_transaction_pool_size get_pending_transaction_pool_size() const override;
+  virtual uint32_t get_maximum_transaction_size() const override;
   virtual void set_transaction_release_callback( graphene::net::transaction_release_callback release ) override;
   virtual uint32_t estimate_last_known_fork_from_git_revision_timestamp( uint32_t ) const override;
   virtual void error_encountered( const std::string& message, const fc::oexception& error ) override;
@@ -405,6 +406,13 @@ graphene::net::pending_transaction_pool_size p2p_plugin_impl::get_pending_transa
     : graphene::net::default_transaction_fetch_gate_threshold( chain.get_published_relay_limit(), chain.get_max_mempool_size(),
                                                                chain.get_published_maximum_block_size() );
   return { chain.get_published_pending_transactions_size(), threshold };
+}
+
+uint32_t p2p_plugin_impl::get_maximum_transaction_size() const
+{
+  // the limit database::process_non_fast_confirm_transaction() applies
+  const uint32_t maximum_block_size = chain.get_published_maximum_block_size();
+  return maximum_block_size > 256 ? maximum_block_size - 256 : 0;
 }
 
 // Runs on the p2p thread as a long-lived task while any seed string from the configuration is

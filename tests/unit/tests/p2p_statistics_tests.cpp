@@ -31,6 +31,7 @@ using graphene::net::is_relay_sample;
 using graphene::net::is_transaction_fetching_gated;
 using graphene::net::item_id;
 using graphene::net::message_hash_type;
+using graphene::net::next_fetch_pass;
 using graphene::net::p2p_statistics;
 using graphene::net::pending_transaction_pool_size;
 using graphene::net::transaction_fetch_gate;
@@ -66,6 +67,7 @@ struct fetching_peer
 {
   fetch_candidate_queue candidates;
   size_t requested = 0;
+  uint64_t accepted = 0; ///< the rank of its turns, as the node ranks them by the deliveries the chain accepted
 };
 
 /// One pass of choosing transactions to request from @p peers (in connection order) as the node's fetch loop
@@ -93,7 +95,7 @@ std::vector<message_hash_type> fetch_pass( std::vector<fetching_peer>& peers, fe
   }
   std::vector<bool> done( listed.size(), false );
   std::vector<size_t> taken( listed.size(), 0 );
-  order.take_turns( listed.size(), [&]( size_t turn )
+  order.take_turns( listed.size(), [&]( size_t turn ) { return listed[ turn ]->accepted; }, [&]( size_t turn )
   {
     if( done[ turn ] )
       return false;
@@ -595,6 +597,40 @@ BOOST_AUTO_TEST_CASE( a_closed_gate_requests_its_minimum_per_pass_from_the_peers
   BOOST_CHECK( !wanted.count( fast_confirm ) );
 }
 
+/// The turns of each round go to the peers by rank first (the node ranks them by how many of their deliveries the
+/// chain accepted), then in rotation: a minimum smaller than the listed peers goes to the ranked ones before any other
+BOOST_AUTO_TEST_CASE( turns_go_by_rank_before_rotation )
+{
+  const pending_transaction_pool_size over{ 40000, 30000 };
+  std::vector<fetching_peer> peers( 5 );
+  peers[ 3 ].accepted = 5;
+  peers[ 1 ].accepted = 1;
+  std::set<message_hash_type> wanted;
+  uint32_t next_transaction = 0;
+  for( fetching_peer& peer : peers )
+    for( int j = 0; j < 5; ++j )
+    {
+      const item_id item = transaction( next_transaction++ );
+      peer.candidates.push( item, queued_at, fc::time_point() );
+      wanted.insert( item.item_hash );
+    }
+
+  fetch_turn_order order;
+  std::vector<std::vector<size_t>> requested_after_pass;
+  for( int pass = 0; pass < 3; ++pass )
+  {
+    transaction_fetch_gate gate( over, 0, 3 );
+    fetch_pass( peers, order, gate, wanted, 200 );
+    std::vector<size_t> requested;
+    for( const fetching_peer& peer : peers )
+      requested.push_back( peer.requested );
+    requested_after_pass.push_back( requested );
+  }
+  // peer 3, peer 1, then the unranked ones in rotation: peer 0, then (after peer 0, the last taker) peer 2, peer 4
+  const std::vector<std::vector<size_t>> expected{ { 1, 1, 0, 1, 0 }, { 1, 2, 1, 2, 0 }, { 1, 3, 1, 3, 1 } };
+  BOOST_CHECK( requested_after_pass == expected );
+}
+
 /// An empty pool doesn't stop fetching however many bytes are estimated to be on their way: with more estimated
 /// in flight than the threshold, as many busy peers at the initial transaction size estimate make it, each pass
 /// still requests its minimum, and only that
@@ -705,13 +741,20 @@ BOOST_AUTO_TEST_CASE( the_minimum_is_given_once_per_interval )
     BOOST_CHECK( schedule.record_pass( gate, pass_start ) == start + interval );
   }
 
-  // due again; an open gate with headroom requests nothing of its minimum, so the next pass is still due
+  // due again; an open gate with headroom requests nothing of its minimum, so the next pass is still due, at once
   const fc::time_point due = start + interval;
   BOOST_CHECK_EQUAL( schedule.minimum_for_pass( due ), minimum );
   transaction_fetch_gate open( under, 0, schedule.minimum_for_pass( due ) );
   open.record_request( 200 );
-  BOOST_CHECK( schedule.record_pass( open, due ) == due + interval );
+  BOOST_CHECK( schedule.record_pass( open, due ) == due );
   BOOST_CHECK_EQUAL( schedule.minimum_for_pass( due + fc::milliseconds( 5 ) ), minimum );
+
+  // a closed gate that was due and found nothing to request leaves it due as well, so the loop waits no interval
+  const fc::time_point idle = due + fc::milliseconds( 5 );
+  transaction_fetch_gate nothing_to_fetch( over, 0, schedule.minimum_for_pass( idle ) );
+  BOOST_CHECK( schedule.record_pass( nothing_to_fetch, idle ) <= idle );
+  BOOST_CHECK( next_fetch_pass( nothing_to_fetch, idle, fc::milliseconds( 5 ), fc::time_point::maximum(),
+                                schedule.record_pass( nothing_to_fetch, idle ) ).minimum_interval == fc::milliseconds( 5 ) );
 }
 
 /// While the gate withholds transactions the expiry warning comes at most once per interval, with the sum since the

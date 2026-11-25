@@ -47,9 +47,11 @@
 #include <boost/multi_index/sequenced_index.hpp>
 #include <boost/multi_index/tag.hpp>
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -156,6 +158,10 @@ namespace graphene { namespace net {
    * it can't tell apart before fetching them, such as fast-confirms, keep flowing however full the pool is, and the
    * bytes estimated to be on their way can't hold an empty pool at no fetching at all.  fetch_minimum_schedule says
    * which passes get a minimum.
+   *
+   * One peer's share of the headroom is bounded too (peer_share()): within the headroom a peer is asked for another
+   * transaction only while the bytes expected of what is outstanding with it are below that share, so a few peers
+   * can't hold all of it.
    */
   class transaction_fetch_gate
   {
@@ -202,6 +208,14 @@ namespace graphene { namespace net {
     /// Counts a transaction of @p expected_bytes requested in this pass against the headroom and the minimum
     void record_request(uint64_t expected_bytes);
 
+    /**
+     * The bytes of transactions expected to be outstanding with one peer below which it may be asked for another
+     * transaction within the headroom: GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER of the threshold,
+     * at least 1, so a peer with nothing outstanding can always take one; no limit (the maximum) when the gate is
+     * disabled.  The minimum is not bounded by it.
+     */
+    uint64_t peer_share() const { return _peer_share; }
+
     bool closed() const { return _closed; }
     /// whether the closed gate withheld any transactions in this pass
     bool held_back() const { return _held_back; }
@@ -217,6 +231,7 @@ namespace graphene { namespace net {
 
     bool _closed;
     uint64_t _headroom; ///< no limit (the maximum) when the gate is disabled
+    uint64_t _peer_share;
     size_t _minimum;
     size_t _requested = 0;
     bool _held_back = false;
@@ -244,9 +259,10 @@ namespace graphene { namespace net {
 
     /**
      * Records the pass that began at @p pass_start with @p gate, and returns when the next pass whose gate gets a
-     * minimum is due: @p interval after this pass if it was due one (whether it requested any or not, so a gate
-     * that withholds is checked again no sooner than that), otherwise @p interval after the last pass that
-     * requested some.
+     * minimum is due: @p interval after the last pass that requested some of its minimum.  A pass that was due one
+     * and requested none leaves the next pass due at once, so a transaction advertised to an idle gated node right
+     * after it waits for no interval.  A gate that withholds has requested its minimum, so it is checked again no
+     * sooner than an interval later.
      */
     fc::time_point record_pass(const transaction_fetch_gate& gate, fc::time_point pass_start);
 
@@ -425,6 +441,10 @@ namespace graphene { namespace net {
          /** returns the size of the pending transaction pool. Called from the p2p thread often, so it must not block:
           * it returns the size as last published by the client, never a size from the middle of applying a block */
          virtual pending_transaction_pool_size get_pending_transaction_pool_size() const = 0;
+
+         /** returns the size of the largest transaction the chain accepts now (the voted maximum block size less 256), 0
+          * while it is not known. Called from the p2p thread, so it must not block */
+         virtual uint32_t get_maximum_transaction_size() const = 0;
 
          /** called once the delegate is set, with the function through which the client releases the transactions it
           * held (transaction_release_callback) */
@@ -1002,8 +1022,9 @@ namespace graphene { namespace net {
    * start with the first listed peer after the one that took the last transaction of an earlier pass, wrapping
    * round.  So when the headroom (transaction_fetch_gate) is worth only a few transactions per pass it reaches
    * every peer with candidates over successive passes, instead of always the first ones in connection order.
-   * Peers are identified by address only; a peer that disconnected is never visited, and the turns then start
-   * with the first listed peer.
+   * Each round goes by rank first (see take_turns()), so the peers whose deliveries the chain accepted are not
+   * outnumbered by others that only advertise.  Peers are identified by address only; a peer that disconnected is
+   * never visited, and the turns then start with the first listed peer.
    */
   class fetch_turn_order
   {
@@ -1021,21 +1042,31 @@ namespace graphene { namespace net {
 
     /**
      * Runs the turns of the @p listed peers: @p take_turn (called as `bool(size_t)` with the index of a listed
-     * peer) lets that peer take one item and returns whether it took one.  Ends the pass's listing.
+     * peer) lets that peer take one item and returns whether it took one.  In each round the peers of a higher
+     * @p rank (called once per listed peer as `uint64_t(size_t)`) take their turns before those of a lower one, and
+     * peers of one rank in the rotation described above.  Ends the pass's listing.
      */
-    template<typename TakeTurn>
-    void take_turns(size_t listed, TakeTurn&& take_turn)
+    template<typename Rank, typename TakeTurn>
+    void take_turns(size_t listed, Rank&& rank, TakeTurn&& take_turn)
     {
       if (_after_taker)
         _first_turn = listed;
       const size_t first = listed > 0 ? _first_turn % listed : 0;
       _first_turn = 0;
       _after_taker = false;
+      std::vector<uint64_t> ranks(listed);
+      std::vector<size_t> turns(listed);
+      for (size_t turn = 0; turn < listed; ++turn)
+      {
+        ranks[turn] = rank(turn);
+        turns[turn] = (first + turn) % listed;
+      }
+      std::stable_sort(turns.begin(), turns.end(), [&](size_t a, size_t b) { return ranks[a] > ranks[b]; });
       for (bool item_taken = true; item_taken;)
       {
         item_taken = false;
-        for (size_t turn = 0; turn < listed; ++turn)
-          item_taken |= take_turn((first + turn) % listed);
+        for (size_t turn : turns)
+          item_taken |= take_turn(turn);
       }
     }
 
@@ -1049,8 +1080,8 @@ namespace graphene { namespace net {
   };
 
   /**
-   * A peer's recent mean transaction size, from the transactions it sent us, and how many transactions one
-   * request may ask it for so the expected reply stays within GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH.
+   * A peer's recent mean transaction size, from the transactions it sent us that the chain accepted, and how many
+   * transactions one request may ask it for so the expected reply stays within GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH.
    * Until the peer sends a transaction its mean is taken to be GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE, a
    * starting guess, so a first request can bring back more than that limit if the peer's transactions are larger.
    * A transaction larger than the mean moves it a quarter of the way, a smaller one a sixteenth, so a burst of
@@ -1061,7 +1092,9 @@ namespace graphene { namespace net {
   public:
     transaction_size_estimate();
 
-    void record(size_t transaction_size);
+    /// Records a transaction of @p transaction_size bytes, counted as at most @p largest_transaction_size (the largest
+    /// the chain accepts), so the mean never exceeds it
+    void record(size_t transaction_size, size_t largest_transaction_size = std::numeric_limits<size_t>::max());
     size_t mean() const { return _mean; }
     /// whether record() was called: until then mean() is only the initial assumption
     bool recorded() const { return _recorded; }
@@ -1691,11 +1724,12 @@ namespace graphene { namespace net {
 
   /**
    * How many transactions a fetch pass may ask a peer for: the room in its window (@p window_room,
-   * transaction_size_estimate::transactions_to_request()), or none while the peer's transaction fetching is
-   * inhibited (it said it was busy, or it withheld an item) or @p in_flight transactions received from peers wait for
-   * validation, at least @p in_flight_cap of them (node_configuration::maximum_transactions_in_flight, 0 for no cap).
-   * At the cap only the replies already requested still arrive, so the cap bounds the transactions waiting for
-   * validation by itself and the peers' windows, and never stops a peer's blocks
+   * transaction_size_estimate::transactions_to_request()), but no more than the room below @p in_flight_cap
+   * (node_configuration::maximum_transactions_in_flight, 0 for no cap) left by the @p in_flight transactions counted
+   * against it, and none while the peer's transaction fetching is inhibited (it said it was busy, or it withheld an
+   * item).  The fetch pass counts against the cap the transactions waiting for validation, those requested and not
+   * yet received and those it requested before this peer's turn, so the transactions waiting for validation never
+   * exceed the cap; it never stops a peer's blocks
    */
   size_t transaction_fetch_window(bool inhibited, uint32_t in_flight, uint32_t in_flight_cap, size_t window_room);
 

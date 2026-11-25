@@ -106,9 +106,11 @@ serialization) and the buffer.
 
 `maximum_transactions_in_flight` (default 10,000) is a safety cap on the transactions received from peers and not
 yet validated. A transaction we asked for is always submitted for validation at once, so the peer's read loop never
-waits and its blocks are read as they arrive. At the cap the fetch passes request no more transactions
-(`transaction_fetch_window()`) until validation results bring the count back under it; only replies already
-requested still arrive, so the count exceeds the cap by at most what the peers' windows held. Normally the fetch
+waits and its blocks are read as they arrive. A fetch pass counts against the cap the transactions waiting for
+validation, those requested and not received yet, and those it requests itself: each peer's window is at most the room
+left (`transaction_fetch_window()`), and the pass stops requesting transactions once the room is used up, so the
+count never exceeds the cap however many peers there are. A validation result after a pass that used up the room
+wakes the next one. Normally the fetch
 gate's headroom (which counts the bytes being validated) keeps the count far below the cap; the cap matters when the
 gate is disabled (`p2p-transaction-fetch-gate-threshold` 0) or validation stops while the gated minimum keeps fetching. The statistics
 report counts the times the cap was reached and for how long (`handoff.limit_waits`, `handoff.limit_wait_us`).
@@ -140,6 +142,29 @@ reapply of pending drops the postponed transactions beyond it, so a gate above i
 than that between two blocks), but at least one block above the relay limit. With `max-mempool-size` 0 there is no gate by
 default, and the node logs so at startup. `p2p-transaction-fetch-gate-threshold` sets a fixed threshold instead, 0
 disabling the gate. The statistics report gives how long it was closed (`transaction_fetch_gate.gated_us`).
+
+The node expects a peer's transactions to be of its own mean size, which counts only the transactions of the peer
+the chain accepted, each as at most the largest transaction the chain accepts (the voted `maximum_block_size - 256`);
+until the peer has one, the mean of all accepted ones. A transaction a peer sends that is larger than that is not
+handed to the chain: it counts as a failed item (not fetched again), and the peer is kept. So transactions that fail
+validation don't move what the node expects of a peer, nor the headroom its requests use.
+
+How a pass shares what the gate lets through (`take_fetch_turns()`, `fetch_turn_order`): the listed peers take turns,
+one transaction each, round after round, in rotation from pass to pass. In a pass that has only the gate's minimum to
+give (the gate closed or out of headroom), each round goes first to the peers whose deliveries the chain accepted, the
+most accepted first, and the others after them. While a peer with an accepted delivery still has candidates, the
+others take at most `GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS` of a pass's
+minimum, so a new peer still gets turns and a chance to deliver, but peers that only advertise can't outnumber those
+that deliver. Within the headroom, a peer is asked for another transaction only while the bytes expected of what is
+outstanding with it are below `MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER` of the threshold; the minimum is not
+bounded by that. A pass that was due a minimum and found nothing to request leaves the next one due at once, so an
+idle gated node asks for a newly advertised transaction without waiting `TRANSACTION_FETCH_GATE_RECHECK_MS`.
+
+Order: the minimum takes each peer's newest candidates first, but the transactions one request asks a peer for are in
+the order the peer advertised them, so a transaction that depends on one advertised before it is validated after it.
+Validated transactions are advertised in the order they were validated, and a peer's held-back inventory goes out
+newest batch first (each batch is what one advertise pass had for the peer), every batch in its own order. A flood
+held back for a slow peer so doesn't delay a newer batch: the next inventory message starts with it.
 
 As the pool grows, the RC surcharge engages first, not relaying next, and the gate last, for every block size,
 `max-mempool-size` (including 0, where there is no gate) and `rc-flood-level`, with these exceptions:
@@ -385,6 +410,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT` | `200` | % | default gate threshold over the relay limit, capped at max-mempool-size | unvalidated |
 | `GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS` | `100` | ms | gate re-check and minimum interval | unvalidated |
 | `GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH` | `20` | transactions | gated minimum per interval | unvalidated |
+| `GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS` | `5` | transactions | of the minimum per pass, what peers with no accepted delivery take while a peer with one has candidates | unvalidated: a quarter of the minimum |
+| `GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER` | `25` | % of the gate threshold | expected bytes outstanding with one peer past which it gets no more of the headroom | unvalidated: about one byte window at the default threshold |
 | `GRAPHENE_NET_GATED_FETCH_EXPIRY_WARNING_INTERVAL_SEC` | `30` | s | log rate | n/a |
 | `GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES` | `1` | min | advertised-to-us inventory window | inherited/reasoned |
 | `GRAPHENE_NET_MAX_TRX_PER_SECOND` | `1000` | tx/s | assumed network rate | reasoned: inherited from graphene |

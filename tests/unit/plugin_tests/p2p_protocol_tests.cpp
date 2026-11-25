@@ -368,6 +368,58 @@ struct p2p_protocol_fixture : public witness_fixture
     return false;
   }
 
+  /// @p count transfers of the init miner, their memos @p memo and a number
+  std::vector< full_transaction_ptr > transfers( const std::string& memo, size_t count )
+  {
+    std::vector< full_transaction_ptr > transactions;
+    for( size_t i = 0; i < count; ++i )
+      transactions.push_back( build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                              memo + " " + std::to_string( i ), get_default_expiration() ) );
+    return transactions;
+  }
+
+  static std::vector< item_hash_t > hashes_of( const std::vector< full_transaction_ptr >& transactions )
+  {
+    std::vector< item_hash_t > hashes;
+    for( const full_transaction_ptr& transaction : transactions )
+      hashes.push_back( transaction->get_legacy_transaction_message_hash() );
+    return hashes;
+  }
+
+  /**
+   * With block production stopped, takes the pending pool over the fetch gate's @p threshold through the API, with
+   * transfers whose memos start with @p tag; false if a block came meanwhile (one that was under way when production
+   * stopped), which would have included them
+   */
+  bool fill_pool_over( uint64_t threshold, const std::string& tag )
+  {
+    const uint32_t head = get_block_num();
+    uint64_t filled = 0;
+    for( int i = 0; filled <= threshold; ++i )
+    {
+      const full_transaction_ptr filler = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                          tag + " filler " + std::to_string( i ), get_default_expiration() );
+      schedule_transaction( filler );
+      filled += filler->get_transaction_size();
+    }
+    wait_for_pool_over( threshold, head );
+    return get_block_num() == head;
+  }
+
+  /// How many transactions the node asked @p peer for in requests that reached it from @p since until @p until
+  static size_t transactions_requested( const test_peer& peer, fc::time_point since, fc::time_point until = fc::time_point::maximum() )
+  {
+    size_t requested = 0;
+    for( const received_message& r : peer.received( fetch_items_message_type ) )
+      if( r.time >= since && r.time <= until )
+      {
+        const fetch_items_message request = r.msg.as< fetch_items_message >();
+        if( request.item_type == trx_message_type )
+          requested += request.items_to_fetch.size();
+      }
+    return requested;
+  }
+
   fc::thread peer_thread;
 
 private:
@@ -3078,6 +3130,423 @@ BOOST_AUTO_TEST_CASE( withholding_peers_headroom_test )
         BOOST_CHECK_EQUAL( request.items_to_fetch.size(), batch_size );
         break;
       }
+  } );
+}
+
+/// D17: the size the node expects of a peer's transactions moves only with those the chain accepted.  Peers that
+/// delivered large transactions that failed validation (no reason to drop them, and none is fetched again) are still
+/// expected to send transactions of the size of those that validated: the requests they then hold take little of the
+/// headroom, so another peer's batch below the threshold is requested in one request, more than the gate's minimum.
+/// There are several of them, each holding less than its share of the headroom (transaction_fetch_gate::peer_share()),
+/// so their requests at the size of their invalid transactions would hold all of it.  (One larger than the chain
+/// accepts at all can't be sent here: the testnet's voted block size is the message limit.)
+BOOST_AUTO_TEST_CASE( invalid_large_transactions_leave_the_headroom_test )
+{
+  const uint64_t threshold = 256 * 1024;
+  const size_t large_size = 60 * 1024;
+  const size_t large_count = 4;
+  const size_t batch_size = 100;
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { std::to_string( threshold ) } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "delivering peer" );
+    connect_active( *source );
+    std::vector< std::unique_ptr< test_peer > > large;
+    for( size_t i = 0; i < large_count; ++i )
+    {
+      large.push_back( make_peer( "peer delivering large invalid transactions " + std::to_string( i ) ) );
+      connect_active( *large.back() );
+    }
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    // the node validates transactions the source delivers, which sets the size it expects of a new peer's
+    const std::vector< full_transaction_ptr > warm_up = transfers( "warm-up", 100 );
+    const std::vector< item_hash_t > warm_up_hashes = hashes_of( warm_up );
+    source->provide( warm_up );
+    source->advertise( warm_up_hashes );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      return std::all_of( warm_up_hashes.begin(), warm_up_hashes.end(), [&]( const item_hash_t& hash ) { return observer->was_advertised( hash ); } );
+    }, reply_timeout ) );
+
+    const auto wrongly_signed_post = [&]( const std::string& permlink, size_t body_size )
+    {
+      comment_operation post;
+      post.author = HIVE_INIT_MINER_NAME;
+      post.permlink = permlink;
+      post.parent_permlink = "test";
+      post.title = "large";
+      post.body = std::string( body_size, 'x' );
+      signed_transaction transaction;
+      transaction.operations.emplace_back( post );
+      db->with_read_lock( [&]()
+      {
+        transaction.set_reference_block( db->head_block_id() );
+        transaction.set_expiration( db->head_block_time() + get_default_expiration() );
+      } );
+      const full_transaction_ptr full = full_transaction_type::create_from_signed_transaction( transaction, serialization_type::hf26, false );
+      full->sign_transaction( { fc::ecc::private_key::generate() }, db->get_chain_id(), serialization_type::hf26 );
+      return full;
+    };
+    std::vector< std::vector< item_hash_t > > invalid_hashes;
+    for( size_t i = 0; i < large_count; ++i )
+    {
+      std::vector< full_transaction_ptr > invalid;
+      for( int j = 0; j < 4; ++j )
+        invalid.push_back( wrongly_signed_post( "large-" + std::to_string( i ) + "-" + std::to_string( j ), large_size ) );
+      invalid_hashes.push_back( hashes_of( invalid ) );
+      large[ i ]->provide( invalid );
+      large[ i ]->advertise( invalid_hashes.back() );
+    }
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      for( size_t i = 0; i < large_count; ++i )
+        for( const item_hash_t& hash : invalid_hashes[ i ] )
+          if( !large[ i ]->was_requested( hash ) )
+            return false;
+      return true;
+    }, reply_timeout ) );
+    // their validation ends; one is offered again and not fetched again
+    fc::usleep( quiet_period );
+    large[ 0 ]->advertise( { invalid_hashes[ 0 ].back() } );
+
+    // each advertises a window of transactions it withholds, so the requests the node sends for them stay outstanding
+    for( size_t i = 0; i < large_count; ++i )
+    {
+      std::vector< item_hash_t > withheld;
+      for( int j = 0; j < 8; ++j )
+        withheld.push_back( fc::ripemd160::hash( "withheld after large " + std::to_string( i ) + "/" + std::to_string( j ) ) );
+      large[ i ]->advertise( withheld );
+    }
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      return std::all_of( large.begin(), large.end(), [&]( const std::unique_ptr< test_peer >& peer ) { return transactions_requested( *peer, fc::time_point() ) > 4; } );
+    }, reply_timeout ) );
+    fc::usleep( fc::milliseconds( 2 * GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS ) );
+
+    const std::vector< full_transaction_ptr > batch = transfers( "batch", batch_size );
+    const std::vector< item_hash_t > batch_hashes = hashes_of( batch );
+    source->provide( batch );
+    source->advertise( batch_hashes );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      return std::all_of( batch_hashes.begin(), batch_hashes.end(), [&]( const item_hash_t& hash ) { return source->was_requested( hash ); } );
+    }, reply_timeout ) );
+    for( const fetch_items_message& request : source->received_as< fetch_items_message >() )
+      if( std::find( request.items_to_fetch.begin(), request.items_to_fetch.end(), batch_hashes.front() ) != request.items_to_fetch.end() )
+      {
+        BOOST_CHECK_GT( request.items_to_fetch.size(), size_t( GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH ) );
+        BOOST_CHECK_EQUAL( request.items_to_fetch.size(), batch_size );
+        break;
+      }
+    BOOST_CHECK_EQUAL( times_requested( *large[ 0 ], invalid_hashes[ 0 ].back() ), 1u );
+    for( size_t i = 0; i < large_count; ++i )
+    {
+      for( const item_hash_t& hash : invalid_hashes[ i ] )
+        BOOST_CHECK( !observer->was_advertised( hash ) );
+      BOOST_CHECK( !large[ i ]->closed() );
+    }
+  } );
+}
+
+/// D17: while the gate is closed, its minimum goes first to the peers whose deliveries the chain accepted.  With
+/// 171 peers advertising fresh ids they never deliver and 7 that delivered valid transactions before, the 7 get at
+/// least half of the transactions the node requests until theirs are all requested: while they have candidates
+/// the others take no more than GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS of each pass's minimum, and they
+/// still get some of it, so a new peer can deliver
+BOOST_AUTO_TEST_CASE( gated_minimum_goes_to_accepted_deliveries_first_test )
+{
+  const uint64_t threshold = 2 * 1024;
+  const size_t delivering_count = 7;
+  const size_t advertising_count = 171;
+  const size_t per_peer = 10;
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { std::to_string( threshold ) } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+    std::vector< std::unique_ptr< test_peer > > delivering;
+    for( size_t i = 0; i < delivering_count; ++i )
+    {
+      delivering.push_back( make_peer( "delivering peer " + std::to_string( i ) ) );
+      connect_active( *delivering.back() );
+    }
+    std::vector< std::unique_ptr< test_peer > > advertising;
+    for( size_t i = 0; i < advertising_count; ++i )
+    {
+      advertising.push_back( make_peer( "advertising peer " + std::to_string( i ) ) );
+      connect_active( *advertising.back() );
+    }
+
+    // each delivering peer has a transaction of its own accepted
+    std::vector< item_hash_t > warm_up_hashes;
+    for( size_t i = 0; i < delivering_count; ++i )
+    {
+      const std::vector< full_transaction_ptr > warm_up = transfers( "warm-up " + std::to_string( i ), 1 );
+      delivering[ i ]->provide( warm_up );
+      delivering[ i ]->advertise( hashes_of( warm_up ) );
+      warm_up_hashes.push_back( warm_up.front()->get_legacy_transaction_message_hash() );
+    }
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      return std::all_of( warm_up_hashes.begin(), warm_up_hashes.end(), [&]( const item_hash_t& hash ) { return observer->was_advertised( hash ); } );
+    }, reply_timeout ) );
+
+    stop_block_production();
+    bool checked_while_gated = false;
+    for( int attempt = 0; attempt < 3 && !checked_while_gated; ++attempt )
+    {
+      const uint32_t head = get_block_num();
+      if( !fill_pool_over( threshold, "attempt " + std::to_string( attempt ) ) )
+        continue;
+      for( size_t i = 0; i < advertising_count; ++i )
+      {
+        std::vector< item_hash_t > fresh;
+        for( size_t j = 0; j < per_peer; ++j )
+          fresh.push_back( fc::ripemd160::hash( "fresh " + std::to_string( attempt ) + "/" + std::to_string( i ) + "/" + std::to_string( j ) ) );
+        advertising[ i ]->advertise( fresh );
+      }
+      // the others' candidates are there before the delivering peers advertise theirs; the shares are counted from then
+      fc::usleep( fc::milliseconds( 2 * GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS ) );
+      const fc::time_point gated_since = fc::time_point::now();
+      std::vector< item_hash_t > delivered_hashes;
+      for( size_t i = 0; i < delivering_count; ++i )
+      {
+        const std::vector< full_transaction_ptr > own = transfers( "own " + std::to_string( attempt ) + "/" + std::to_string( i ), per_peer );
+        const std::vector< item_hash_t > own_hashes = hashes_of( own );
+        delivering[ i ]->provide( own );
+        delivering[ i ]->advertise( own_hashes );
+        delivered_hashes.insert( delivered_hashes.end(), own_hashes.begin(), own_hashes.end() );
+      }
+      const auto all_requested = [&]()
+      {
+        for( size_t i = 0; i < delivering_count; ++i )
+          for( size_t j = 0; j < per_peer; ++j )
+            if( !delivering[ i ]->was_requested( delivered_hashes[ i * per_peer + j ] ) )
+              return false;
+        return true;
+      };
+      BOOST_REQUIRE( wait_until( [&]() { return all_requested() || get_block_num() != head; }, reply_timeout ) );
+      checked_while_gated = get_block_num() == head;
+      if( !checked_while_gated )
+        continue;
+
+      fc::time_point last_request = gated_since;
+      for( size_t i = 0; i < delivering_count; ++i )
+        for( size_t j = 0; j < per_peer; ++j )
+          last_request = std::max( last_request, first_request_time( *delivering[ i ], delivered_hashes[ i * per_peer + j ] ) );
+      size_t to_delivering = 0;
+      for( const auto& peer : delivering )
+        to_delivering += transactions_requested( *peer, gated_since, last_request );
+      size_t to_advertising = 0;
+      size_t advertising_asked = 0;
+      for( const auto& peer : advertising )
+      {
+        const size_t requested = transactions_requested( *peer, gated_since, last_request );
+        to_advertising += requested;
+        advertising_asked += requested != 0;
+      }
+      BOOST_TEST_MESSAGE( "requested " << to_delivering << " from the delivering peers, " << to_advertising << " from the others" );
+      BOOST_CHECK_EQUAL( to_delivering, delivering_count * per_peer );
+      BOOST_CHECK_GE( to_delivering, to_advertising );
+      BOOST_CHECK_GT( advertising_asked, 0u );
+    }
+    BOOST_REQUIRE_MESSAGE( checked_while_gated, "a block came before the checks of the gated pool ended, every time" );
+  } );
+}
+
+/// Two transactions a peer advertises in one inventory, the second spending what the first gives, are requested in
+/// that order, so both are validated, and are relayed in that order: with the gate open, which takes the oldest
+/// first, and closed, whose minimum takes the newest first and requests them in the order they were advertised
+BOOST_AUTO_TEST_CASE( dependent_transactions_kept_in_order_test )
+{
+  const uint64_t threshold = 2 * 1024;
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { std::to_string( threshold ) } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_active( *source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    const std::vector< std::string > accounts{ "dependent0", "dependent1", "dependent2", "dependent3" };
+    for( const std::string& account : accounts )
+    {
+      schedule_account_create( account );
+      schedule_vest( account, ASSET( "100.000 TESTS" ) );
+    }
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      bool all_created = true;
+      db->with_read_lock( [&]()
+      {
+        for( const std::string& account : accounts )
+          all_created = all_created && db->find_account( account_name_type( account ) ) != nullptr;
+      } );
+      return all_created;
+    }, reply_timeout ) );
+    wait_for_block_num( get_block_num() + 1 );
+
+    // whether the pair (funding, spending) was requested and relayed in order; false if a block came meanwhile
+    // while @p gated
+    const auto relayed_in_order = [&]( const std::string& account, bool gated )
+    {
+      const uint32_t head = get_block_num();
+      const full_transaction_ptr funding = build_transfer( HIVE_INIT_MINER_NAME, account, ASSET( "1.000 TESTS" ), "funding", get_default_expiration() );
+      const full_transaction_ptr spending = build_transfer( account, HIVE_NULL_ACCOUNT, ASSET( "1.000 TESTS" ), "spending", get_default_expiration() );
+      const item_hash_t first = funding->get_legacy_transaction_message_hash();
+      const item_hash_t second = spending->get_legacy_transaction_message_hash();
+      source->provide( { funding, spending } );
+      source->advertise( { first, second } );
+      BOOST_REQUIRE( wait_until( [&]() { return ( source->was_requested( first ) && source->was_requested( second ) ) || ( gated && get_block_num() != head ); },
+                                 reply_timeout ) );
+      if( gated && get_block_num() != head )
+        return false;
+      BOOST_CHECK( wait_until( [&]() { return observer->was_advertised( second ); }, reply_timeout ) );
+      BOOST_CHECK( observer->was_advertised( first ) );
+      if( gated )
+        BOOST_CHECK_GT( get_chain_plugin().get_published_pending_transactions_size(), threshold );
+
+      // the position of each in the node's requests to the source and in its inventories to the observer
+      const auto position = []( const std::vector< std::vector< item_hash_t > >& lists, const item_hash_t& hash )
+      {
+        size_t index = 0;
+        for( const std::vector< item_hash_t >& list : lists )
+          for( const item_hash_t& listed : list )
+          {
+            if( listed == hash )
+              return index;
+            ++index;
+          }
+        return index;
+      };
+      std::vector< std::vector< item_hash_t > > requests;
+      for( const fetch_items_message& request : source->received_as< fetch_items_message >() )
+        requests.push_back( request.items_to_fetch );
+      std::vector< std::vector< item_hash_t > > inventories;
+      for( const item_ids_inventory_message& inventory : observer->received_as< item_ids_inventory_message >() )
+        if( inventory.item_type == trx_message_type )
+          inventories.push_back( inventory.item_hashes_available );
+      BOOST_CHECK_LT( position( requests, first ), position( requests, second ) );
+      BOOST_CHECK_LT( position( inventories, first ), position( inventories, second ) );
+      return true;
+    };
+
+    BOOST_TEST_CONTEXT( "gate open" )
+      relayed_in_order( accounts[ 0 ], false );
+
+    stop_block_production();
+    bool checked_while_gated = false;
+    for( size_t attempt = 1; attempt < accounts.size() && !checked_while_gated; ++attempt )
+    {
+      if( !fill_pool_over( threshold, "attempt " + std::to_string( attempt ) ) )
+        continue;
+      BOOST_TEST_CONTEXT( "gate closed" )
+        checked_while_gated = relayed_in_order( accounts[ attempt ], true );
+    }
+    BOOST_REQUIRE_MESSAGE( checked_while_gated, "a block came before the checks of the gated pool ended, every time" );
+  } );
+}
+
+/// D17: a pass of the closed gate that was due its minimum and requested none of it doesn't hold the next one back.
+/// A block advertised to the idle gated node runs such a pass; a transaction advertised right after it is
+/// requested without waiting GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS after it
+BOOST_AUTO_TEST_CASE( idle_gated_node_fetches_without_waiting_test )
+{
+  const uint64_t threshold = 2 * 1024;
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { std::to_string( threshold ) } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto block_source = make_peer( "block source" );
+    connect_active( *block_source );
+    auto source = make_peer( "transaction source" );
+    connect_active( *source );
+
+    stop_block_production();
+    bool checked_while_gated = false;
+    for( int attempt = 0; attempt < 3 && !checked_while_gated; ++attempt )
+    {
+      const uint32_t head = get_block_num();
+      if( !fill_pool_over( threshold, "attempt " + std::to_string( attempt ) ) )
+        continue;
+      // a minimum is due
+      fc::usleep( fc::milliseconds( 2 * GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS ) );
+
+      const block_id_type next_block = fake_block_id( head + 1, "advertised to the idle node " + std::to_string( attempt ) );
+      block_source->advertise( block_message_type, { next_block } );
+      BOOST_REQUIRE( wait_until( [&]() { return times_requested( *block_source, next_block ) != 0 || get_block_num() != head; }, reply_timeout ) );
+      if( get_block_num() != head )
+        continue;
+      const fc::time_point block_requested = first_request_time( *block_source, next_block );
+
+      const full_transaction_ptr transaction = transfers( "advertised to the idle node " + std::to_string( attempt ), 1 ).front();
+      const item_hash_t hash = transaction->get_legacy_transaction_message_hash();
+      source->provide( { transaction } );
+      source->advertise( { hash } );
+      BOOST_REQUIRE( wait_until( [&]() { return source->was_requested( hash ) || get_block_num() != head; }, reply_timeout ) );
+      checked_while_gated = get_block_num() == head;
+      if( !checked_while_gated )
+        continue;
+      BOOST_REQUIRE_GT( get_chain_plugin().get_published_pending_transactions_size(), threshold );
+      const fc::microseconds waited = first_request_time( *source, hash ) - block_requested;
+      BOOST_TEST_MESSAGE( "requested " << waited.count() << " us after the block" );
+      BOOST_CHECK_LT( waited.count(), fc::milliseconds( GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS * 3 / 4 ).count() );
+    }
+    BOOST_REQUIRE_MESSAGE( checked_while_gated, "a block came before the checks of the gated pool ended, every time" );
+  } );
+}
+
+/// The transactions requested and not received yet count against maximum_transactions_in_flight with those waiting
+/// for validation, and so do those a pass requests from the peers before: however many peers advertise, the node never
+/// has more transactions outstanding than the cap
+BOOST_AUTO_TEST_CASE( transactions_in_flight_cap_test )
+{
+  const uint32_t cap = 5;
+  const size_t peer_count = 3;
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { "0" } } ),
+                          config_line_t( { "p2p-max-transactions-in-flight", { std::to_string( cap ) } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    std::vector< std::unique_ptr< test_peer > > peers;
+    for( size_t i = 0; i < peer_count; ++i )
+    {
+      peers.push_back( make_peer( "withholding peer " + std::to_string( i ) ) );
+      connect_active( *peers.back() );
+    }
+    for( size_t i = 0; i < peer_count; ++i )
+    {
+      std::vector< item_hash_t > withheld;
+      for( int j = 0; j < 10; ++j )
+        withheld.push_back( fc::ripemd160::hash( "withheld " + std::to_string( i ) + "/" + std::to_string( j ) ) );
+      peers[ i ]->advertise( withheld );
+    }
+    const auto outstanding = [&]()
+    {
+      size_t requested = 0;
+      for( const auto& peer : peers )
+        requested += transactions_requested( *peer, fc::time_point() );
+      return requested;
+    };
+    BOOST_REQUIRE( wait_until( [&]() { return outstanding() >= cap; }, reply_timeout ) );
+    // well within active_ignored_request_timeout, so none of the requests timed out
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( outstanding(), size_t( cap ) );
   } );
 }
 
