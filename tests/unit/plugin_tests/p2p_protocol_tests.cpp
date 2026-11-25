@@ -4873,19 +4873,25 @@ static void name_candidate( test_peer& relay, const test_peer& candidate, const 
   relay.send( addresses );
 }
 
+/// p2p-parameters that make the test peers on 127.0.0.1 peers like any other: loopback is not exempt from the per-host
+/// limit, so no peer counts as one the operator configured, and the per-host limit is off
+const std::string loopback_not_configured = R"("host_limit_exempt_subnets":[],"maximum_connections_per_host":0)";
+
 /// F4 (T): while the node is behind (an idle node: its head is far older than a minute), its three peers deliver it no
 /// block: they answer keepalives, and requests for block ids with nothing it lacks. Holding more than its two desired
 /// connections, the node doesn't dial a candidate one of them names until peer_expansion_timeout (4 s here) passed with no
 /// block delivered; then it dials it past the desired connections, and syncs the chain from it. Only then does it close
-/// peers it had, all of which delivered nothing, down to the desired two: two of the three. The candidate is kept, and a
-/// closed peer dialing the node again is not taken back for a timeout
+/// a peer it had, all of which delivered nothing: one, for the one dialed peer that delivered, although the desired two
+/// would leave room for closing two. The candidate is kept, and the closed peer dialing the node again is taken back at
+/// once
 BOOST_AUTO_TEST_CASE( peer_expansion_finds_a_serving_peer_test )
 {
   const uint32_t synced = 5;
   const uint32_t ahead = 10;
   const uint32_t expansion_timeout = 4;
   const std::vector< block_ptr > chain = generate_chain( synced + ahead );
-  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2)" );
+  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2,)" +
+              loopback_not_configured );
   run( [&]()
   {
     sync_node( chain, synced );
@@ -4916,21 +4922,167 @@ BOOST_AUTO_TEST_CASE( peer_expansion_finds_a_serving_peer_test )
           result.push_back( peer.get() );
       return result;
     };
-    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return closed().size() == 2; }, reply_timeout ),
-                           "the node closed " << closed().size() << " of the peers it had" );
-    for( test_peer* peer : closed() )
-    {
-      require_closed_with( *peer, "nothing I could use" );
-      BOOST_CHECK_GE( peer->closed_at().time_since_epoch().count(), candidate->connected_at().time_since_epoch().count() );
-    }
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return !closed().empty(); }, reply_timeout ), "the node closed none of the peers it had" );
     require_kept( *candidate );
-    BOOST_CHECK_EQUAL( number_of_connections(), 2u );
+    BOOST_REQUIRE_MESSAGE( closed().size() == 1, "the node closed " << closed().size() << " of the peers it had" );
+    test_peer& closed_peer = *closed().front();
+    require_closed_with( closed_peer, "nothing I could use" );
+    BOOST_CHECK_GE( closed_peer.closed_at().time_since_epoch().count(), candidate->connected_at().time_since_epoch().count() );
+    BOOST_CHECK_EQUAL( number_of_connections(), 3u );
 
     auto back = make_peer( "closed peer dialing again" );
-    back->hello().node_id = closed().front()->node_id();
-    back->connect( node_endpoint() );
-    require_rejected( *back, rejection_reason_code::unspecified );
-    BOOST_CHECK( back->rejection()->reason_string.find( "won't take you back" ) != std::string::npos );
+    back->hello().node_id = closed_peer.node_id();
+    connect_active( *back );
+    require_kept( *back );
+  } );
+}
+
+/// F4a (T): as in F4 the node, behind with three peers that deliver it nothing over its two desired connections, dials a
+/// candidate a peer names once peer_expansion_timeout (4 s here) passed; the candidate delivers nothing either. A peer
+/// that dials the node meanwhile delivers it the chain: the node didn't dial it for the expansion, so it closes no peer,
+/// neither one it had nor the candidate
+BOOST_AUTO_TEST_CASE( peer_expansion_inbound_peer_decides_nothing_test )
+{
+  const uint32_t synced = 5;
+  const uint32_t ahead = 10;
+  const uint32_t expansion_timeout = 4;
+  const std::vector< block_ptr > chain = generate_chain( synced + ahead );
+  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2,)" +
+              loopback_not_configured );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+
+    std::vector< std::unique_ptr< test_peer > > had;
+    for( const char* name : { "first peer delivering nothing", "second peer delivering nothing", "third peer delivering nothing" } )
+    {
+      had.push_back( make_peer( name ) );
+      connect_active( *had.back() );
+    }
+    auto candidate = make_peer( "candidate delivering nothing" );
+    name_candidate( *had.front(), *candidate, candidate->listen() );
+    BOOST_REQUIRE_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( expansion_timeout + 15 ) ),
+                           "the node did not dial the candidate" );
+
+    auto newcomer = make_peer( "serving peer dialing the node" );
+    newcomer->serve_blocks( chain );
+    connect_active( *newcomer );
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + ahead ), "head is " << get_block_num() );
+
+    // past the end of the expansion, whatever ends it: the node checks once a second
+    fc::usleep( fc::seconds( expansion_timeout + 2 ) );
+    for( test_peer* peer : { had[ 0 ].get(), had[ 1 ].get(), had[ 2 ].get(), candidate.get(), newcomer.get() } )
+      BOOST_CHECK_MESSAGE( !peer->closed(), "the node closed " << peer->hello().user_agent );
+  } );
+}
+
+/// F4b (T): as in F4 the node dials a serving candidate once its three peers delivered it nothing for
+/// peer_expansion_timeout (4 s here); the candidate answers the node's request for block ids 3 s late. Meanwhile one of
+/// the peers the node had advertises the next block and delivers it. Once the candidate delivers the rest of the chain,
+/// the node closes no peer: one it had served it during the expansion
+BOOST_AUTO_TEST_CASE( peer_expansion_keeps_peers_when_one_delivers_test )
+{
+  const uint32_t synced = 5;
+  const uint32_t ahead = 10;
+  const uint32_t expansion_timeout = 4;
+  const std::vector< block_ptr > chain = generate_chain( synced + ahead );
+  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2,)" +
+              loopback_not_configured );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+
+    std::vector< std::unique_ptr< test_peer > > had;
+    for( const char* name : { "first peer delivering nothing", "second peer delivering nothing", "peer delivering the next block" } )
+    {
+      had.push_back( make_peer( name ) );
+      connect_active( *had.back() );
+    }
+    auto candidate = make_peer( "serving candidate answering late" );
+    candidate->serve_blocks( chain );
+    candidate->answer_after( fetch_blockchain_item_ids_message_type, fc::seconds( 3 ) );
+    name_candidate( *had.front(), *candidate, candidate->listen() );
+    BOOST_REQUIRE_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( expansion_timeout + 15 ) ),
+                           "the node did not dial the candidate" );
+
+    test_peer& delivering = *had.back();
+    delivering.provide_blocks( { chain[ synced ] } );
+    delivering.advertise( block_message_type, { item_hash_t( chain[ synced ]->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + 1 ), "head is " << get_block_num() );
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + ahead ), "head is " << get_block_num() );
+    BOOST_CHECK( candidate->count( fetch_items_message_type ) != 0 );
+
+    fc::usleep( quiet_period );
+    for( test_peer* peer : { had[ 0 ].get(), had[ 1 ].get(), had[ 2 ].get(), candidate.get() } )
+      BOOST_CHECK_MESSAGE( !peer->closed(), "the node closed " << peer->hello().user_agent );
+  } );
+}
+
+/// F4c (T): behind, the node holds four peers over its two desired connections, none of which delivers it a block: a
+/// relay connecting from 127.0.0.2, an exempt subnet here, so a peer the operator configured; a peer the relay names,
+/// which the node dials; a peer behind the node that asks it for block ids, so it syncs from the node; and a fourth
+/// peer. Once peer_expansion_timeout (6 s here) passed, the node dials a serving candidate the relay names and syncs the
+/// chain from it; meanwhile the fourth peer advertises the block after the node's head. For that one dialed peer
+/// delivering, the node closes one peer it had, and only the dialed one may be closed: the others are kept. The closed
+/// peer's record in the node's peer database shows no failed attempt, and the node takes it back at once when it dials
+/// the node
+BOOST_AUTO_TEST_CASE( peer_expansion_spares_configured_syncing_and_advertising_peers_test )
+{
+  const uint32_t synced = 5;
+  const uint32_t ahead = 10;
+  const uint32_t expansion_timeout = 6;
+  const std::vector< block_ptr > chain = generate_chain( synced + ahead );
+  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2,)"
+              R"("host_limit_exempt_subnets":["127.0.0.2"],"maximum_connections_per_host":0)" );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+
+    auto relay = make_peer( "relay the operator configured" );
+    relay->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE_MESSAGE( relay->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the relay" );
+    auto dialed = make_peer( "dialed peer delivering nothing" );
+    const fc::ip::endpoint dialed_endpoint = dialed->listen();
+    name_candidate( *relay, *dialed, dialed_endpoint );
+    BOOST_REQUIRE_MESSAGE( dialed->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not dial the named peer" );
+    auto syncing = make_peer( "peer behind the node syncing from it" );
+    syncing->hello().last_known_block_number = 1;
+    connect_active( *syncing );
+    request< blockchain_item_ids_inventory_message >( *syncing, fetch_blockchain_item_ids_message( block_message_type, { block_id( 1 ) } ) );
+    auto advertising = make_peer( "peer advertising the next block" );
+    advertising->stop_withholding();
+    advertising->answer_after( fetch_items_message_type, fc::seconds( 4 ) );
+    connect_active( *advertising );
+
+    auto candidate = make_peer( "serving candidate" );
+    candidate->serve_blocks( chain );
+    candidate->answer_after( fetch_blockchain_item_ids_message_type, fc::seconds( 1 ) );
+    name_candidate( *relay, *candidate, candidate->listen() );
+    BOOST_REQUIRE_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( expansion_timeout + 15 ) ),
+                           "the node did not dial the candidate" );
+    // as a peer that has the block does when it reaches it, while the candidate's blocks are on their way; asked for
+    // the block, it answers that it doesn't have it only after the candidate delivered
+    advertising->advertise( block_message_type, { item_hash_t( chain[ synced ]->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + ahead ), "head is " << get_block_num() );
+
+    require_closed_with( *dialed, "nothing I could use" );
+    fc::usleep( quiet_period );
+    for( test_peer* kept : { relay.get(), syncing.get(), advertising.get(), candidate.get() } )
+      BOOST_CHECK_MESSAGE( !kept->closed(), "the node closed " << kept->hello().user_agent );
+    const std::vector< potential_peer_record > known = p2p().get_potential_peers();
+    const auto record = std::find_if( known.begin(), known.end(),
+                                      [&]( const potential_peer_record& r ) { return r.endpoint == dialed_endpoint; } );
+    BOOST_REQUIRE_MESSAGE( record != known.end(), "the node keeps no record of the dialed peer" );
+    BOOST_CHECK_EQUAL( record->number_of_failed_connection_attempts, 0u );
+    BOOST_CHECK( record->last_connection_disposition != last_connection_failed );
+
+    auto back = make_peer( "closed peer dialing again" );
+    back->hello().node_id = dialed->node_id();
+    connect_active( *back );
+    require_kept( *back );
   } );
 }
 
@@ -5054,12 +5206,14 @@ BOOST_AUTO_TEST_CASE( peer_expansion_not_while_in_sync_test )
 /// it nothing and asks it for nothing, only answering keepalives, once it has a candidate to dial in its place: with no
 /// candidate it keeps the peer for three windows; once a relaying peer names one, the silent peer is disconnected and the
 /// candidate dialed. Never replaced, with the candidate there too, are a peer that advertises the node's blocks back to
-/// it, a peer behind the node that syncs from it (asks for block ids and blocks) and a downstream peer that only fetches
-/// the blocks the node advertises. Five desired connections leave a floor of two
+/// it, a peer behind the node that syncs from it (asks for block ids and blocks), a downstream peer that only fetches
+/// the blocks the node advertises, and a peer the operator added that is as silent, and longer. Six desired connections
+/// leave a floor of three
 BOOST_AUTO_TEST_CASE( silent_peer_replaced_in_sync_test )
 {
   const uint32_t silent_timeout = 5;
-  start_node( R"("silent_peer_disconnect_timeout":)" + std::to_string( silent_timeout ) + R"(,"desired_number_of_connections":5)", true );
+  start_node( R"("silent_peer_disconnect_timeout":)" + std::to_string( silent_timeout ) + R"(,"desired_number_of_connections":6,)" +
+              loopback_not_configured, true );
   run( [&]()
   {
     fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
@@ -5080,6 +5234,9 @@ BOOST_AUTO_TEST_CASE( silent_peer_replaced_in_sync_test )
     connect_in_sync( *downstream );
     auto bystander = make_peer( "peer advertising the node's blocks back too" );
     connect_in_sync( *bystander );
+    auto configured = make_peer( "peer the operator added answering only keepalives" );
+    p2p().add_node( configured->listen() );
+    BOOST_REQUIRE_MESSAGE( configured->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not dial the added peer" );
     auto silent = make_peer( "peer answering only keepalives" );
     connect_active( *silent );
     const fc::time_point silent_taken_up = fc::time_point::now();
@@ -5111,17 +5268,111 @@ BOOST_AUTO_TEST_CASE( silent_peer_replaced_in_sync_test )
     require_closed_with( *silent, "relayed me nothing" );
     BOOST_REQUIRE_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 30 ) ), "the node did not dial the candidate" );
 
-    // a window more with the candidate taken up: the floor is two, so only the rule keeps the others
+    // a window more with the candidate taken up: the floor is three, so only the rule keeps the others
     const fc::time_point watched_until = fc::time_point::now() + fc::seconds( silent_timeout + 2 );
     while( fc::time_point::now() < watched_until )
       exchange();
-    for( test_peer* kept : { relaying.get(), syncing.get(), downstream.get(), bystander.get() } )
+    for( test_peer* kept : { relaying.get(), syncing.get(), downstream.get(), bystander.get(), configured.get() } )
     {
       BOOST_CHECK_MESSAGE( !kept->closed(), "the node closed the connection to " << kept->hello().user_agent );
       BOOST_CHECK( node_lists( *kept ) );
     }
     BOOST_CHECK( syncing->count( blockchain_item_ids_inventory_message_type ) != 0 );
     BOOST_CHECK( !downstream->blocks_received().empty() );
+  } );
+}
+
+/// F7a (T): a node in sync holding three peers over its two desired connections keeps a peer that relays it nothing and
+/// asks it for nothing for three silent_peer_disconnect_timeouts (3 s here), although a relaying peer names a candidate:
+/// over the desired connections the connect loop dials no candidate in its place, so the peer would only be dropped
+BOOST_AUTO_TEST_CASE( silent_peer_kept_over_desired_test )
+{
+  const uint32_t silent_timeout = 3;
+  start_node( R"("silent_peer_disconnect_timeout":)" + std::to_string( silent_timeout ) + R"(,"desired_number_of_connections":2,)" +
+              loopback_not_configured, true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    std::vector< std::unique_ptr< test_peer > > relaying;
+    for( const char* name : { "first peer advertising the node's blocks back", "second peer advertising the node's blocks back" } )
+    {
+      relaying.push_back( make_peer( name ) );
+      connect_in_sync( *relaying.back() );
+    }
+    auto silent = make_peer( "peer answering only keepalives" );
+    connect_active( *silent );
+    auto candidate = make_peer( "candidate" );
+    name_candidate( *relaying.front(), *candidate, candidate->listen() );
+
+    const fc::time_point watched_until = fc::time_point::now() + fc::seconds( 3 * silent_timeout );
+    while( fc::time_point::now() < watched_until )
+    {
+      for( const auto& peer : relaying )
+        peer->advertise( block_message_type, { head_block_id() } );
+      fc::usleep( fc::seconds( 1 ) );
+    }
+    BOOST_CHECK_MESSAGE( !silent->closed(), "the node disconnected the silent peer over its desired connections" );
+    BOOST_CHECK_MESSAGE( !candidate->connected(), "the node dialed the candidate" );
+    for( const auto& peer : relaying )
+      BOOST_CHECK( !peer->closed() );
+  } );
+}
+
+/// F7b (T): a producing node holding its three desired connections stops producing for over a minute, so its head
+/// falls behind; its peers relay it nothing and ask it for nothing, only answering keepalives, and one names a
+/// candidate. When the node produces again, its first block doesn't make the peers silent: silence counts only since
+/// its head became current, so for silent_peer_disconnect_timeout (5 s here) it replaces none; after that it replaces
+/// one, down to its floor of two, and dials the candidate
+BOOST_AUTO_TEST_CASE( silent_peer_not_found_at_first_block_after_halt_test )
+{
+  const uint32_t silent_timeout = 5;
+  start_node( R"("silent_peer_disconnect_timeout":)" + std::to_string( silent_timeout ) + R"(,"desired_number_of_connections":3,)"
+              R"("peer_expansion_timeout":0,)" + loopback_not_configured, true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    stop_block_production();
+    std::vector< std::unique_ptr< test_peer > > peers;
+    for( const char* name : { "first silent peer", "second silent peer", "third silent peer" } )
+    {
+      peers.push_back( make_peer( name ) );
+      connect_active( *peers.back() );
+    }
+    const auto head_time = [&]()
+    {
+      fc::time_point_sec time;
+      db->with_read_lock( [&]() { time = db->head_block_time(); } );
+      return fc::time_point( time );
+    };
+    BOOST_REQUIRE( wait_until( [&]() { return head_time() < fc::time_point::now() - fc::seconds( GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC + 2 ); },
+                               fc::seconds( GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC + 30 ) ) );
+    // named only now: with a candidate, peers silent while the head was still current would be replaced
+    auto candidate = make_peer( "candidate" );
+    name_candidate( *peers.front(), *candidate, candidate->listen() );
+    fc::usleep( quiet_period );
+    const uint32_t halted_at = get_block_num();
+    db->with_write_lock( [&]() { witness_plugin->set_witnesses( { "initminer" } ); } );
+    wait_for_block_num( halted_at + 1 );
+    const fc::time_point resumed = fc::time_point::now();
+
+    const auto closed = [&]()
+    {
+      return std::count_if( peers.begin(), peers.end(), []( const std::unique_ptr< test_peer >& peer ) { return peer->closed(); } );
+    };
+    // the node checks once a second
+    while( fc::time_point::now() < resumed + fc::seconds( silent_timeout - 2 ) )
+    {
+      BOOST_REQUIRE_MESSAGE( closed() == 0, "the node found a peer silent at its first block after the halt" );
+      fc::usleep( fc::milliseconds( 200 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return closed() != 0; }, reply_timeout ), "the node replaced no silent peer" );
+    for( const auto& peer : peers )
+      if( peer->closed() )
+        require_closed_with( *peer, "relayed me nothing" );
+    BOOST_CHECK_EQUAL( closed(), 1 );
+    BOOST_CHECK_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 30 ) ), "the node did not dial the candidate" );
   } );
 }
 
