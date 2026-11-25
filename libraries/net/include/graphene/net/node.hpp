@@ -1059,6 +1059,7 @@ namespace graphene { namespace net {
     /// @p block_deadline is that of a block request, measured from @p requested
     void insert(const item_id& item, fc::time_point requested, fc::microseconds block_deadline = fc::microseconds());
     void erase(const_iterator iter);
+    void clear();
     /// the deadline @p item, a block requested and not yet erased, was requested with
     fc::microseconds block_deadline(const item_id& item) const;
     /// the requests for blocks requested at or before @p queued, a request for them queued then, were written to the

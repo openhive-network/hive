@@ -884,6 +884,10 @@ namespace graphene { namespace net {
       void move_peer_to_active_list(const peer_connection_ptr& peer);
       void move_peer_to_closing_list(const peer_connection_ptr& peer);
       void move_peer_to_terminating_list(const peer_connection_ptr& peer);
+      /// whether @p peer is neither active nor handshaking: its connection is closing, terminating or closed
+      bool is_closing(const peer_connection_ptr& peer) const;
+      /// gives what @p peer owes us (sync and item requests, a firewall check delegated to it) to other peers
+      void hand_back_requests_of_closing_peer(peer_connection* peer);
 
       peer_connection_ptr get_connection_to_endpoint( const fc::ip::endpoint& remote_endpoint );
 
@@ -2212,6 +2216,10 @@ namespace graphene { namespace net {
         }
       } // end ASSERT_TASK_NOT_PREEMPTED()
 
+      // handing back may send a firewall check on to another peer, so it waits until the lists are sorted
+      for (const peer_connection_ptr& peer : actions.to_disconnect_forcibly)
+        hand_back_requests_of_closing_peer(peer.get());
+
       // disconnecting sends the reason, so it may yield
       for (const peer_connection_ptr& peer : actions.to_disconnect_gently)
       {
@@ -2423,6 +2431,7 @@ namespace graphene { namespace net {
     void node_impl::judge_closing_connections(fc::time_point now, inactive_connection_actions& actions)
     {
       const fc::time_point closing_disconnect_threshold = now - fc::seconds(GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT);
+      const fc::time_point refused_hello_threshold = now - fc::seconds(GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC);
       for (const peer_connection_ptr& closing_peer : _closing_connections)
         if (closing_peer->connection_closed_time < closing_disconnect_threshold)
         {
@@ -2430,6 +2439,15 @@ namespace graphene { namespace net {
           // seconds ago, but they haven't done it yet.  Terminate the connection now
           wlog("Forcibly disconnecting peer ${peer} who failed to close their connection in a timely manner",
                ("peer", closing_peer->get_remote_endpoint()));
+          actions.to_disconnect_forcibly.push_back(closing_peer);
+        }
+        else if (closing_peer->their_state == peer_connection::their_connection_state::connection_rejected &&
+                 closing_peer->we_have_requested_close &&
+                 (closing_peer->get_send_progress_time() == fc::time_point::maximum() ||
+                  closing_peer->connection_closed_time < refused_hello_threshold))
+        {
+          // we refused its hello: once the rejection and our closing message are written there is nothing to wait for
+          dlog("closing the connection of ${peer}, whose hello we refused", ("peer", closing_peer->get_remote_endpoint()));
           actions.to_disconnect_forcibly.push_back(closing_peer);
         }
 
@@ -2986,6 +3004,16 @@ namespace graphene { namespace net {
              ("endpoint", originating_peer->get_remote_endpoint()));
         return;
       }
+      // a closing connection still delivers what the peer sent before it saw our closing message.  None of it is
+      // handled but the peer's own closing message, after which we close the socket
+      if (received_message.msg_type != core_message_type_enum::closing_connection_message_type &&
+          is_closing(originating_peer->shared_from_this()))
+      {
+        dlog("ignoring ${type} from ${endpoint}: its connection is closing",
+             ("type", graphene::net::core_message_type_enum(received_message.msg_type))
+             ("endpoint", originating_peer->get_remote_endpoint()));
+        return;
+      }
       if (originating_peer->their_state != peer_connection::their_connection_state::connection_accepted &&
           !is_handshake_message(received_message.msg_type))
       {
@@ -3135,7 +3163,9 @@ namespace graphene { namespace net {
         // the read loop goes on to the next message before the block is processed
         const message_in_progress* in_progress = originating_peer->get_block_message_in_progress();
         const fc::time_point arrival_completed = in_progress ? in_progress->last_progress : fc::time_point::now();
-        fc::async( [=, this]() { process_block_message(originating_peer, received_message, message_hash, arrival_completed); }, "process_block_msg");
+        // the task owns a reference: the connection may end, and the peer be deleted, before it runs
+        const peer_connection_ptr peer = originating_peer->shared_from_this();
+        fc::async( [=, this]() { process_block_message(peer.get(), received_message, message_hash, arrival_completed); }, "process_block_msg");
         break;
       }
       case core_message_type_enum::trx_message_type:
@@ -3159,7 +3189,10 @@ namespace graphene { namespace net {
         // to allow us to add messages in the future
         if (received_message.msg_type < core_message_type_enum::core_message_type_first ||
             received_message.msg_type > core_message_type_enum::core_message_type_last)
-          fc::async([=, this](){ process_ordinary_message(originating_peer, received_message, message_hash); }, "process_ord_msg");
+        {
+          const peer_connection_ptr peer = originating_peer->shared_from_this();
+          fc::async([=, this](){ process_ordinary_message(peer.get(), received_message, message_hash); }, "process_ord_msg");
+        }
         break;
       }
     }
@@ -4582,18 +4615,6 @@ namespace graphene { namespace net {
         return;
       }
 
-      // a connection that is closing keeps delivering what the peer sent before it saw our disconnect, but we
-      // won't send it any request, so its inventory is no source to fetch from
-      const peer_connection_ptr originating_peer_ptr = originating_peer->shared_from_this();
-      if (_closing_connections.find(originating_peer_ptr) != _closing_connections.end() ||
-          _terminating_connections.find(originating_peer_ptr) != _terminating_connections.end())
-      {
-        dlog("ignoring inventory of ${count} items from peer ${endpoint}: its connection is closing",
-             ("count", item_ids_inventory_message_received.item_hashes_available.size())
-             ("endpoint", originating_peer->get_remote_endpoint()));
-        return;
-      }
-
       if (item_ids_inventory_message_received.item_hashes_available.size() > GRAPHENE_NET_MAX_ITEM_IDS_PER_INVENTORY_MESSAGE)
       {
         wlog("peer ${endpoint} advertised ${count} items in one inventory message, more than the ${max} allowed, disconnecting from peer",
@@ -4955,57 +4976,68 @@ namespace graphene { namespace net {
         _delegate->connection_count_changed( _last_reported_number_of_connections );
       }
 
+      hand_back_requests_of_closing_peer(originating_peer);
+
+      schedule_peer_for_deletion(originating_peer_ptr);
+    } //on_connection_closed
+
+    // Called when the connection starts closing and again when it closed: what is handed back is cleared from the
+    // peer, so only the first call hands anything back.  A late copy the peer sends of an item handed back is not
+    // handled, as on_message() drops what a closing connection sends
+    void node_impl::hand_back_requests_of_closing_peer(peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
       // if we had delegated a firewall check to this peer, send it to another peer
-      if (originating_peer->firewall_check_state)
+      if (peer->firewall_check_state)
       {
-        if (originating_peer->firewall_check_state->requesting_peer != node_id_t())
+        if (peer->firewall_check_state->requesting_peer != node_id_t())
         {
           // it's a check we're doing for another node
-          firewall_check_state_data* firewall_check_state = originating_peer->firewall_check_state;
-          originating_peer->firewall_check_state = nullptr;
+          firewall_check_state_data* firewall_check_state = peer->firewall_check_state;
+          peer->firewall_check_state = nullptr;
           forward_firewall_check_to_next_available_peer(firewall_check_state);
         }
         else
         {
           // we were asking them to check whether we're firewalled.  we'll just let it
           // go for now
-          delete originating_peer->firewall_check_state;
+          delete std::exchange(peer->firewall_check_state, nullptr);
         }
       }
 
       // if we had requested any sync or regular items from this peer that we haven't
       // received yet, reschedule them to be fetched from another peer
-      if (!originating_peer->sync_items_requested_from_peer.empty())
+      if (!peer->sync_items_requested_from_peer.empty())
       {
-        for (const auto& sync_item : originating_peer->sync_items_requested_from_peer)
+        for (const auto& sync_item : peer->sync_items_requested_from_peer)
           _active_sync_requests.erase(sync_item);
-        for (const peer_connection_ptr& peer : _active_connections)
-          peer->reset_id_search_for_peer();
+        peer->sync_items_requested_from_peer.clear();
+        for (const peer_connection_ptr& active_peer : _active_connections)
+          active_peer->reset_id_search_for_peer();
         trigger_fetch_sync_items_loop();
       }
 
-      originating_peer->fetch_candidates.clear();
-      if (!originating_peer->items_requested_from_peer.empty())
+      peer->fetch_candidates.clear();
+      if (!peer->items_requested_from_peer.empty())
       {
         bool block_requeued = false;
-        for (const auto& item_and_time : originating_peer->items_requested_from_peer)
+        for (const auto& item_and_time : peer->items_requested_from_peer)
         {
           // as in on_item_not_available_message: don't reschedule fetches for blocks the chain
           // has already moved past while the request was in flight with the dead peer
           // nor for one asked of another peer already, when this one kept us waiting (rerequest_overdue_blocks())
-          bool still_needed = !is_block_requested_from_another_peer(originating_peer, item_and_time.first);
-          if (still_needed && item_and_time.first.item_type == block_message_type && originating_peer->advertise_blocks_by_block_id())
+          bool still_needed = !is_block_requested_from_another_peer(peer, item_and_time.first);
+          if (still_needed && item_and_time.first.item_type == block_message_type && peer->advertise_blocks_by_block_id())
             still_needed = classify_advertised_block_id(item_and_time.first.item_hash) == block_id_classification::fetchable;
           if (still_needed && queue_item_to_fetch_from_advertisers(item_and_time.first))
             block_requeued = block_requeued || item_and_time.first.item_type == block_message_type;
         }
+        peer->items_requested_from_peer.clear();
         trigger_fetch_items_loop(block_requeued);
       }
 
       discard_abandoned_sync_blocks();
-
-      schedule_peer_for_deletion(originating_peer_ptr);
-    } //on_connection_closed
+    }
 
     void node_impl::refresh_cached_chain_state()
     {
@@ -5927,7 +5959,8 @@ namespace graphene { namespace net {
             auto received_block_iter = _received_sync_items.find(peer->ids_of_items_to_get.front());
             if (received_block_iter != _received_sync_items.end())
             {
-              const block_id_type& received_block_id = received_block_iter->full_block->get_block_id();
+              // a copy: the block is erased from _received_sync_items below while the id is still used
+              const block_id_type received_block_id = received_block_iter->full_block->get_block_id();
               // remove from front of any other peer's item to get list
               for (const peer_connection_ptr& peer : _active_connections)
               {
@@ -6307,6 +6340,12 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       // keep the peer from being deleted until we're done processing this message
       peer_connection_ptr peer = originating_peer->shared_from_this();
+      // the connection may have started closing since the message arrived: what it owed was handed back then
+      if (is_closing(peer))
+      {
+        dlog("ignoring a block from ${endpoint}: its connection is closing", ("endpoint", originating_peer->get_remote_endpoint()));
+        return;
+      }
 
       // the message may be either a uncompressed or a compressed block message.  Either way
       // we just want to convert it to a full_block
@@ -7951,6 +7990,7 @@ namespace graphene { namespace net {
               ("peer", peer->get_remote_endpoint())
               ("count", _active_connections.size())
               ("hosts", spread.hosts)("ipv4", spread.ipv4)("ipv6", spread.ipv6));
+      hand_back_requests_of_closing_peer(peer.get());
     }
 
     void node_impl::move_peer_to_terminating_list(const peer_connection_ptr& peer)
@@ -7966,6 +8006,12 @@ namespace graphene { namespace net {
               ("peer", peer->get_remote_endpoint())
               ("count", _active_connections.size())
               ("hosts", spread.hosts)("ipv4", spread.ipv4)("ipv6", spread.ipv6));
+    }
+
+    bool node_impl::is_closing(const peer_connection_ptr& peer) const
+    {
+      return _active_connections.find(peer) == _active_connections.end() &&
+             _handshaking_connections.find(peer) == _handshaking_connections.end();
     }
 
 
@@ -8222,7 +8268,15 @@ namespace graphene { namespace net {
                                          const fc::oexception& error /* = fc::oexception() */)
     {
       VERIFY_CORRECT_THREAD();
-      move_peer_to_closing_list(peer_to_disconnect->shared_from_this());
+      const peer_connection_ptr peer = peer_to_disconnect->shared_from_this();
+      // a connection closes once: one closing message, and the deadline (connection_closed_time) set when it started
+      if (is_closing(peer))
+      {
+        dlog("not disconnecting ${peer} for ${reason}: its connection is closing already",
+             ("peer", peer_to_disconnect->get_remote_endpoint())("reason", reason_for_disconnect));
+        return;
+      }
+      move_peer_to_closing_list(peer);
 
       const fc::exception disconnect_reason = error ? *error : fc::exception(FC_LOG_MESSAGE(info, reason_for_disconnect.c_str()));
       peer_to_disconnect->record_connection_closed_error(disconnect_reason, caused_by_error);
@@ -8625,6 +8679,9 @@ namespace graphene { namespace net {
       info["node_public_key"] = _node_public_key;
       info["node_id"] = _node_id;
       info["firewalled"] = _is_firewalled;
+      info["handshaking_connection_count"] = (uint32_t)_handshaking_connections.size();
+      info["closing_connection_count"] = (uint32_t)_closing_connections.size();
+      info["terminating_connection_count"] = (uint32_t)_terminating_connections.size();
       return info;
     }
     fc::variant_object node_impl::network_get_usage_stats() const
@@ -9370,6 +9427,13 @@ namespace graphene { namespace net {
       ++_transactions;
     else
       _block_requests.emplace(item, block_request{block_deadline, fc::time_point()});
+  }
+
+  void requested_items::clear()
+  {
+    _items.clear();
+    _block_requests.clear();
+    _transactions = 0;
   }
 
   void requested_items::erase(const_iterator iter)

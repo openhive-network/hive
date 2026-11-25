@@ -159,8 +159,12 @@ order still holds, but the reapply trims the pool below all three, so they engag
       (held-back replies and inventory count, since one of them is queued whenever the queue empties)
    6. keepalive (not a disconnect): no message for half the inactivity timeout, so we ask for the time
    7. sync stalled: we need sync blocks from the peer and nothing from it is processed, requested or queued
-4. **Closing connections** that didn't close within `PEER_DISCONNECT_TIMEOUT`, and terminated ones that didn't finish
-   within `FAILED_TERMINATE_TIMEOUT_SECONDS`.
+4. **Closing connections** that didn't close within `PEER_DISCONNECT_TIMEOUT`, counted from the first disconnect
+   (a connection closes once: a later disconnect of it does nothing), a connection whose hello we refused once our
+   messages to it are written or `REFUSED_HELLO_CLOSE_SEC` after it started closing, and terminated ones that didn't
+   finish within `FAILED_TERMINATE_TIMEOUT_SECONDS` (deleted then). When a connection starts closing, the sync blocks
+   and items asked of it and a firewall check delegated to it are handed to other peers, and nothing it sends is
+   handled any more but its closing message.
 5. **Peer expansion** (stall rule 3, starts only while our head is behind), **silent-peer replacement**
    (stall rule 4, only while our head is not behind) and then the **sync restart** (stall rule 2), after the
    disconnects above. Silent-peer replacement drops a peer that for `silent_peer_disconnect_timeout` (30 min) relayed
@@ -409,6 +413,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_BLOCK_REQUEST_TIMEOUTS_WHILE_DOWNLOADING` | `2` | timeouts | block request bound while its bytes arrive; such a request leaves the per-block cap | reasoned |
 | `GRAPHENE_NET_SEND_STALL_DISCONNECT_SEC` | `60` | s | the slow-reader rule | reasoned |
 | `GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT` | `20` | s | peer asked to close must close within it | inherited/reasoned |
+| `GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC` | `2` | s | a connection whose hello we refused is closed by then, or once our messages are written | reasoned |
 | `GRAPHENE_NET_FAILED_TERMINATE_TIMEOUT_SECONDS` | `120` | s | terminated connection deleted after it | inherited/reasoned |
 | `GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_COUNT` | `5` | disconnects | invalid-block breaker trips at this many | reasoned |
 | `GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_WINDOW_SEC` | `60` | s | its window | reasoned |
