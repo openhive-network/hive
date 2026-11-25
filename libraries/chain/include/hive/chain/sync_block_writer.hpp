@@ -75,17 +75,25 @@ namespace hive { namespace chain {
      * @param original_head_block_number num of current/former (fork) head
      * @param apply_block_extended call when trying to build a fork
      * @param pop_block_extended call when trying to rewind a fork
+     * @return false if the switch was refused because it would pop the last irreversible block: nothing was popped
+     *         or applied, the head of the fork database is the original head again and the blocks of the new branch
+     *         (and any built on them) are removed from it. True if the switch was made; a failed switch throws.
      */
-    void switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
+    bool switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
       uint32_t skip, const block_flow_control* pushed_block_ctrl,
       const block_id_type original_head_block_id, const uint32_t original_head_block_number,
       apply_block_t apply_block_extended, pop_block_t pop_block_extended );
 
   private:
+    /// The higher of the fork database's oldest block (nothing below it can be restored) and the state's last
+    /// irreversible block (no undo state is kept for it or below)
+    uint32_t get_last_irreversible_block_num() const;
+
     block_storage_i&      _block_storage;
     fork_db_block_reader  _reader;
     fork_database         _fork_db;
     bool                  _is_at_live_sync = false;
+    uint32_t              _last_refused_switch_head_num = 0; /// so a refused switch is logged once per height
     database&             _db; /// Needed only for notification purposes.
     application&          _app; /// Needed only for notification purposes.
   };

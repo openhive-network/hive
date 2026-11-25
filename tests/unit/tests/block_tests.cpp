@@ -1310,6 +1310,271 @@ BOOST_AUTO_TEST_CASE(fast_confirm_plus_out_of_order_blocks)
   }
 }
 
+namespace
+{
+  /// Approves @p block in the name of every scheduled witness but its producer
+  void approve_block( database_fixture& fixture, const database& db, const std::shared_ptr<full_block_type>& block,
+                      const fc::ecc::private_key& key )
+  {
+    const witness_schedule_object& wso = db.get_witness_schedule_object_for_irreversibility();
+    for( uint32_t i = 0; i < wso.num_scheduled_witnesses; ++i )
+    {
+      const account_name_type& witness = wso.current_shuffled_witnesses[ i ];
+      if( witness == block->get_block_header().witness )
+        continue;
+      witness_block_approve_operation approve_op;
+      approve_op.witness = witness;
+      approve_op.block_id = block->get_block_id();
+      fixture.push_transaction( approve_op, key );
+    }
+  }
+
+  /// The head, last irreversible block and fork database head of a node
+  struct chain_position
+  {
+    chain_position( const database& db, const block_read_i& reader )
+      : head_id( db.head_block_id() ), head_num( db.head_block_num() ),
+        last_irreversible( db.get_last_irreversible_block_num() ), fork_db_head_id( reader.head_block_id() ) {}
+
+    void check_same( const database& db, const block_read_i& reader ) const
+    {
+      BOOST_CHECK_EQUAL( db.head_block_num(), head_num );
+      BOOST_CHECK_EQUAL( db.head_block_id(), head_id );
+      BOOST_CHECK_EQUAL( db.get_last_irreversible_block_num(), last_irreversible );
+      BOOST_CHECK_EQUAL( reader.head_block_id(), fork_db_head_id );
+    }
+
+    block_id_type head_id;
+    uint32_t head_num;
+    uint32_t last_irreversible;
+    block_id_type fork_db_head_id;
+  };
+
+  /// Generates blocks until the real witnesses are active (head #65) and makes the head irreversible.  Before that,
+  /// for each of @p producers, puts a block at the head's height on top of #64 into the fork database (the producer
+  /// names don't matter, the blocks are never applied); they are returned in that order.
+  std::vector< std::shared_ptr<full_block_type> > set_up_irreversible_head( clean_database_fixture& fixture,
+    const fc::ecc::private_key& key, const std::vector< std::string >& producers = {} )
+  {
+    database& db = *fixture.db;
+    fixture.generate_blocks( 63 );
+    BOOST_REQUIRE_EQUAL( db.head_block_num(), 65u );
+    BOOST_REQUIRE_LT( db.get_last_irreversible_block_num(), 64u );
+
+    const block_id_type block_64_id = fixture.get_block_reader().get_block_by_number( 64 )->get_block_id();
+    std::vector< std::shared_ptr<full_block_type> > siblings;
+    for( const std::string& producer : producers )
+    {
+      siblings.push_back( empty_block_on( block_64_id, producer ) );
+      BOOST_REQUIRE( !PUSH_BLOCK( fixture.get_chain_plugin(), siblings.back() ) );
+    }
+
+    approve_block( fixture, db, fixture.get_block_reader().get_block_by_number( 65 ), key );
+    BOOST_REQUIRE_EQUAL( db.get_last_irreversible_block_num(), 65u );
+    for( const auto& sibling : siblings )
+      BOOST_REQUIRE( fixture.get_block_reader().is_known_block( sibling->get_block_id() ) );
+    return siblings;
+  }
+}
+
+/// A switch whose first new block fails, starting from the last irreversible block itself, goes back to the
+/// original chain: the head, its state and the fork database head are those from before the switch.
+BOOST_AUTO_TEST_CASE( failed_fork_switch_from_last_irreversible_block_restores_original_chain )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_account_priv_key = fc::ecc::private_key::regenerate( fc::sha256::hash( string( "init_key" ) ) );
+    set_up_irreversible_head( fixture1, init_account_priv_key );
+
+    fixture1.account_create( "alice", init_account_priv_key.get_public_key() );
+    fixture1.generate_block();
+    BOOST_REQUIRE_EQUAL( db1.head_block_num(), 66u );
+    BOOST_REQUIRE_EQUAL( db1.get_last_irreversible_block_num(), 65u );
+    BOOST_REQUIRE( db1.find_account( "alice" ) != nullptr );
+    const chain_position before( db1, fixture1.get_block_reader() );
+
+    // the empty blocks have no timestamp, so the first one fails its header check
+    const auto bad_block = empty_block_on( fixture1.get_block_reader().get_block_by_number( 65 )->get_block_id(), HIVE_INIT_MINER_NAME );
+    const auto branch_tip = empty_block_on( bad_block->get_block_id(), HIVE_INIT_MINER_NAME );
+    BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, bad_block ) );
+    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, branch_tip ), fc::exception );
+
+    before.check_same( db1, fixture1.get_block_reader() );
+    BOOST_CHECK( db1.find_account( "alice" ) != nullptr );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( bad_block->get_block_id() ) );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( branch_tip->get_block_id() ) );
+    fixture1.validate_database();
+
+    fixture1.generate_block();
+    BOOST_CHECK_EQUAL( db1.head_block_num(), 67u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// The same for a switch started by approvals of a block of another branch of equal length.
+BOOST_AUTO_TEST_CASE( failed_approved_fork_switch_from_last_irreversible_block_restores_original_chain )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_account_priv_key = fc::ecc::private_key::regenerate( fc::sha256::hash( string( "init_key" ) ) );
+    set_up_irreversible_head( fixture1, init_account_priv_key );
+
+    fixture1.account_create( "alice", init_account_priv_key.get_public_key() );
+    fixture1.generate_block();
+    BOOST_REQUIRE_EQUAL( db1.head_block_num(), 66u );
+    BOOST_REQUIRE_EQUAL( db1.get_last_irreversible_block_num(), 65u );
+    const chain_position before( db1, fixture1.get_block_reader() );
+
+    const auto bad_block = empty_block_on( fixture1.get_block_reader().get_block_by_number( 65 )->get_block_id(), HIVE_INIT_MINER_NAME );
+    BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, bad_block ) );
+    BOOST_CHECK_NO_THROW( approve_block( fixture1, db1, bad_block, init_account_priv_key ) );
+
+    before.check_same( db1, fixture1.get_block_reader() );
+    BOOST_CHECK( db1.find_account( "alice" ) != nullptr );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( bad_block->get_block_id() ) );
+    fixture1.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A longer branch that leaves the chain below the last irreversible block is not switched to: nothing is popped,
+/// the branch is removed from the fork database and the block that completed it is reported as ignored, not as
+/// an error.
+BOOST_AUTO_TEST_CASE( fork_switch_below_last_irreversible_block_is_refused )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_account_priv_key = fc::ecc::private_key::regenerate( fc::sha256::hash( string( "init_key" ) ) );
+    const auto siblings = set_up_irreversible_head( fixture1, init_account_priv_key, { "producera", "producerb" } );
+    const chain_position before( db1, fixture1.get_block_reader() );
+
+    for( const auto& sibling : siblings )
+    {
+      const auto branch_tip = empty_block_on( sibling->get_block_id(), HIVE_INIT_MINER_NAME );
+      existing_block_flow_control block_ctrl( branch_tip );
+      bool switched = true;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl, 0 ) );
+      BOOST_CHECK( !switched );
+      BOOST_CHECK( block_ctrl.ignored() );
+      BOOST_CHECK( !block_ctrl.forked() );
+
+      before.check_same( db1, fixture1.get_block_reader() );
+      BOOST_CHECK( !fixture1.get_block_reader().is_known_block( sibling->get_block_id() ) );
+      BOOST_CHECK( !fixture1.get_block_reader().is_known_block( branch_tip->get_block_id() ) );
+    }
+    fixture1.validate_database();
+
+    fixture1.generate_block();
+    BOOST_CHECK_EQUAL( db1.head_block_num(), 66u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// The same for a switch started by approvals: the approvals are accepted, the node stays where it was.
+BOOST_AUTO_TEST_CASE( approved_fork_switch_below_last_irreversible_block_is_refused )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_account_priv_key = fc::ecc::private_key::regenerate( fc::sha256::hash( string( "init_key" ) ) );
+    const auto siblings = set_up_irreversible_head( fixture1, init_account_priv_key, { "producera", "producerb" } );
+
+    // a witness's approval counts only if it is for a higher block than the one before, so each attempt is a
+    // block higher
+    for( const auto& sibling : siblings )
+    {
+      fixture1.generate_block();
+      BOOST_REQUIRE_EQUAL( db1.get_last_irreversible_block_num(), 65u );
+      const chain_position before( db1, fixture1.get_block_reader() );
+
+      // as long as the head, so it is stored without a switch
+      std::vector< std::shared_ptr<full_block_type> > branch{ sibling };
+      while( branch.back()->get_block_num() < db1.head_block_num() )
+      {
+        branch.push_back( empty_block_on( branch.back()->get_block_id(), HIVE_INIT_MINER_NAME ) );
+        BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, branch.back() ) );
+      }
+
+      BOOST_CHECK_NO_THROW( approve_block( fixture1, db1, branch.back(), init_account_priv_key ) );
+
+      before.check_same( db1, fixture1.get_block_reader() );
+      for( const auto& block : branch )
+        BOOST_CHECK( !fixture1.get_block_reader().is_known_block( block->get_block_id() ) );
+    }
+    fixture1.validate_database();
+
+    fixture1.generate_block();
+    BOOST_CHECK_EQUAL( db1.head_block_num(), 68u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A switch that fails after one of the new blocks became irreversible stays on the new branch, even though it
+/// is shorter than the original one.
+BOOST_AUTO_TEST_CASE( failed_fork_switch_keeps_block_made_irreversible_during_switch )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    const auto init_account_priv_key = fc::ecc::private_key::regenerate( fc::sha256::hash( string( "init_key" ) ) );
+    fixture1.generate_blocks( 63 );
+    BOOST_REQUIRE_EQUAL( db1.head_block_num(), 65u );
+
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    for( uint32_t block_num = 1; block_num <= db1.head_block_num(); ++block_num )
+    {
+      PUSH_BLOCK( chain_plugin2, fixture1.get_block_reader().get_block_by_number( block_num ) );
+      // the fixture applies the hardforks to db1 after block 1, do the same thing to db2 here
+      if( block_num == 1 )
+        db2.set_hardfork( 26 );
+    }
+    BOOST_REQUIRE_EQUAL( db1.head_block_id(), db2.head_block_id() );
+    const auto block_65 = fixture1.get_block_reader().get_block_by_number( 65 );
+    approve_block( fixture1, db1, block_65, init_account_priv_key );
+    approve_block( fixture2, db2, block_65, init_account_priv_key );
+    BOOST_REQUIRE_EQUAL( db2.get_last_irreversible_block_num(), 65u );
+
+    // db2's own branch: two blocks, the first one a slot later than db1's block at that height, so they differ
+    witness::block_producer block_producer2( chain_plugin2 );
+    for( uint32_t slot : { 2, 1 } )
+      GENERATE_BLOCK( block_producer2, db2.get_slot_time( slot ), db2.get_scheduled_witness( slot ),
+                      init_account_priv_key, database::skip_nothing );
+    BOOST_REQUIRE_EQUAL( db2.head_block_num(), 67u );
+    BOOST_REQUIRE_EQUAL( db2.get_last_irreversible_block_num(), 65u );
+    const block_id_type db2_original_head = db2.head_block_id();
+
+    // db1's branch: a valid block, approved by the witnesses before db2 has it, then a bad block and one more
+    fixture1.generate_block();
+    const auto good_block = fixture1.get_block_reader().get_block_by_number( 66 );
+    BOOST_REQUIRE_NE( good_block->get_block_id(), fixture2.get_block_reader().get_block_by_number( 66 )->get_block_id() );
+    const auto bad_block = empty_block_on( good_block->get_block_id(), HIVE_INIT_MINER_NAME );
+    const auto branch_tip = empty_block_on( bad_block->get_block_id(), HIVE_INIT_MINER_NAME );
+    approve_block( fixture2, db2, good_block, init_account_priv_key );
+    BOOST_REQUIRE_EQUAL( db2.head_block_id(), db2_original_head );
+
+    // the last block arrives first, so the branch links, and the switch starts, only when its first block arrives
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, branch_tip ), unlinkable_block_exception );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, bad_block ), unlinkable_block_exception );
+    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin2, good_block ), fc::exception );
+
+    BOOST_CHECK_EQUAL( db2.head_block_id(), good_block->get_block_id() );
+    BOOST_CHECK_EQUAL( db2.get_last_irreversible_block_num(), 66u );
+    BOOST_CHECK_EQUAL( fixture2.get_block_reader().head_block_id(), good_block->get_block_id() );
+    BOOST_CHECK( !fixture2.get_block_reader().is_known_block( bad_block->get_block_id() ) );
+    fixture2.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE( duplicate_transactions )
 {
   try {

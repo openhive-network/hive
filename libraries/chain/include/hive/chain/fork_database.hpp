@@ -72,6 +72,9 @@ namespace hive { namespace chain {
 
       void                             start_block(const std::shared_ptr<full_block_type>& full_block);
       void                             remove(block_id_type b);
+      /// Makes @p new_head the head, then removes the block @p first_block_id and every linked block built on it;
+      /// @p new_head must not be one of them
+      void                             discard_branch(const block_id_type& first_block_id, item_ptr new_head);
       void                             set_head(item_ptr h);
       const item_ptr                   get_head() const;
       bool                             is_known_block(const block_id_type& id)const;

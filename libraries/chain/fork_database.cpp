@@ -466,6 +466,24 @@ void fork_database::remove(block_id_type id)
   });
 }
 
+void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr new_head)
+{
+  with_write_lock( [&]() {
+    _head = std::move( new_head );
+    auto& id_idx = _index.get<block_id>();
+    const auto& prev_idx = _index.get<by_previous>();
+    std::vector<block_id_type> to_remove{ first_block_id };
+    while( !to_remove.empty() )
+    {
+      const block_id_type id = to_remove.back();
+      to_remove.pop_back();
+      for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
+        to_remove.push_back( (*itr)->get_block_id() );
+      id_idx.erase( id );
+    }
+  });
+}
+
 uint32_t fork_database::get_last_irreversible_block_num() const
 {
   return with_read_lock([&]() {

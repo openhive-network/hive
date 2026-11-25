@@ -1169,6 +1169,7 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
     }
 
     auto sf = [&]( std::shared_ptr<full_block_type> new_head_block, uint32_t old_last_irreversible )-> std::optional< uint32_t > {
+      bool switched = false;
       try
       {
         hive::chain::detail::without_pending_transactions( db, existing_block_flow_control( new_head_block ),
@@ -1179,7 +1180,7 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
               uint32_t new_head_block_num = new_head_block->get_block_num();
 
               uint32_t skip = db.get_node_skip_flags();
-              default_block_writer->switch_forks( 
+              switched = default_block_writer->switch_forks(
                 new_head_block_id,
                 new_head_block_num,
                 skip,
@@ -1191,7 +1192,8 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
                 [&] ( const block_id_type end_block ) -> uint32_t
                   { return db.pop_block_extended( end_block ); }
                 );
-              theApp.notify_fork(new_head_block_num, new_head_block_id.str());
+              if( switched )
+                theApp.notify_fork(new_head_block_num, new_head_block_id.str());
 
               // when we switch forks, irreversibility will be re-evaluated at the end of every block pushed
               // on the new fork, so we don't need to mark the block as irreversible here
@@ -1204,6 +1206,9 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
       {
         return std::optional< uint32_t >( old_last_irreversible );
       }
+      // a refused switch left the node on its chain, where the candidate irreversible block isn't
+      if( !switched )
+        return std::optional< uint32_t >( old_last_irreversible );
       return std::optional< uint32_t >();
     }; // end sf lambda
 
