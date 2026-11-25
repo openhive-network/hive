@@ -60,10 +60,10 @@ However, if you prefer to build from source, we also provide [build instructions
 
 Building a `hived` docker image is described in detail here: [Building hived as a docker image](doc/building.md#building-hived-as-a-docker-image).
 
-If you'd like to use our pre-built official binary images, download them from the Docker Hub registry with the specific version tag. For example, to use version 1.28.9, run:
+If you'd like to use our pre-built official binary images, download them from the Docker Hub registry with the specific version tag. For example, to use version 1.28.10, run:
 
 ```
-docker pull hiveio/hive:1.28.9
+docker pull hiveio/hive:1.28.10
 ```
 
 Please note that the `latest` tag is not supported; you must explicitly specify the version tag to avoid issues with new versions that require replay.
