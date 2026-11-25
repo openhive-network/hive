@@ -300,6 +300,7 @@ namespace graphene { namespace net {
       uint32_t get_tail_block_num() const override;
       bool is_at_live_sync() override;
       pending_transaction_pool_size get_pending_transaction_pool_size() const override;
+      uint32_t get_maximum_transaction_size() const override;
       void set_transaction_release_callback(transaction_release_callback release) override;
       uint32_t estimate_last_known_fork_from_git_revision_timestamp(uint32_t unix_timestamp) const override;
       void error_encountered(const std::string& message, const fc::oexception& error) override;
@@ -429,7 +430,8 @@ namespace graphene { namespace net {
       fc::promise<void>::ptr        _retrigger_advertise_inventory_loop_promise;
       fc::future<void>              _advertise_inventory_loop_done;
       std::set<std::shared_ptr<full_block_type>> _new_block_inventory;
-      std::set<std::shared_ptr<full_transaction_type>> _new_transaction_inventory;
+      /// in the order they were validated or released, so a transaction is advertised after those it depends on
+      std::vector<std::shared_ptr<full_transaction_type>> _new_transaction_inventory;
       // @}
 
       fc::future<void>     _terminate_inactive_connections_loop_done;
@@ -581,6 +583,8 @@ namespace graphene { namespace net {
       in_flight_limit _transactions_in_flight;
       /// since when the transactions in flight have been at maximum_transactions_in_flight, while they are
       std::optional<fc::time_point> _in_flight_cap_reached_since;
+      /// whether the last fetch pass had no room left below maximum_transactions_in_flight, so a validation result wakes the next
+      bool _fetch_bound_by_in_flight_cap = false;
       /// bytes of the transactions received from peers whose validation results have not been applied yet
       uint64_t _transaction_bytes_being_validated = 0;
       /// the mean size of the transactions peers sent us that validated, the size expected of a transaction
@@ -627,6 +631,8 @@ namespace graphene { namespace net {
         size_t transactions = 0;
         bool done = false;
         std::vector<item_id> item_ids;
+        /// where the transactions taken newest first (fetch_candidate_order::newest_first) begin in item_ids, if any
+        std::optional<size_t> newest_first_from;
       };
       /// the peers listed in a pass of fetch_items_loop()
       struct fetch_pass
@@ -634,6 +640,8 @@ namespace graphene { namespace net {
         std::vector<peer_and_items_to_fetch> peers;
         /// each listed peer, and whether it ranks as an idle block source (see judge_fetch_candidate())
         std::unordered_map<const peer_connection*, bool> idle_block_sources;
+        /// how many more transactions the pass may request below maximum_transactions_in_flight (the maximum for no cap)
+        size_t in_flight_room = std::numeric_limits<size_t>::max();
       };
       void fetch_items_loop();
       fetch_pass list_peers_for_fetch_pass(fc::time_point pass_start, transaction_fetch_gate& gate,
@@ -663,11 +671,14 @@ namespace graphene { namespace net {
        */
       uint64_t transaction_bytes_on_their_way() const;
       /**
-       * The bytes expected of a transaction requested from @p peer: its own recent mean once it has sent us one, and
-       * until then the mean of the transactions peers sent us that validated.  A peer that never delivers one can't
-       * make each of its requests count as a transaction of the largest size against the fetch gate's headroom
+       * The bytes expected of a transaction requested from @p peer: its own recent mean once it has sent us one the
+       * chain accepted, and until then the mean of the transactions peers sent us that validated.  A peer that never
+       * delivers a valid one can't make each of its requests count as a transaction of the largest size against the
+       * fetch gate's headroom
        */
       uint64_t expected_transaction_bytes(const peer_connection& peer) const;
+      /// the largest transaction the chain accepts now (node_delegate::get_maximum_transaction_size()), no limit while unknown
+      size_t largest_transaction_size() const;
       /**
        * Asks another peer that advertised it for each block whose outstanding requests are all past their deadlines
        * (see block_request_deadline()), while fewer than GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK are, and
@@ -1774,6 +1785,7 @@ namespace graphene { namespace net {
 
         fetch_pass pass = list_peers_for_fetch_pass(iteration_start, gate, next_peer_unblocked_time);
         take_fetch_turns(pass, gate, next_peer_unblocked_time);
+        _fetch_bound_by_in_flight_cap = pass.in_flight_room == 0;
 
         const fc::time_point next_minimum_due = _fetch_minimum_schedule.record_pass(gate, iteration_start);
         ++_statistics.fetch.wakes;
@@ -1812,8 +1824,14 @@ namespace graphene { namespace net {
     {
       // candidates as old as the expired items are dropped too, so that none the gate holds back outlives them
       const fc::time_point oldest_candidate_to_keep = oldest_item_timestamp_to_fetch();
-      const uint32_t in_flight = _transactions_in_flight.in_flight();
+      // the transactions requested and not received yet count against the cap too: they will wait for validation
+      uint32_t in_flight = _transactions_in_flight.in_flight();
+      for (const peer_connection_ptr& peer : _active_connections)
+        in_flight += peer->items_requested_from_peer.transactions();
+      const uint32_t in_flight_cap = _node_configuration.maximum_transactions_in_flight;
       fetch_pass pass;
+      if (in_flight_cap != 0)
+        pass.in_flight_room = in_flight < in_flight_cap ? in_flight_cap - in_flight : 0;
       for (const peer_connection_ptr& peer : _active_connections)
       {
         _fetch_turn_order.visit(peer.get(), pass.peers.size());
@@ -1825,8 +1843,7 @@ namespace graphene { namespace net {
         if (transaction_fetching_inhibited && peer->fetch_candidates.has_transactions() &&
             peer->transaction_fetching_inhibited_until > pass_start)
           next_peer_unblocked_time = std::min(peer->transaction_fetching_inhibited_until, next_peer_unblocked_time);
-        const size_t window = transaction_fetch_window(transaction_fetching_inhibited, in_flight,
-                                                       _node_configuration.maximum_transactions_in_flight,
+        const size_t window = transaction_fetch_window(transaction_fetching_inhibited, in_flight, in_flight_cap,
                                                        peer->received_transaction_size.transactions_to_request(peer->items_requested_from_peer.transactions()));
         const size_t max_transactions = gate.transactions_to_request(window, [&]() { return has_transaction_to_fetch(peer); });
         if (max_transactions == 0 && !peer->fetch_candidates.has_blocks())
@@ -1844,26 +1861,52 @@ namespace graphene { namespace net {
     // advertised it (see judge_fetch_candidate()); one asked and not delivering is replaced soon
     // (rerequest_overdue_blocks()).  The turns start after the peer that took the last transaction before (see
     // fetch_turn_order), so a headroom worth a few transactions per pass, or the gate's minimum, is spread over the
-    // peers from pass to pass
+    // peers from pass to pass.  In a pass that has only the gate's minimum to give, each round goes first to the peers
+    // whose deliveries the chain accepted, the most accepted first, and while one of them can still take transactions
+    // the others get no more than GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS of the minimum; within the
+    // headroom a peer is asked only up to its share of it (transaction_fetch_gate::peer_share()).  The pass requests
+    // no more transactions than maximum_transactions_in_flight leaves room for.
+    // The minimum takes each peer's newest candidates first, so its transactions are put back into the order they
+    // were advertised in: one that depends on another advertised before it is requested, and so validated, after it
     void node_impl::take_fetch_turns(fetch_pass& pass, transaction_fetch_gate& gate, fc::time_point& next_peer_unblocked_time)
     {
-      _fetch_turn_order.take_turns(pass.peers.size(), [&](size_t turn)
+      size_t accepted_peers_taking = std::count_if(pass.peers.begin(), pass.peers.end(), [](const peer_and_items_to_fetch& listed) {
+        return listed.include_transactions && listed.peer->transactions_accepted > 0;
+      });
+      size_t minimum_to_new_peers = 0;
+      const bool minimum_only = gate.next_request_is_minimum();
+      _fetch_turn_order.take_turns(pass.peers.size(),
+        [&](size_t turn) { return minimum_only ? pass.peers[turn].peer->transactions_accepted : 0; },
+        [&](size_t turn)
       {
         peer_and_items_to_fetch& peer_and_items = pass.peers[turn];
         if (peer_and_items.done)
           return false;
         const peer_connection_ptr& peer = peer_and_items.peer;
-        const bool include_transactions = peer_and_items.include_transactions &&
-                                          gate.may_request_more([&]() { return has_transaction_to_fetch(peer); });
-        const fetch_candidate_order order = include_transactions && gate.next_request_is_minimum() ? fetch_candidate_order::newest_first
-                                                                                                    : fetch_candidate_order::oldest_first;
+        const bool accepted_peer = peer->transactions_accepted > 0;
+        const auto finish = [&]() {
+          peer_and_items.done = true;
+          if (accepted_peer && peer_and_items.include_transactions)
+            --accepted_peers_taking;
+        };
+        bool include_transactions = peer_and_items.include_transactions && pass.in_flight_room > 0 &&
+                                    gate.may_request_more([&]() { return has_transaction_to_fetch(peer); });
+        const bool minimum = include_transactions && gate.next_request_is_minimum();
+        // a peer whose deliveries were never accepted waits for those ranked before it, past its share of the minimum
+        const bool waits = minimum && !accepted_peer && accepted_peers_taking > 0 &&
+                           minimum_to_new_peers >= GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS;
+        if (waits || (include_transactions && !minimum &&
+                      uint64_t(peer->items_requested_from_peer.transactions()) * expected_transaction_bytes(*peer) >= gate.peer_share()))
+          include_transactions = false;
+        const fetch_candidate_order order = minimum ? fetch_candidate_order::newest_first : fetch_candidate_order::oldest_first;
         const std::optional<item_id> item_id_to_fetch =
           peer->fetch_candidates.take_next(include_transactions, order,
                                            [&](const item_id& candidate) { return judge_fetch_candidate(peer, candidate, pass.idle_block_sources); },
                                            _statistics.fetch.candidates_examined);
         if (!item_id_to_fetch)
         {
-          peer_and_items.done = true;
+          if (!waits)
+            finish();
           return false;
         }
         const fc::time_point now = fc::time_point::now();
@@ -1882,16 +1925,25 @@ namespace graphene { namespace net {
           _transaction_inventory.keep(item_id_to_fetch->item_hash, now);
           gate.record_request(expected_transaction_bytes(*peer));
           _fetch_turn_order.record_transaction(peer.get());
+          --pass.in_flight_room;
+          if (minimum && !accepted_peer)
+            ++minimum_to_new_peers;
+          if (minimum && !peer_and_items.newest_first_from)
+            peer_and_items.newest_first_from = peer_and_items.item_ids.size();
         }
         peer_and_items.item_ids.push_back(*item_id_to_fetch);
         // the peer's blocks are all taken before its first transaction, so a peer that reaches
         // its transaction limit has nothing more to give in this pass
-        if (item_id_to_fetch->item_type == graphene::net::block_message_type)
-          peer_and_items.done = ++peer_and_items.blocks >= GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_NORMAL_OPERATION;
-        else
-          peer_and_items.done = ++peer_and_items.transactions >= peer_and_items.max_transactions;
+        if (item_id_to_fetch->item_type == graphene::net::block_message_type
+              ? ++peer_and_items.blocks >= GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_NORMAL_OPERATION
+              : ++peer_and_items.transactions >= peer_and_items.max_transactions)
+          finish();
         return true;
       });
+      // the oldest first ones were all queued before the newest first ones (the two ends of the peer's lane)
+      for (peer_and_items_to_fetch& peer_and_items : pass.peers)
+        if (peer_and_items.newest_first_from)
+          std::reverse(peer_and_items.item_ids.begin() + *peer_and_items.newest_first_from, peer_and_items.item_ids.end());
     }
 
     // Blocks come first (they were taken first), then the transactions, in requests of at most
@@ -1951,6 +2003,12 @@ namespace graphene { namespace net {
     uint64_t node_impl::expected_transaction_bytes(const peer_connection& peer) const
     {
       return peer.received_transaction_size.recorded() ? peer.received_transaction_size.mean() : _validated_transaction_size.mean();
+    }
+
+    size_t node_impl::largest_transaction_size() const
+    {
+      const uint32_t largest = _delegate->get_maximum_transaction_size();
+      return largest != 0 ? largest : std::numeric_limits<size_t>::max();
     }
 
     // A peer that withholds a block it advertised (it was asked because it was idle, or proven, when the block came)
@@ -2087,7 +2145,7 @@ namespace graphene { namespace net {
         dlog("beginning an iteration of advertise inventory");
         // swap inventory into local variable, clearing the node's copy
         std::set<std::shared_ptr<full_block_type>> block_inventory_to_advertise;
-        std::set<std::shared_ptr<full_transaction_type>> transaction_inventory_to_advertise;
+        std::vector<std::shared_ptr<full_transaction_type>> transaction_inventory_to_advertise;
 
         block_inventory_to_advertise.swap(_new_block_inventory);
         transaction_inventory_to_advertise.swap(_new_transaction_inventory);
@@ -6640,8 +6698,6 @@ namespace graphene { namespace net {
         originating_peer->items_requested_from_peer.erase(iter);
         originating_peer->items_requested_from_peer.record_transaction_delivery(message_receive_time);
         originating_peer->transaction_busy_time.record_delivery(message_receive_time);
-        originating_peer->received_transaction_size.record(full_transaction->get_transaction_size());
-        _transaction_bytes_being_validated += full_transaction->get_transaction_size();
         // a busy peer's replies to us are draining
         const bool backlog_drained = std::exchange(originating_peer->transaction_replies_backlogged, false);
         if (originating_peer->idle() || backlog_drained)
@@ -6649,6 +6705,19 @@ namespace graphene { namespace net {
         else if (!window_had_room && originating_peer->can_take_item_request() &&
                  window.transactions_to_request(originating_peer->items_requested_from_peer.transactions()) > 0)
           trigger_fetch_items_loop(false);
+
+        // the size we expect of the peer's transactions moves only with those the chain accepts
+        // (apply_transaction_completion()); one larger than the chain accepts at all is not handed to it
+        if (full_transaction->get_transaction_size() > largest_transaction_size())
+        {
+          dlog("transaction ${trx} sent by peer ${peer} is larger than the chain accepts (${size} bytes)",
+               ("trx", full_transaction->get_transaction_id())("peer", originating_peer->get_remote_endpoint())
+               ("size", full_transaction->get_transaction_size()));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
+        _transaction_bytes_being_validated += full_transaction->get_transaction_size();
 
         // Next: have the delegate validate the transaction; apply_transaction_completion() applies the outcome.
         // It counts as being processed until then, so no other peer is asked for it meanwhile
@@ -6743,6 +6812,8 @@ namespace graphene { namespace net {
         _in_flight_cap_reached_since.reset();
         trigger_fetch_items_loop(false);
       }
+      else if (!completions.empty() && std::exchange(_fetch_bound_by_in_flight_cap, false))
+        trigger_fetch_items_loop(false);
     }
 
     void node_impl::apply_transaction_completion(const transaction_completion& completion)
@@ -6760,10 +6831,15 @@ namespace graphene { namespace net {
         return;
       }
 
-      _validated_transaction_size.record(completion.full_transaction->get_transaction_size());
+      const size_t largest = largest_transaction_size();
+      _validated_transaction_size.record(completion.full_transaction->get_transaction_size(), largest);
       _transaction_inventory.mark_received(completion.message_hash);
       if (const peer_connection_ptr originating_peer = get_peer_by_node_id(completion.originating_peer))
+      {
+        originating_peer->received_transaction_size.record(completion.full_transaction->get_transaction_size(), largest);
+        ++originating_peer->transactions_accepted;
         record_requested_delivery(originating_peer.get());
+      }
       record_item_shown_available(received_item_id, completion.originating_peer);
       for (const peer_connection_ptr& active_peer : _active_connections)
       {
@@ -8667,7 +8743,7 @@ namespace graphene { namespace net {
       for (const std::shared_ptr<full_transaction_type>& full_transaction : released)
       {
         _transaction_message_cache.refresh_message(full_transaction, propagation_data);
-        _new_transaction_inventory.insert(full_transaction);
+        _new_transaction_inventory.push_back(full_transaction);
       }
       _statistics.record_released(released.size());
       trigger_advertise_inventory_loop();
@@ -8681,7 +8757,7 @@ namespace graphene { namespace net {
                 ("trx", full_transaction->get_transaction_id())("hash", full_transaction->get_legacy_transaction_message_hash())
                 ("time_us", raw_realtime_microseconds()));
       _transaction_message_cache.cache_message(full_transaction, propagation_data);
-      _new_transaction_inventory.insert(full_transaction);
+      _new_transaction_inventory.push_back(full_transaction);
       trigger_advertise_inventory_loop();
     }
 
@@ -9298,6 +9374,12 @@ namespace graphene { namespace net {
       return _node_delegate->get_pending_transaction_pool_size();
     }
 
+    uint32_t statistics_gathering_node_delegate_wrapper::get_maximum_transaction_size() const
+    {
+      ASSERT_TASK_NOT_PREEMPTED();
+      return _node_delegate->get_maximum_transaction_size();
+    }
+
     void statistics_gathering_node_delegate_wrapper::set_transaction_release_callback(transaction_release_callback release)
     {
       _node_delegate->set_transaction_release_callback(std::move(release));
@@ -9570,13 +9652,16 @@ namespace graphene { namespace net {
     _mean(GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE)
   {}
 
-  void transaction_size_estimate::record(size_t transaction_size)
+  void transaction_size_estimate::record(size_t transaction_size, size_t largest_transaction_size)
   {
+    transaction_size = std::min(transaction_size, largest_transaction_size);
     _recorded = true;
     if (transaction_size > _mean)
       _mean += (transaction_size - _mean + 3) / 4;
     else
       _mean -= (_mean - transaction_size) / 16;
+    // the initial estimate may be larger than the limit
+    _mean = std::min(_mean, largest_transaction_size);
   }
 
   size_t transaction_size_estimate::max_transactions_per_request() const
@@ -9983,11 +10068,16 @@ namespace graphene { namespace net {
   {
     const uint64_t threshold = pool.gate_threshold_bytes;
     if (threshold == 0)
+    {
       _headroom = std::numeric_limits<uint64_t>::max();
+      _peer_share = std::numeric_limits<uint64_t>::max();
+    }
     else
     {
       const uint64_t committed = pool.pending_bytes + bytes_on_their_way;
       _headroom = committed < threshold ? threshold - committed : 0;
+      _peer_share = std::max<uint64_t>(threshold / 100 * GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER +
+                                         threshold % 100 * GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER / 100, 1);
     }
   }
 
@@ -10010,10 +10100,9 @@ namespace graphene { namespace net {
 
   fc::time_point fetch_minimum_schedule::record_pass(const transaction_fetch_gate& gate, fc::time_point pass_start)
   {
-    const bool was_due = is_due(pass_start);
     if (gate.requested_minimum())
       _last_minimum = pass_start;
-    return (was_due ? pass_start : _last_minimum) + _interval;
+    return _last_minimum + _interval;
   }
 
   fetch_expiry_warning_limiter::fetch_expiry_warning_limiter(fc::microseconds interval) :
@@ -10517,7 +10606,7 @@ namespace graphene { namespace net {
   {
     if (inhibited || (in_flight_cap != 0 && in_flight >= in_flight_cap))
       return 0;
-    return window_room;
+    return in_flight_cap == 0 ? window_room : std::min<size_t>(window_room, in_flight_cap - in_flight);
   }
 
   std::vector<std::pair<uint32_t, std::vector<item_hash_t>>> group_fetch_requests(const std::vector<item_id>& items,

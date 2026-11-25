@@ -432,6 +432,28 @@
 #define GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH  20
 
 /**
+ * Of the transaction fetch gate's minimum (GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH), how many transactions one
+ * pass may request in all from peers none of whose deliveries the chain has accepted yet, while a peer whose
+ * deliveries it accepted still has candidates; the turns of a pass that has only the minimum to give go to the latter
+ * first, ranked by how many of their deliveries it accepted (graphene::net::fetch_turn_order).  So peers that only advertise can't outnumber those that
+ * deliver, while a new peer still gets turns and so a chance to deliver.  When no such peer has candidates left, the
+ * others may take the rest of the minimum.
+ * Basis: unvalidated (a quarter of the minimum).
+ */
+#define GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS  5
+
+/**
+ * Within the transaction fetch gate's headroom, one peer is asked for another transaction only while the bytes
+ * expected of the transactions outstanding with it are below this percentage of the gate threshold
+ * (graphene::net::transaction_fetch_gate::peer_share()), so a few peers can't hold the headroom the others need.  A
+ * peer with nothing outstanding can always be asked for one, and the gate's minimum is not bounded by it.
+ * Basis: unvalidated (at the default threshold of 64 KiB blocks, about 2 MiB, it is about one peer's byte window,
+ * GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER, so it binds for smaller thresholds and for peers that hold
+ * their requests).
+ */
+#define GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER  25
+
+/**
  * While the transaction fetch gate withholds transactions (closed or bounded by its headroom), how often (at most)
  * the node warns that items to fetch expired, with their sum since the last warning
  * (graphene::net::fetch_expiry_warning_limiter)

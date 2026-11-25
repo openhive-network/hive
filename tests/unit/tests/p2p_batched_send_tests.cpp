@@ -916,8 +916,8 @@ BOOST_AUTO_TEST_CASE( transaction_inventory_larger_than_its_budget_is_split )
 }
 
 /// Past the number of transaction ids that may wait for the send queue the oldest waiting ones are dropped: the peer
-/// gets the ones queued at once and the newest that waited, the connection stays open, and once the queue has
-/// drained the next inventory goes out at once
+/// gets the ones queued at once (the first of the burst, in order) and the newest that waited, the connection stays
+/// open, and once the queue has drained the next inventory goes out at once
 BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_is_bounded )
 {
   connected_pair pair;
@@ -943,8 +943,10 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_is_bounded )
   BOOST_REQUIRE_GE( advertised.size(), queued_at_once.size() + may_wait );
   const size_t burst_advertised = advertised.size() - queued_at_once.size();
   BOOST_REQUIRE_LT( burst_advertised, may_wait + 1000 );
+  BOOST_REQUIRE_GE( burst_advertised, may_wait );
   std::vector<graphene::net::item_hash_t> expected = queued_at_once;
-  expected.insert( expected.end(), burst.end() - burst_advertised, burst.end() );
+  expected.insert( expected.end(), burst.begin(), burst.begin() + ( burst_advertised - may_wait ) );
+  expected.insert( expected.end(), burst.end() - may_wait, burst.end() );
   BOOST_CHECK( std::vector<graphene::net::item_hash_t>( advertised.begin(), advertised.begin() + queued_at_once.size() ) == queued_at_once );
   BOOST_CHECK( sorted( advertised ) == sorted( expected ) );
 
@@ -957,7 +959,8 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_is_bounded )
 }
 
 /// The inventory budget's room takes as many waiting ids as fit, rather than waiting for room for a whole message, and
-/// as the queue drains the newest ids go first: a fresh id doesn't wait behind the backlog
+/// as the queue drains the newest batch goes first: a fresh id doesn't wait behind the backlog.  Each batch keeps its
+/// order, so a transaction is not advertised before one advertised with it earlier
 BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_goes_newest_first_as_far_as_it_fits )
 {
   connected_pair pair;
@@ -973,9 +976,9 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_goes_newest_first_as_far_as_
 
   wait_for_advertised( pair, backlog.size() + fresh.size() );
   BOOST_CHECK( !pair.receiver_delegate.closed );
-  std::vector<graphene::net::item_hash_t> expected( backlog.end() - 10, backlog.end() );
+  std::vector<graphene::net::item_hash_t> expected( backlog.begin(), backlog.begin() + 10 );
   expected.insert( expected.end(), fresh.begin(), fresh.end() );
-  expected.insert( expected.end(), backlog.begin(), backlog.end() - 10 );
+  expected.insert( expected.end(), backlog.begin() + 10, backlog.end() );
   BOOST_CHECK( advertised_transactions( pair.receiver_delegate ) == expected );
 }
 

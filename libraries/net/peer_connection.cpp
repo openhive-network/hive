@@ -798,20 +798,21 @@ namespace graphene { namespace net
                                                    std::min<size_t>(_deferred_transaction_inventory_ids, GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_IDS_PER_MESSAGE));
         if (count == 0)
           break;
-        // the newest first: a burst that waits for the queue to drain doesn't hold up the transactions after it,
-        // fast-confirms among them
+        // the newest batch first: a burst that waits for the queue to drain doesn't hold up the batches after it,
+        // fast-confirms among them, as each batch drains before any older one.  Within a batch the ids keep their
+        // order, so a transaction is advertised after those it depends on
         std::vector<item_hash_t> ids;
         ids.reserve(count);
         while (ids.size() < count && !_deferred_transaction_inventory.empty())
         {
           std::vector<item_hash_t>& newest = _deferred_transaction_inventory.back().ids;
           const size_t taken = std::min(count - ids.size(), newest.size());
-          for (auto id = newest.end() - taken; id != newest.end(); ++id)
+          for (auto id = newest.begin(); id != newest.begin() + taken; ++id)
             if (_node->is_transaction_to_advertise(*id))
               ids.push_back(*id);
             else
               ++_stale_transaction_inventory_ids_since_report;
-          newest.resize(newest.size() - taken);
+          newest.erase(newest.begin(), newest.begin() + taken);
           _deferred_transaction_inventory_ids -= taken;
           if (newest.empty())
             _deferred_transaction_inventory.pop_back();

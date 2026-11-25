@@ -175,10 +175,13 @@ BOOST_AUTO_TEST_CASE( breaker_stall_override_due_after_a_minute_of_no_progress )
   BOOST_CHECK( !breaker_stall_override_due( 100, fc::time_point(), now ) );
 }
 
-/// A peer's window is closed while its fetching is inhibited or the transactions in flight are at the cap
+/// A peer's window is closed while its fetching is inhibited or the transactions in flight are at the cap, and below
+/// the cap holds no more than the room left under it
 BOOST_AUTO_TEST_CASE( transaction_fetch_window_closed_by_inhibition_and_in_flight_cap )
 {
-  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9999, 10000, 400 ), 400u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9999, 10000, 400 ), 1u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9000, 10000, 400 ), 400u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9700, 10000, 400 ), 300u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( false, 10000, 10000, 400 ), 0u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( false, 20000, 10000, 400 ), 0u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( true, 0, 10000, 400 ), 0u );

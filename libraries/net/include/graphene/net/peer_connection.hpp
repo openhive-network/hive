@@ -370,6 +370,9 @@ namespace graphene { namespace net
       // the highest number of a block this peer advertised to us that we had already; such advertisements are not
       // recorded in block_inventory_peer_advertised_to_us, but say the peer had the block (see end_peer_expansion())
       uint32_t highest_known_block_advertised = 0;
+      // how many transactions this peer delivered on this connection that the chain accepted: the gated minimum's turns
+      // go by it (see fetch_turn_order, GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS)
+      uint64_t transactions_accepted = 0;
       // item_not_available answers to items this peer advertised and we asked it for (see unavailable_item_strikes)
       graphene::net::unavailable_item_strikes unavailable_item_strikes;
       // "answered as not available" warnings about this peer's requests are logged at most once per
@@ -494,8 +497,9 @@ namespace graphene { namespace net
       /** advertises the transactions @p ids to the peer, in inventory messages of at most
        * GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_IDS_PER_MESSAGE ids each.  The ids wait outside the send queue while it
        * has no room for them within GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES, so inventory never closes
-       * the connection; as it drains, each message takes as many as there is room for, newest first, so new ids don't
-       * wait behind a backlog.  Waiting ids are dropped once they are older than
+       * the connection; as it drains, each message takes as many as there is room for, from the newest call's ids
+       * first, so new ids don't wait behind a backlog, and the ids of one call in their order, so a transaction is
+       * advertised after those it depends on.  Waiting ids are dropped once they are older than
        * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS or the delegate no longer has their transaction
        * (peer_connection_delegate::is_transaction_to_advertise()), and the oldest when more than
        * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER wait
@@ -572,7 +576,8 @@ namespace graphene { namespace net
       /// queues the deferred transaction replies the queue has room for, and the oldest whatever its size if the queue
       /// is empty (nothing queued or being written); true if it queued any
       bool queue_deferred_transaction_replies();
-      /// queues inventories of the waiting transaction ids, newest first, while the queue has room for any; true if it queued any
+      /// queues inventories of the waiting transaction ids, the newest call's first and each call's in order, while the
+      /// queue has room for any; true if it queued any
       bool queue_deferred_transaction_inventory();
       /// drops the waiting transaction ids that started waiting before @p oldest_to_keep
       void drop_stale_transaction_inventory(fc::time_point oldest_to_keep);

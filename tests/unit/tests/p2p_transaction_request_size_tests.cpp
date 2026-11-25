@@ -116,6 +116,19 @@ BOOST_AUTO_TEST_CASE( burst_of_large_transactions_shrinks_request_quickly )
   BOOST_CHECK_LE( estimate.max_transactions_per_request(), 2 * max_bytes / HIVE_MAX_TRANSACTION_SIZE );
 }
 
+/// A transaction counts as at most the largest the chain accepts, so however large the ones recorded, the mean stays
+/// within that size.
+BOOST_AUTO_TEST_CASE( recorded_size_is_clamped_to_the_largest_transaction )
+{
+  const size_t largest = 64 * 1024 - 256;
+  transaction_size_estimate estimate;
+  for( int i = 0; i < 100; ++i )
+    estimate.record( 2 * 1024 * 1024, largest );
+  BOOST_CHECK_EQUAL( estimate.mean(), largest );
+  estimate.record( 300, largest );
+  BOOST_CHECK_LT( estimate.mean(), largest );
+}
+
 /// A peer sending transactions larger than the whole byte limit is still asked for one at a time.
 BOOST_AUTO_TEST_CASE( at_least_one_transaction_per_request )
 {
