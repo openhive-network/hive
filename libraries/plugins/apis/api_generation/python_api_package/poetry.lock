@@ -2,13 +2,13 @@
 
 [[package]]
 name = "hiveio-api-client-runtime"
-version = "1.7.2"
+version = "1.7.1.dev20261223053053+unstable"
 description = "Runtime of generated Hive API clients - base classes of APIs and an HTTP transport"
 optional = false
 python-versions = ">=3.12,<4"
 groups = ["main"]
 files = [
-    {file = "hiveio_api_client_runtime-1.7.2-py3-none-any.whl", hash = "sha256:f80a1aa085240803f890c45981fa4653b8304e60a7b5887e83a41fdaa542580a"},
+    {file = "hiveio_api_client_runtime-1.7.1.dev20261223053053+unstable-py3-none-any.whl", hash = "sha256:3326246663de073608cc9b014deef9a8ea66b1ca5de0cfafb25e71b0d12952ab"},
 ]
 
 [package.dependencies]
@@ -93,4 +93,4 @@ yaml = ["pyyaml"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<4"
-content-hash = "7f18f8c29aeeed02a4d55b86379fbf64ed1b543d82f694d0849fdc5930191d6b"
+content-hash = "0ff24af09db5a8341166207e2c6d5da67726e04ab99bf9d320e24698628e377a"

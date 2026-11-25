@@ -152,13 +152,13 @@ files = [
 
 [[package]]
 name = "hiveio-api-client-generator"
-version = "1.7.1.post20261205073647"
+version = "1.7.1.dev20261223053053+unstable"
 description = ""
 optional = false
 python-versions = ">=3.14,<4"
 groups = ["main"]
 files = [
-    {file = "hiveio_api_client_generator-1.7.1.post20261205073647-py3-none-any.whl", hash = "sha256:df10c8ef14c84410b2ec2ed129b96304d7bb5cf7139480fd4457ab55bee0af1b"},
+    {file = "hiveio_api_client_generator-1.7.1.dev20261223053053+unstable-py3-none-any.whl", hash = "sha256:b2b09b03bf6ed2543828cfd03c44727fcf5fc8e95a3bc93b6d8b11f370370508"},
 ]
 
 [package.dependencies]
@@ -172,13 +172,13 @@ reference = "gitlab-hive"
 
 [[package]]
 name = "hiveio-api-client-runtime"
-version = "1.7.2"
+version = "1.7.1.dev20261223053053+unstable"
 description = "Runtime of generated Hive API clients - base classes of APIs and an HTTP transport"
 optional = false
 python-versions = ">=3.12,<4"
 groups = ["main"]
 files = [
-    {file = "hiveio_api_client_runtime-1.7.2-py3-none-any.whl", hash = "sha256:f80a1aa085240803f890c45981fa4653b8304e60a7b5887e83a41fdaa542580a"},
+    {file = "hiveio_api_client_runtime-1.7.1.dev20261223053053+unstable-py3-none-any.whl", hash = "sha256:3326246663de073608cc9b014deef9a8ea66b1ca5de0cfafb25e71b0d12952ab"},
 ]
 
 [package.dependencies]
@@ -809,4 +809,4 @@ typing-extensions = ">=4.12.0"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14,<4"
-content-hash = "d5994b3858d119ceee3be865f4f80fdf226de92655e5feca6d72f46835dbf4f8"
+content-hash = "c21f0ca1f91c6be002b17d8685250436d9be19158f87e90079511e93a8d28c33"
