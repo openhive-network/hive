@@ -12,7 +12,7 @@ Physically attached NVMe will ensure an optimal replay time. NVMe over a NAS or 
 The [docker/exchange](/docker/exchange) directory contains a Docker Compose deployment of an exchange node: `hived` with account history for your own accounts, and an optional `cli_wallet` daemon. Everything is declared in `compose.yml`, `.env` and `config.ini`; no scripts run on the host. Before the first start, check that your account is on the list of tracked accounts in `config.ini` (see below).
 
 ```
-git clone -b 1.28.9 --depth=1 https://gitlab.syncad.com/hive/hive.git
+git clone -b 1.28.10 --depth=1 https://gitlab.syncad.com/hive/hive.git
 cd hive/docker/exchange
 cp .env.example .env
 docker compose up -d

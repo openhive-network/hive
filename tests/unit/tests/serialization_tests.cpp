@@ -470,6 +470,18 @@ BOOST_AUTO_TEST_CASE( version_test )
     fc::from_variant( ver_str, ver );
     BOOST_REQUIRE( ver == version( 12, 34, 56 ) );
 
+    // a two-digit revision sorts above a one-digit one and survives the string round trip
+    BOOST_REQUIRE( version( 1, 28, 10 ) > version( 1, 28, 9 ) );
+    BOOST_REQUIRE( version( 1, 28, 10 ) >= version( 1, 28, 9 ) );
+    BOOST_REQUIRE( version( 1, 28, 10 ) < version( 1, 29, 0 ) );
+    BOOST_REQUIRE_EQUAL( version( 1, 28, 10 ).rev_v(), 10u );
+    BOOST_REQUIRE_EQUAL( string( version( 1, 28, 10 ) ), "1.28.10" );
+    fc::variant round_trip;
+    fc::to_variant( version( 1, 28, 10 ), round_trip );
+    fc::from_variant( round_trip, ver );
+    BOOST_REQUIRE( ver == version( 1, 28, 10 ) );
+    BOOST_REQUIRE_EQUAL( ver.v_num, version( 1, 28, 10 ).v_num );
+
     ver_str = fc::variant( "256.0.0" );
     HIVE_REQUIRE_THROW( fc::from_variant( ver_str, ver ), fc::exception );
 
