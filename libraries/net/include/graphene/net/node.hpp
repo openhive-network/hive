@@ -1604,10 +1604,12 @@ namespace graphene { namespace net {
   /**
    * Which of @p peers (their indices) to disconnect as idle, the longest idle first.  A peer is idle when it is not
    * exempt and gave us nothing for longer than the window, and no more are picked than leave sweep.kept_at_least of
-   * all @p peers.  The silent-peer sweep of a node in sync passes peer_connection::last_item_exchange_time as
-   * last_useful_data_time; ending a peer expansion passes the last block each peer delivered (none for a peer that
-   * delivered none), and exempts the peers it doesn't close: those taken up for it once one of them delivered, the
-   * peers we had otherwise.
+   * all @p peers.  The silent-peer sweep of a node in sync passes the later of peer_connection::last_item_exchange_time
+   * and the time our head became current as last_useful_data_time, and exempts the peers the operator configured;
+   * ending a peer expansion passes the last block each peer delivered (none for a peer that delivered none), and
+   * exempts the peers it doesn't close: when peers it dialed delivered, those that connected during it, peers we wait
+   * for sync blocks from or that sync from us, peers that advertised a block pushed during it and the peers the
+   * operator configured; otherwise every peer but those it dialed.
    */
   std::vector<size_t> select_idle_peers_to_disconnect(const std::vector<idle_peer_candidate>& peers,
                                                       const idle_peer_sweep& sweep);

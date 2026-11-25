@@ -716,11 +716,16 @@
 //   1. When it starts: our head is behind (older than GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) and no peer has
 //      delivered us a block that we pushed for N s.
 //   2. The trial: every current peer is kept, and the node dials up to GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS
-//      extra peers, preferring hosts it holds no connection to.  They get N s to deliver a block.
+//      extra peers, preferring hosts it holds no connection to.  They get N s to deliver a block.  A peer that dials
+//      us meanwhile is no extra peer.
 //   3. The outcome:
-//      - a new peer delivers: it is kept, and the old peers that delivered nothing are closed, down to the desired
-//        number of connections;
+//      - an original peer, or one that dialed us, delivers: the original ones are kept, the extra ones that
+//        delivered nothing are closed;
+//      - otherwise an extra peer delivers: it is kept, and one old peer that delivered nothing is closed for each
+//        extra one that delivered, down to the desired number of connections at most; peers syncing from us, peers
+//        that advertised a pushed block and peers the operator configured are not;
 //      - none delivers: the extra peers are closed and the original ones are kept.
+//      A peer closed here may connect again at once, and counts no failed attempt.
 //   4. Cooldown: the next trial starts no sooner than N s after the previous one ended.
 // 0 disables it.  Longer than GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so restarting sync with the peers we have is
 // tried first.
@@ -745,9 +750,11 @@
 
 // stall rule 4, silent-peer replacement: default node_configuration::silent_peer_disconnect_timeout: while our head is
 // not behind (the opposite of peer expansion's condition), a peer that for this long relayed us no block and no block
-// or transaction inventory, and asked us for no block ids and no items, is disconnected if a candidate can take its slot,
-// and may not take a slot again for as long.  A peer syncing from us or downstream of us only asks, so asking counts;
-// keepalives and addresses don't.  It leaves GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST peers, or half the desired ones.
+// or transaction inventory, and asked us for no block ids and no items, is disconnected if the connect loop dials a
+// candidate in its place (we hold no more connections than desired), and may not take a slot again for as long.  Silence
+// counts from when our head became current at the earliest.  A peer syncing from us or downstream of us only asks, so
+// asking counts; keepalives and addresses don't.  It leaves GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST peers, or half the
+// desired ones, and never replaces a peer the operator configured.
 // 0 disables it.
 // Basis: unvalidated.
 #define GRAPHENE_NET_DEFAULT_SILENT_PEER_DISCONNECT_TIMEOUT_SEC    (30 * 60)

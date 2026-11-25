@@ -173,10 +173,13 @@ order still holds, but the reapply trims the pool below all three, so they engag
 5. **Peer expansion** (stall rule 3, starts only while our head is behind), **silent-peer replacement**
    (stall rule 4, only while our head is not behind) and then the **sync restart** (stall rule 2), after the
    disconnects above. Silent-peer replacement drops a peer that for `silent_peer_disconnect_timeout` (30 min) relayed
-   us no block and no block or transaction inventory and asked us for no block ids and no items, only while a
-   candidate can take its slot and never below its floor (`IDLE_PEERS_KEPT_AT_LEAST`, or half the desired
-   connections); keepalives and addresses don't count, requests do, so a peer syncing from us or downstream of us is
-   kept. A replaced silent peer may not take a slot again for one window, inbound or outbound.
+   us no block and no block or transaction inventory and asked us for no block ids and no items, only where the
+   connect loop dials a candidate in its place (we hold no more connections than desired, and as many peers as there
+   are candidates) and never below its floor (`IDLE_PEERS_KEPT_AT_LEAST`, or half the desired connections);
+   keepalives and addresses don't count, requests do, so a peer syncing from us or downstream of us is kept. Silence
+   counts only since our head became current, so the first block after a halt finds no peer silent. Seed and
+   add-node targets and peers in `host_limit_exempt_subnets` are never replaced. A replaced silent peer may not take
+   a slot again for one window, inbound or outbound.
 
 Other disconnects happen where the cause is seen, not in this loop: the send queue passing its 1 MiB limit (besides
 the one message it may hold outside the limit) closes the connection at once; withholding strikes (`MAX_UNAVAILABLE_ITEM_STRIKES` item_not_available answers for advertised
@@ -186,8 +189,8 @@ per-host limit at hello.
 
 The first three stall rules share a 60 s interval but don't overlap: the breaker override only drops peers flagged by
 the breaker; the sync restart only asks the peers we keep; peer expansion only runs when enabled, with a window that
-must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a new one
-delivers blocks. Silent-peer replacement and peer expansion split on the same 60 s head age
+must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a peer it
+dialed delivers blocks while none we had does. Silent-peer replacement and peer expansion split on the same 60 s head age
 (`IDLE_PEERS_HEAD_BEHIND_SEC`), so at most one of them starts at a time.
 
 The connect loop doesn't dial an address whose node is connected: the node id that answers our hello at each address
@@ -211,14 +214,22 @@ of dropping them. With `peer_expansion_timeout` N seconds (default 90):
    The connect loop prefers candidates on hosts it holds no connection to; the per-host cap (relaxed or hard, as
    `relax_per_host_limit` says) and the reserved address family share hold as for any dial, and peers dialing us are
    limited before hello as always. It is logged once (a warning with the candidates it has to dial). The extra peers
-   get N s to deliver a block.
+   get N s to deliver a block. Only the peers the node dials count as taken up for the trial: a peer that dials us
+   meanwhile is neither an extra nor an original peer, and decides nothing.
 3. **The outcome:**
-   * a new peer delivers: it is kept, and the old peers that delivered no block since we were starved of them are
-     closed, the longest idle first, down to the desired connection count ("You gave me nothing I could use while I
-     was behind"); a peer we wait for sync blocks from is left to the request timeouts. They may not take a slot again
-     for N s;
+   * an original peer, or one that dialed us meanwhile, delivers: the trial ends, every original peer is kept, and
+     the extra peers that delivered nothing are closed;
+   * otherwise an extra peer delivers: it is kept, and for each extra peer that delivered, one original peer that
+     delivered no block since we were starved of them is closed at most, the longest idle first, never below the
+     desired connection count ("You gave me nothing I could use while I was behind, and a peer I dialed did"). Never
+     closed: a peer we wait for sync blocks from (left to the request timeouts), a peer syncing from us, a peer that
+     advertised a block pushed during the trial (before or after we had it), and seed and add-node targets and peers in
+     `host_limit_exempt_subnets`;
    * none delivers: the extra peers that delivered nothing are closed ("I took you up to find blocks, and you gave me
      none") and every original peer is kept: no net loss.
+
+   A peer closed at the end of a trial is closed as no error: it may connect again at once, and its peer database
+   record counts no failed attempt.
 4. **Cooldown:** the next trial starts no sooner than N s after the previous one ended, so a halted chain costs one
    trial and one log line per 2N s. A node in sync never expands.
 
@@ -266,7 +277,7 @@ host and must exempt the proxy's address or set the cap to 0.
 | - | `reserved_address_family_percent` | 25 | % of desired | share kept for each address family |
 | - | `peer_connection_retry_timeout` | 30 | s | redial backoff base |
 | - | `peer_inactivity_timeout` | 5 | s | handshake inactivity |
-| - | `peer_expansion_timeout` | 90 | s | peer expansion, N s: 1. starts when behind (60 s) and no peer delivered a block for N; 2. keeps every peer and dials up to 4 extra, preferring new hosts, for N; 3. a new peer delivers: close old peers that delivered nothing, down to desired; none: close the extras; 4. next trial N after; 0 = off |
+| - | `peer_expansion_timeout` | 90 | s | peer expansion, N s: 1. starts when behind (60 s) and no peer delivered a block for N; 2. keeps every peer and dials up to 4 extra, preferring new hosts, for N; 3. an old peer delivers: keep them all; else a dialed peer delivers: close one old peer that delivered nothing per dialed one that did, down to desired at most; none: close the extras; 4. next trial N after; 0 = off |
 | - | `silent_peer_disconnect_timeout` | 1800 | s | silent-peer replacement window; 0 = off |
 | - | `active_ignored_request_timeout_microseconds` | 6,000,000 | us | request timeout |
 | `p2p-transaction-flush-delay-us` | `transaction_flush_delay_microseconds` | 1000 | us | how long transaction traffic waits to share a write |

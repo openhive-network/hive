@@ -338,6 +338,7 @@ namespace graphene { namespace net
       std::set<item_hash_t> ids_of_items_being_processed; /// list of all items this peer has offered use that we've already handed to the client but the client hasn't finished processing
       uint32_t number_of_unfetched_item_ids = 0; /// number of items in the blockchain that follow ids_of_items_to_get but the peer hasn't yet told us their ids
       bool peer_needs_sync_items_from_us = false;
+      bool asked_us_for_block_ids = false; ///< whether the peer sent us a fetch_blockchain_item_ids_message on this connection
       bool we_need_sync_items_from_peer = false;
       fc::optional<boost::tuple<std::vector<item_hash_t>, fc::time_point> > item_ids_requested_from_peer; /// we check this to detect a timed-out request and in busy()
       fc::time_point last_sync_item_received_time; /// the time we received the last sync item or the time we sent the last batch of sync item requests to this peer
@@ -366,6 +367,9 @@ namespace graphene { namespace net
       // whether this peer delivered a block that we pushed on this connection: a proven block source, asked for a
       // block before peers that never delivered one (see choose_block_source())
       bool delivered_block = false;
+      // the highest number of a block this peer advertised to us that we had already; such advertisements are not
+      // recorded in block_inventory_peer_advertised_to_us, but say the peer had the block (see end_peer_expansion())
+      uint32_t highest_known_block_advertised = 0;
       // item_not_available answers to items this peer advertised and we asked it for (see unavailable_item_strikes)
       graphene::net::unavailable_item_strikes unavailable_item_strikes;
       // "answered as not available" warnings about this peer's requests are logged at most once per

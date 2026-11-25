@@ -482,11 +482,14 @@ namespace graphene { namespace net {
       fc::time_point _last_block_from_any_peer_time; // when a peer last gave us a block that we pushed; see record_block_delivered_by()
       fc::time_point _behind_since; // since when our head is behind with the chain not held; see expand_peers_while_starved()
       // the running peer expansion (see expand_peers_while_starved()): when it started, since when the peers we had
-      // delivered no block when it did, and how many connections it holds slots for; a target of 0 while none runs
+      // delivered no block when it did, our head block number when it did, and how many connections it holds slots
+      // for; a target of 0 while none runs
       fc::time_point _peer_expansion_started;
       fc::time_point _peer_expansion_starved_since;
+      uint32_t _peer_expansion_head_block_num = 0;
       uint32_t _peer_expansion_target = 0;
       fc::time_point _peer_expansion_ended; // when the last peer expansion ended
+      fc::time_point _head_current_since; // since when our head is not behind; see find_silent_peers_to_replace()
       // until when a peer we replaced may not take a slot again, by node id and by the endpoint we dial it at
       std::map<node_id_t, fc::time_point> _replaced_peer_backoff_by_node_id;
       std::map<fc::ip::endpoint, fc::time_point> _replaced_peer_backoff_by_endpoint;
@@ -726,6 +729,7 @@ namespace graphene { namespace net {
       /// remote addresses of the active and handshaking connections; with @p accepted_only, of those whose hello we accepted
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
       bool is_exempt_from_host_limit(const peer_connection* peer);
+      bool is_operator_configured_peer(const peer_connection* peer);
       void warn_if_inbound_connections_share_host(const fc::ip::address& refused_address);
       bool is_host_limit_relaxed() const;
       bool accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address);
@@ -841,7 +845,9 @@ namespace graphene { namespace net {
       void record_item_shown_available(const item_id& item, const node_id_t& delivering_peer);
       void expand_peers_while_starved();
       bool is_taken_up_for_peer_expansion(const peer_connection& peer) const;
-      void end_peer_expansion(bool new_peer_delivered);
+      bool is_syncing_from_us(const peer_connection& peer) const;
+      bool advertised_block_pushed_in_peer_expansion(const peer_connection& peer);
+      void end_peer_expansion(size_t dialed_peers_delivered, bool other_peer_delivered);
       std::vector<peer_connection_ptr> find_silent_peers_to_replace();
       void disconnect_silent_peer(peer_connection* peer);
       void back_off_replaced_peer(peer_connection* peer, uint32_t seconds);
@@ -2781,6 +2787,20 @@ namespace graphene { namespace net {
              _host_limit_exempt_endpoints.count(*remote_endpoint) != 0;
     }
 
+    // A seed or add-node target, or a peer in host_limit_exempt_subnets: the operator chose it, so neither the end of a
+    // peer expansion nor the silent-peer sweep closes it.  An inbound one is known by the endpoint it listens at, on
+    // the host it connects from
+    bool node_impl::is_operator_configured_peer(const peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (is_exempt_from_host_limit(peer))
+        return true;
+      const fc::optional<fc::ip::endpoint> endpoint = peer->get_endpoint_for_db();
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      return endpoint && remote_endpoint && endpoint->get_address() == remote_endpoint->get_address() &&
+             _host_limit_exempt_endpoints.count(*endpoint) != 0;
+    }
+
     // A relaxed per-host limit (relax_per_host_limit) spreads connections over hosts while other hosts can fill the slots, and gives way
     // when none can: with candidates on few hosts (a testnet, a private network) it would leave the node short of
     // connections without saying why.  Not right after start, while the connect loop knows few hosts yet: the first
@@ -3828,6 +3848,7 @@ namespace graphene { namespace net {
       }
 
       bool disconnect_from_inhibited_peer = false;
+      originating_peer->asked_us_for_block_ids = true;
       // if our client doesn't have any items after the item the peer requested, it will send back
       // a list containing the last item the peer requested
       //wdump((reply_message)(fetch_blockchain_item_ids_message_received.blockchain_synopsis));
@@ -4672,6 +4693,8 @@ namespace graphene { namespace net {
             {
             case block_id_classification::known:
               skip_this_item = true; // we already have it; nothing to fetch
+              originating_peer->highest_known_block_advertised = std::max(originating_peer->highest_known_block_advertised,
+                                                                          _delegate->get_block_number(item_hash));
               break;
             case block_id_classification::dead_fork:
               dlog("ignoring advertisement of block ${hash} from ${endpoint}: it is at or below our last irreversible block and is not ours",
@@ -5180,13 +5203,19 @@ namespace graphene { namespace net {
     // GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS connections past those it holds (see
     // get_desired_number_of_connections()) for one more timeout, and the connect loop dials candidates for them.  That
     // alone disconnects nobody: a head claimed in a hello, offered block ids or advertised blocks cost a peer nothing,
-    // and dropping peers on their strength would let one peer get honest ones dropped.  Once a peer taken up for the
-    // expansion delivers a block, end_peer_expansion() closes the peers we had that delivered none; if none does, it
-    // closes the peers taken up that delivered nothing, and the ones we had are kept.  The next expansion comes a whole
-    // timeout after one ends at the soonest.  The time counts only since we fell behind: a node in sync gets each
-    // block from whichever peer is first, so most of its peers never deliver one.  Nor does it count while blocks we
-    // handed the chain wait on it: the peers are not why we are behind then.  The timeout is longer than
-    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so restart_sync_if_head_stalled() asks the peers we have first
+    // and dropping peers on their strength would let one peer get honest ones dropped.  Only the peers this node dialed
+    // for the expansion are taken up for it (is_taken_up_for_peer_expansion()); a peer that dialed us meanwhile is
+    // neither taken up nor one we had, and decides nothing.  The expansion ends (end_peer_expansion()):
+    //  - once a peer we had, or one that dialed us meanwhile, delivers a block: we were not starved of peers, and no
+    //    peer is closed;
+    //  - otherwise once a peer taken up delivers a block: for each one that did, one peer we had that delivered none is
+    //    closed, and never below desired_number_of_connections;
+    //  - otherwise after the timeout: the peers taken up, none of which delivered, are closed.
+    // The next expansion comes a whole timeout after one ends at the soonest.  The time counts only since we fell
+    // behind: a node in sync gets each block from whichever peer is first, so most of its peers never deliver one.  Nor
+    // does it count while blocks we handed the chain wait on it: the peers are not why we are behind then.  The
+    // timeout is longer than GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so restart_sync_if_head_stalled() asks the peers we
+    // have first
     void node_impl::expand_peers_while_starved()
     {
       VERIFY_CORRECT_THREAD();
@@ -5194,11 +5223,19 @@ namespace graphene { namespace net {
       const fc::microseconds timeout = fc::seconds(_node_configuration.peer_expansion_timeout);
       if (_peer_expansion_target != 0)
       {
-        const bool new_peer_delivered = std::any_of(_active_connections.begin(), _active_connections.end(), [this](const peer_connection_ptr& peer) {
-          return peer->delivered_block && is_taken_up_for_peer_expansion(*peer);
-        });
-        if (new_peer_delivered || now - _peer_expansion_started >= timeout)
-          end_peer_expansion(new_peer_delivered);
+        size_t dialed_peers_delivered = 0;
+        bool other_peer_delivered = false;
+        for (const peer_connection_ptr& peer : _active_connections)
+          if (peer->delivered_block)
+          {
+            if (is_taken_up_for_peer_expansion(*peer))
+              ++dialed_peers_delivered;
+            // no peer delivered between _peer_expansion_starved_since and the start, so this one did during the expansion
+            else if (peer->last_useful_data_time > _peer_expansion_starved_since)
+              other_peer_delivered = true;
+          }
+        if (other_peer_delivered || dialed_peers_delivered != 0 || now - _peer_expansion_started >= timeout)
+          end_peer_expansion(dialed_peers_delivered, other_peer_delivered);
         return;
       }
       if (timeout.count() == 0)
@@ -5222,6 +5259,7 @@ namespace graphene { namespace net {
       const uint32_t held = get_number_of_connections_holding_slots();
       _peer_expansion_started = now;
       _peer_expansion_starved_since = starved_since;
+      _peer_expansion_head_block_num = _cached_head_block_num;
       _peer_expansion_target = std::min(std::max(held, _node_configuration.desired_number_of_connections) + GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS,
                                         _node_configuration.maximum_number_of_connections);
       uint32_t unroutable_ipv4_candidates = 0;
@@ -5230,54 +5268,94 @@ namespace graphene { namespace net {
       const size_t candidates = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
                                                              get_connection_addresses(false), get_connection_selection_limits(extra)).size();
       wlog("no peer delivered a block for ${seconds}s while our head #${head} is behind: taking up to ${extra} peers past the "
-           "${held} connections held for ${timeout}s, ${candidates} candidates to dial now; peers we have are closed only if a new one delivers blocks",
+           "${held} connections held for ${timeout}s, ${candidates} candidates to dial now; a peer we have is closed only for a "
+           "dialed one that delivers blocks while none we have does",
            ("seconds", (now - starved_since).to_seconds())("head", _cached_head_block_num)(extra)(held)
            ("timeout", _node_configuration.peer_expansion_timeout)(candidates));
       trigger_p2p_network_connect_loop();
     }
 
-    // whether @p peer connected while the running peer expansion did, so it holds one of its slots
+    // whether we dialed @p peer while the running peer expansion did, so it holds one of its slots
     bool node_impl::is_taken_up_for_peer_expansion(const peer_connection& peer) const
     {
-      return peer.connection_initiation_time >= _peer_expansion_started;
+      return peer.direction == peer_connection_direction::outbound && peer.connection_initiation_time >= _peer_expansion_started;
     }
 
-    // Ends the running peer expansion (see expand_peers_while_starved()) and returns to desired_number_of_connections,
-    // never below it.  When a peer taken up for it delivered a block (@p new_peer_delivered), the peers we had that
-    // delivered no block since we were starved of them are closed and may not take a slot again for one
-    // peer_expansion_timeout, the longest idle first; when none did, the peers taken up that delivered nothing are
-    // closed.  A peer we are waiting for sync blocks from is judged by the request timeouts instead
-    void node_impl::end_peer_expansion(bool new_peer_delivered)
+    // whether @p peer syncs from us: it asked us for block ids, and the last time it did we had blocks it lacks.
+    // peer_needs_sync_items_from_us alone is true too for a peer that never asked
+    bool node_impl::is_syncing_from_us(const peer_connection& peer) const
+    {
+      return peer.asked_us_for_block_ids && peer.peer_needs_sync_items_from_us;
+    }
+
+    // whether @p peer advertised to us a block past our head when the running peer expansion started that we have now,
+    // before or after we had it: it had the block a peer taken up delivered, and only wasn't first.  A reply to our
+    // synopsis doesn't count: one naming our own head says nothing of which blocks the peer has
+    bool node_impl::advertised_block_pushed_in_peer_expansion(const peer_connection& peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (peer.highest_known_block_advertised > _peer_expansion_head_block_num)
+        return true;
+      return std::any_of(peer.block_inventory_peer_advertised_to_us.begin(), peer.block_inventory_peer_advertised_to_us.end(),
+                         [this](const peer_connection::timestamped_item_id& advertised) {
+                           return _delegate->get_block_number(advertised.item.item_hash) > _peer_expansion_head_block_num &&
+                                  _delegate->has_item(advertised.item);
+                         });
+    }
+
+    // Ends the running peer expansion (see expand_peers_while_starved()) and returns to desired_number_of_connections.
+    // When a peer we had, or one that dialed us meanwhile, delivered a block (@p other_peer_delivered), no peer is
+    // closed.  Otherwise, when @p dialed_peers_delivered peers taken up for it did, as many of the peers we had that
+    // delivered no block since we were starved of them are closed at most, the longest idle first, never below
+    // desired_number_of_connections.  Not closed are a peer we are waiting for sync blocks from (the request timeouts
+    // judge it), a peer syncing from us, a peer that advertised a block pushed during the expansion, and a peer the
+    // operator configured.  When none did, the peers taken up are closed.  A peer closed here did nothing wrong that we
+    // know of: it may connect again at once, and its record counts no failed attempt
+    void node_impl::end_peer_expansion(size_t dialed_peers_delivered, bool other_peer_delivered)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
-      idle_peer_sweep sweep;
-      sweep.now = now;
-      sweep.window = now - _peer_expansion_starved_since;
-      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
-      std::vector<peer_connection_ptr> peers;
-      std::vector<idle_peer_candidate> candidates;
-      for (const peer_connection_ptr& peer : _active_connections)
-      {
-        idle_peer_candidate candidate;
-        // a peer that never delivered a block is idle however recently it connected
-        candidate.last_useful_data_time = peer->delivered_block ? peer->last_useful_data_time : fc::time_point();
-        // settling closes peers we had, otherwise only peers taken up for the expansion are closed
-        candidate.exempt = is_taken_up_for_peer_expansion(*peer) == new_peer_delivered || !peer->sync_items_requested_from_peer.empty();
-        peers.push_back(peer);
-        candidates.push_back(candidate);
-      }
-      const std::vector<size_t> selected = select_idle_peers_to_disconnect(candidates, sweep);
       const uint32_t timeout = _node_configuration.peer_expansion_timeout;
-      if (new_peer_delivered)
-        wlog("a peer taken up while no peer delivered us blocks delivered one: closing ${count} of the peers we had that delivered "
-             "none for ${seconds}s, down to the ${desired} desired connections; they may not take a slot again for ${timeout}s",
-             ("count", selected.size())("seconds", sweep.window.to_seconds())
-             ("desired", _node_configuration.desired_number_of_connections)(timeout));
+      const bool replacing = dialed_peers_delivered != 0 && !other_peer_delivered;
+      std::vector<peer_connection_ptr> peers;
+      std::vector<size_t> selected;
+      if (other_peer_delivered)
+        ilog("a peer other than those dialed while no peer delivered us blocks delivered one: keeping every peer; the next "
+             "expansion is ${timeout}s away at the soonest", (timeout));
       else
-        ilog("none of the peers taken up in ${timeout}s while no peer delivered us blocks delivered one: closing ${count} of them, "
-             "keeping the peers we had; the next expansion is ${timeout}s away at the soonest",
-             (timeout)("count", selected.size()));
+      {
+        idle_peer_sweep sweep;
+        sweep.now = now;
+        sweep.window = now - _peer_expansion_starved_since;
+        sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
+        std::vector<idle_peer_candidate> candidates;
+        for (const peer_connection_ptr& peer : _active_connections)
+        {
+          idle_peer_candidate candidate;
+          // a peer that never delivered a block is idle however recently it connected
+          candidate.last_useful_data_time = peer->delivered_block ? peer->last_useful_data_time : fc::time_point();
+          if (replacing)
+            candidate.exempt = peer->connection_initiation_time >= _peer_expansion_started ||
+                               !peer->sync_items_requested_from_peer.empty() || is_syncing_from_us(*peer) ||
+                               is_operator_configured_peer(peer.get()) || advertised_block_pushed_in_peer_expansion(*peer);
+          else
+            candidate.exempt = !is_taken_up_for_peer_expansion(*peer) || !peer->sync_items_requested_from_peer.empty();
+          peers.push_back(peer);
+          candidates.push_back(candidate);
+        }
+        selected = select_idle_peers_to_disconnect(candidates, sweep);
+        if (replacing && selected.size() > dialed_peers_delivered)
+          selected.resize(dialed_peers_delivered);
+        if (replacing)
+          wlog("${delivered} of the peers dialed while no peer delivered us blocks delivered some: closing ${count} of the peers we "
+               "had that delivered none for ${seconds}s, one for each at most and down to the ${desired} desired connections at most",
+               ("delivered", dialed_peers_delivered)("count", selected.size())("seconds", sweep.window.to_seconds())
+               ("desired", _node_configuration.desired_number_of_connections));
+        else
+          ilog("none of the peers dialed in ${timeout}s while no peer delivered us blocks delivered one: closing ${count} of them, "
+               "keeping the peers we had; the next expansion is ${timeout}s away at the soonest",
+               (timeout)("count", selected.size()));
+      }
       _peer_expansion_target = 0;
       _peer_expansion_started = fc::time_point();
       _peer_expansion_ended = now;
@@ -5285,16 +5363,10 @@ namespace graphene { namespace net {
       {
         peer_connection* peer = peers[i].get();
         dlog("closing ${peer} at the end of a peer expansion: it delivered us no block", ("peer", peer->get_remote_endpoint()));
-        if (new_peer_delivered)
-        {
-          back_off_replaced_peer(peer, timeout);
-          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "You gave me no blocks for ${seconds} seconds while I was behind and a new peer gave me some",
-                                                      ("seconds", sweep.window.to_seconds())));
-          disconnect_from_peer(peer, "You gave me nothing I could use while I was behind", true, detailed_error);
-        }
+        if (replacing)
+          disconnect_from_peer(peer, "You gave me nothing I could use while I was behind, and a peer I dialed did");
         else
           disconnect_from_peer(peer, "I took you up to find blocks, and you gave me none");
-        count_failed_connection_attempt(peer, last_connection_failed);
       }
     }
 
@@ -5401,16 +5473,31 @@ namespace graphene { namespace net {
     // block ids and no items (see exchanges_items()), is replaced.  Both directions count: a node in sync gets each
     // block from whichever peer is first, so a peer downstream of us, or of a producer we are near, only asks us for
     // what we advertise, and a peer syncing from us only asks for blocks and block ids.  Asking costs nothing, so a peer
-    // that only asks keeps its slot; this only clears peers that exchange nothing.  Only as many peers are replaced as
-    // the connect loop has candidates to dial in their place, and at least GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST or
-    // half the desired connections are kept
+    // that only asks keeps its slot; this only clears peers that exchange nothing.  Silence counts only since our head
+    // became current: while the chain is halted no peer has anything to relay.  A peer is only replaced when the
+    // connect loop will dial a candidate in its place: while we hold no more connections than desired, and only as
+    // many as there are candidates to dial.  At least GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST or half the desired
+    // connections are kept, and a peer the operator configured is never replaced
     std::vector<peer_connection_ptr> node_impl::find_silent_peers_to_replace()
     {
       VERIFY_CORRECT_THREAD();
       std::vector<peer_connection_ptr> silent_peers;
-      if (_node_configuration.silent_peer_disconnect_timeout == 0 || _active_connections.empty())
+      if (_node_configuration.silent_peer_disconnect_timeout == 0)
         return silent_peers;
       const fc::time_point now = fc::time_point::now();
+      refresh_cached_chain_state();
+      const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
+      if (head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC))
+      {
+        _head_current_since = fc::time_point();
+        return silent_peers;
+      }
+      if (_head_current_since == fc::time_point())
+        _head_current_since = now;
+      // the connect loop dials only below the desired connections
+      if (_active_connections.empty() || get_number_of_connections_holding_slots() > get_desired_number_of_connections())
+        return silent_peers;
+
       idle_peer_sweep sweep;
       sweep.now = now;
       sweep.window = fc::seconds(_node_configuration.silent_peer_disconnect_timeout);
@@ -5420,7 +5507,8 @@ namespace graphene { namespace net {
       for (const peer_connection_ptr& peer : _active_connections)
       {
         idle_peer_candidate candidate;
-        candidate.last_useful_data_time = peer->last_item_exchange_time;
+        candidate.last_useful_data_time = std::max(peer->last_item_exchange_time, _head_current_since);
+        candidate.exempt = is_operator_configured_peer(peer.get());
         peers.push_back(peer);
         candidates.push_back(candidate);
       }
@@ -5428,10 +5516,6 @@ namespace graphene { namespace net {
       if (selected.empty())
         return silent_peers;
 
-      refresh_cached_chain_state();
-      const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
-      if (head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC))
-        return silent_peers;
       uint32_t unroutable_ipv4_candidates = 0;
       uint32_t unroutable_ipv6_candidates = 0;
       const size_t replacements = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
@@ -5450,9 +5534,9 @@ namespace graphene { namespace net {
     void node_impl::disconnect_silent_peer(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      const int64_t silent_seconds = (fc::time_point::now() - peer->last_item_exchange_time).to_seconds();
+      const int64_t silent_seconds = (fc::time_point::now() - std::max(peer->last_item_exchange_time, _head_current_since)).to_seconds();
       wlog("disconnecting silent peer ${peer}: for ${seconds}s it relayed us no block or inventory and asked us for nothing while "
-           "our head #${head} is not behind; its slot goes to a candidate, and it may not take one for ${window}s",
+           "our head #${head} is not behind; its slot goes to a candidate the connect loop dials, and it may not take one for ${window}s",
            ("peer", peer->get_remote_endpoint())("seconds", silent_seconds)("head", _cached_head_block_num)
            ("window", _node_configuration.silent_peer_disconnect_timeout));
       back_off_replaced_peer(peer, _node_configuration.silent_peer_disconnect_timeout);
