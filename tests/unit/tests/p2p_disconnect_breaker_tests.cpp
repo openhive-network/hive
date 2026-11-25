@@ -14,8 +14,11 @@ using graphene::net::block_request_deadline;
 using graphene::net::block_source_candidate;
 using graphene::net::choose_block_source;
 using graphene::net::disconnect_breaker;
+using graphene::net::item_id;
+using graphene::net::node_id_t;
 using graphene::net::peer_connection;
 using graphene::net::transaction_busy_time;
+using graphene::net::unavailable_answers;
 using graphene::net::unavailable_item_strikes;
 
 namespace {
@@ -279,8 +282,86 @@ BOOST_AUTO_TEST_CASE( unavailable_item_strikes_counting )
   BOOST_CHECK( strikes.record( start + twice ) );
   BOOST_CHECK_EQUAL( strikes.count( start + twice ), 1u );
 
-  strikes.clear();
+  strikes.clear( start + twice );
   BOOST_CHECK_EQUAL( strikes.count( start + twice ), 0u );
+  BOOST_CHECK( strikes.last_cleared() == start + twice );
+}
+
+namespace {
+
+node_id_t node_id( unsigned char n )
+{
+  node_id_t id;
+  for( auto& byte : id.data )
+    byte = n;
+  return id;
+}
+
+item_id transaction_item( const std::string& name )
+{
+  return item_id( graphene::net::trx_message_type, fc::ripemd160::hash( name ) );
+}
+
+std::vector<node_id_t> peers_of( const std::vector<unavailable_answers::answer>& answers )
+{
+  std::vector<node_id_t> peers;
+  for( const unavailable_answers::answer& answer : answers )
+    peers.push_back( answer.peer );
+  return peers;
+}
+
+} // namespace
+
+/// The not-available answers given for an item are taken, oldest first, when it is delivered, and only once; the
+/// answers for other items stay
+BOOST_AUTO_TEST_CASE( unavailable_answers_taken_on_delivery )
+{
+  unavailable_answers answers;
+  const item_id withheld = transaction_item( "withheld" );
+  const item_id other = transaction_item( "other" );
+  answers.record( withheld, node_id( 1 ), start );
+  answers.record( other, node_id( 3 ), start + fc::seconds( 1 ) );
+  answers.record( withheld, node_id( 2 ), start + fc::seconds( 2 ) );
+  BOOST_CHECK_EQUAL( answers.size(), 3u );
+
+  const std::vector<unavailable_answers::answer> taken = answers.take( withheld, start + fc::seconds( 5 ) );
+  BOOST_CHECK( peers_of( taken ) == std::vector<node_id_t>( { node_id( 1 ), node_id( 2 ) } ) );
+  BOOST_CHECK( taken.front().answered == start );
+  BOOST_CHECK( taken.back().answered == start + fc::seconds( 2 ) );
+  BOOST_CHECK( answers.take( withheld, start + fc::seconds( 5 ) ).empty() );
+  BOOST_CHECK( peers_of( answers.take( other, start + fc::seconds( 5 ) ) ) == std::vector<node_id_t>( { node_id( 3 ) } ) );
+  BOOST_CHECK_EQUAL( answers.size(), 0u );
+}
+
+/// An answer for an item nobody delivers within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC is forgotten: a delivery
+/// after that finds none
+BOOST_AUTO_TEST_CASE( unavailable_answers_forgotten_after_lifetime )
+{
+  const fc::microseconds lifetime = fc::seconds( GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC );
+  unavailable_answers answers;
+  const item_id kept = transaction_item( "kept" );
+  const item_id forgotten = transaction_item( "forgotten" );
+  answers.record( forgotten, node_id( 1 ), start );
+  answers.record( kept, node_id( 1 ), start + fc::seconds( 1 ) );
+  BOOST_CHECK_EQUAL( answers.take( kept, start + lifetime ).size(), 1u );
+  answers.record( kept, node_id( 2 ), start + fc::seconds( 1 ) );
+  BOOST_CHECK( answers.take( forgotten, start + lifetime + fc::microseconds( 1 ) ).empty() );
+  BOOST_CHECK( answers.take( kept, start + fc::seconds( 1 ) + lifetime + fc::microseconds( 1 ) ).empty() );
+  BOOST_CHECK_EQUAL( answers.size(), 0u );
+}
+
+/// At GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS answers the oldest is forgotten for the next one
+BOOST_AUTO_TEST_CASE( unavailable_answers_bounded )
+{
+  unavailable_answers answers;
+  for( uint32_t i = 0; i < GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS; ++i )
+    answers.record( transaction_item( "answer " + std::to_string( i ) ), node_id( 1 ), start );
+  BOOST_CHECK_EQUAL( answers.size(), size_t( GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS ) );
+  answers.record( transaction_item( "one more" ), node_id( 1 ), start );
+  BOOST_CHECK_EQUAL( answers.size(), size_t( GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS ) );
+  BOOST_CHECK( answers.take( transaction_item( "answer 0" ), start ).empty() );
+  BOOST_CHECK_EQUAL( answers.take( transaction_item( "answer 1" ), start ).size(), 1u );
+  BOOST_CHECK_EQUAL( answers.take( transaction_item( "one more" ), start ).size(), 1u );
 }
 
 /// A peer that answers busy is busy from the request it answered busy for until it delivers a transaction; busy for

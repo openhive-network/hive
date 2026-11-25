@@ -153,6 +153,60 @@ BOOST_AUTO_TEST_CASE( items_expire_after_cache_duration )
   BOOST_CHECK_EQUAL( cache.size(), 0u );
 }
 
+/// A cache given a lifetime keeps a transaction that long however many blocks pass, and drops it after that.  A
+/// refresh starts its lifetime again
+BOOST_AUTO_TEST_CASE( timed_items_outlive_blocks_and_expire_after_lifetime )
+{
+  const fc::time_point start = fc::time_point::from_iso_string( "2026-11-25T00:00:00" );
+  const fc::microseconds lifetime = fc::seconds( GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC );
+  BOOST_REQUIRE_GT( lifetime.count(), fc::seconds( GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES * 60 ).count() );
+  transaction_cache cache( 16, lifetime );
+  const auto advertised = make_transaction( 1 );
+  const auto refreshed = make_transaction( 2 );
+  cache.cache_message( advertised, propagation( 10 ), start );
+  cache.cache_message( refreshed, propagation( 20 ), start );
+
+  const fc::time_point a_minute_later = start + fc::seconds( GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES * 60 );
+  for( uint32_t i = 0; i < cache_duration + 5; ++i )
+    cache.block_accepted( a_minute_later );
+  BOOST_CHECK( cache.get_item( advertised->get_legacy_transaction_message_hash() ) == advertised );
+  cache.refresh_message( refreshed, propagation( 30 ), a_minute_later );
+
+  cache.block_accepted( start + lifetime );
+  BOOST_CHECK( cache.contains_item( advertised->get_legacy_transaction_message_hash() ) );
+  cache.block_accepted( start + lifetime + fc::microseconds( 1 ) );
+  BOOST_CHECK( !cache.contains_item( advertised->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( cache.contains_item( refreshed->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK_EQUAL( cache.size(), 1u );
+  // without blocks too
+  cache.cache_message( make_transaction( 3 ), propagation( 40 ), a_minute_later + lifetime + fc::microseconds( 1 ) );
+  BOOST_CHECK( !cache.contains_item( refreshed->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK_EQUAL( cache.size(), 1u );
+}
+
+/// A cache given a byte bound holds at most that many bytes of transactions, dropping the oldest first
+BOOST_AUTO_TEST_CASE( timed_items_stay_within_byte_bound )
+{
+  const fc::time_point start = fc::time_point::from_iso_string( "2026-11-25T00:00:00" );
+  // two-digit numbers: transactions of one size
+  const size_t transaction_size = make_transaction( 10 )->get_transaction_size();
+  const size_t max_bytes = transaction_size * 10;
+  transaction_cache cache( 16, fc::seconds( GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC ), max_bytes );
+  std::vector<std::shared_ptr<full_transaction_type>> transactions;
+  for( uint32_t n = 0; n < 25; ++n )
+  {
+    transactions.push_back( make_transaction( 10 + n ) );
+    BOOST_REQUIRE_EQUAL( transactions.back()->get_transaction_size(), transaction_size );
+    cache.cache_message( transactions.back(), propagation( n ), start + fc::seconds( n ) );
+    BOOST_CHECK_LE( cache.bytes(), max_bytes );
+  }
+  BOOST_CHECK_EQUAL( cache.size(), 10u );
+  BOOST_CHECK_EQUAL( cache.bytes(), max_bytes );
+  BOOST_CHECK( !cache.contains_item( transactions[ 14 ]->get_legacy_transaction_message_hash() ) );
+  for( uint32_t n = 15; n < 25; ++n )
+    BOOST_CHECK( cache.contains_item( transactions[ n ]->get_legacy_transaction_message_hash() ) );
+}
+
 /// Many cached items are all found again, also past the reserved size.
 BOOST_AUTO_TEST_CASE( every_cached_transaction_is_found )
 {

@@ -2776,10 +2776,11 @@ BOOST_AUTO_TEST_CASE( fallback_after_not_available_test )
 }
 
 /// D17 (T): a peer that answers item_not_available for transactions it advertised is demoted: for
-/// GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC (10 s) it is asked for no transactions, however many more it advertises,
-/// and the GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES-th (3rd) time it answers so it is disconnected. So it holds the
-/// node's requests, and the fetch gate's headroom, for nothing only a few times. A peer that delivers what it
-/// advertises is asked for each transaction meanwhile
+/// GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC (10 s) it is asked for no transactions, however many more it advertises.
+/// When another peer then delivers each of them, every answer is a strike, and the
+/// GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES-th (3rd) time it answers so it is disconnected. So it holds the node's
+/// requests, and the fetch gate's headroom, for nothing only a few times. The peer that delivers what it advertises is
+/// asked for each transaction meanwhile
 BOOST_AUTO_TEST_CASE( unavailable_advertised_items_test )
 {
   start_node( "", true );
@@ -2798,18 +2799,18 @@ BOOST_AUTO_TEST_CASE( unavailable_advertised_items_test )
     const fc::time_point deadline = fc::time_point::now() + fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC * GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES ) +
                                     reply_timeout;
     std::vector< item_hash_t > delivered;
-    // both advertise new transactions every half second
+    // every half second the empty-handed peer advertises a new transaction first, the delivering one after it was
+    // asked of the first (or at once while that one is demoted)
     for( int round = 0; !empty_handed->closed() && fc::time_point::now() < deadline; ++round )
     {
-      std::vector< item_hash_t > not_had;
-      for( int i = 0; i < 3; ++i )
-        not_had.push_back( fc::ripemd160::hash( "not had " + std::to_string( round ) + "/" + std::to_string( i ) ) );
-      empty_handed->advertise( not_had );
       const full_transaction_ptr transaction = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
                                                               "delivered " + std::to_string( round ), get_default_expiration() );
+      const item_hash_t hash = transaction->get_legacy_transaction_message_hash();
+      empty_handed->advertise( { hash } );
+      wait_until( [&]() { return empty_handed->was_requested( hash ); }, fc::milliseconds( 300 ) );
       delivering->provide( { transaction } );
-      delivering->advertise( { transaction->get_legacy_transaction_message_hash() } );
-      delivered.push_back( transaction->get_legacy_transaction_message_hash() );
+      delivering->advertise( { hash } );
+      delivered.push_back( hash );
       fc::usleep( fc::milliseconds( 500 ) );
     }
     require_closed_with( *empty_handed, "advertising items you don't have" );
@@ -2828,6 +2829,169 @@ BOOST_AUTO_TEST_CASE( unavailable_advertised_items_test )
       return std::all_of( delivered.begin(), delivered.end(), [&]( const item_hash_t& hash ) { return delivering->was_requested( hash ); } );
     }, reply_timeout ) );
     require_kept( *delivering );
+  } );
+}
+
+/// (T) Peers that answer item_not_available for transactions they advertised, which no other peer delivers (they left
+/// the caches of all of them), are demoted for each answer and take no strike: eight such peers answering so three
+/// times, a demotion apart, are all kept with no strikes
+BOOST_AUTO_TEST_CASE( not_available_items_nobody_delivers_are_no_strike_test )
+{
+  const size_t peer_count = GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT + 3;
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    std::vector< std::unique_ptr< test_peer > > peers;
+    for( size_t i = 0; i < peer_count; ++i )
+    {
+      peers.push_back( make_peer( "peer whose cache lost what it advertised " + std::to_string( i ) ) );
+      peers.back()->stop_withholding();
+      connect_active( *peers.back() );
+    }
+    fc::time_point last_round;
+    for( uint32_t round = 0; round < GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES; ++round )
+    {
+      BOOST_TEST_CONTEXT( "round " << round )
+      {
+        if( last_round != fc::time_point() )
+          fc::usleep( last_round + fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC + 1 ) - fc::time_point::now() );
+        last_round = fc::time_point::now();
+        std::vector< item_hash_t > hashes;
+        for( size_t i = 0; i < peer_count; ++i )
+        {
+          hashes.push_back( fc::ripemd160::hash( "left the cache " + std::to_string( round ) + "/" + std::to_string( i ) ) );
+          peers[ i ]->advertise( { hashes.back() } );
+        }
+        for( size_t i = 0; i < peer_count; ++i )
+          BOOST_REQUIRE( wait_until( [&]() { return peers[ i ]->was_requested( hashes[ i ] ); }, reply_timeout ) );
+        fc::usleep( fc::milliseconds( 500 ) );
+        for( size_t i = 0; i < peer_count; ++i )
+        {
+          BOOST_REQUIRE_MESSAGE( !peers[ i ]->closed(), "peer " << i << " was disconnected" );
+          const fc::variant_object info = peer_info( *peers[ i ] );
+          BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 0u );
+          BOOST_CHECK( info[ "transaction_fetching_demoted" ].as_bool() );
+        }
+      }
+    }
+    for( const auto& peer : peers )
+      require_kept( *peer );
+  } );
+}
+
+/// (T) Past GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT (5) disconnects for strikes within the breaker window
+/// (60 s), a peer that reaches GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES is kept, demoted: of seven peers that each
+/// answer item_not_available three times, a demotion apart, for transactions another peer then delivers, five are
+/// disconnected and two kept
+BOOST_AUTO_TEST_CASE( withholding_disconnect_breaker_test )
+{
+  const size_t peer_count = GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT + 2;
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    std::vector< std::unique_ptr< test_peer > > withholding;
+    for( size_t i = 0; i < peer_count; ++i )
+    {
+      withholding.push_back( make_peer( "withholding peer " + std::to_string( i ) ) );
+      withholding.back()->stop_withholding();
+      connect_active( *withholding.back() );
+    }
+    auto holder = make_peer( "peer delivering what the others withheld" );
+    connect_active( *holder );
+
+    fc::time_point last_round;
+    for( uint32_t round = 0; round < GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES; ++round )
+    {
+      BOOST_TEST_CONTEXT( "round " << round )
+      {
+        if( last_round != fc::time_point() )
+          fc::usleep( last_round + fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC + 2 ) - fc::time_point::now() );
+        last_round = fc::time_point::now();
+        std::vector< full_transaction_ptr > transactions;
+        std::vector< item_hash_t > hashes;
+        for( size_t i = 0; i < peer_count; ++i )
+        {
+          transactions.push_back( build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                  "withheld " + std::to_string( round ) + "/" + std::to_string( i ), get_default_expiration() ) );
+          hashes.push_back( transactions.back()->get_legacy_transaction_message_hash() );
+          withholding[ i ]->advertise( { hashes.back() } );
+        }
+        for( size_t i = 0; i < peer_count; ++i )
+          BOOST_REQUIRE( wait_until( [&]() { return withholding[ i ]->was_requested( hashes[ i ] ); }, reply_timeout ) );
+        holder->provide( transactions );
+        holder->advertise( hashes );
+        if( round + 1 < GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES )
+          for( size_t i = 0; i < peer_count; ++i )
+            BOOST_REQUIRE( wait_until( [&]() { return peer_info( *withholding[ i ] )[ "withholding_strikes" ].as_uint64() == round + 1; },
+                                       reply_timeout ) );
+      }
+    }
+    const auto closed_count = [&]()
+    {
+      return size_t( std::count_if( withholding.begin(), withholding.end(), []( const auto& peer ) { return peer->closed(); } ) );
+    };
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return closed_count() >= GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT; }, reply_timeout ),
+                           closed_count() << " peers were disconnected" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( closed_count(), size_t( GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT ) );
+    for( const auto& peer : withholding )
+    {
+      if( peer->closed() )
+        require_closed_with( *peer, "advertising items you don't have" );
+      else
+      {
+        const fc::variant_object info = peer_info( *peer );
+        BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), uint64_t( GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES ) );
+        BOOST_CHECK( info[ "transaction_fetching_demoted" ].as_bool() );
+      }
+    }
+    require_kept( *holder );
+  } );
+}
+
+/// (T) A transaction the node advertised is served to a peer that asks for it a minute later, after 25 blocks: the
+/// transaction cache keeps it for GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC however many blocks pass, not for
+/// GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS (20)
+BOOST_AUTO_TEST_CASE( advertised_transaction_served_after_many_blocks_test )
+{
+  const uint32_t blocks = GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS + 5;
+  static_assert( GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC > ( GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS + 5 ) * HIVE_BLOCK_INTERVAL + 5 );
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+    const full_transaction_ptr transaction = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ), "kept",
+                                                            get_default_expiration() );
+    const item_hash_t hash = transaction->get_legacy_transaction_message_hash();
+    source->provide( { transaction } );
+    source->advertise( { hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return observer->was_advertised( hash ); }, reply_timeout ) );
+    const fc::time_point advertised = fc::time_point::now();
+    const uint32_t head = get_block_num();
+
+    BOOST_REQUIRE_MESSAGE( head_reaches( head + blocks, fc::seconds( ( blocks + 5 ) * HIVE_BLOCK_INTERVAL ) ), "head is " << get_block_num() );
+    BOOST_REQUIRE_GE( ( fc::time_point::now() - advertised ).count(), fc::seconds( GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES * 60 ).count() );
+    const size_t replies_before = observer->count( trx_message_type );
+    observer->send( fetch_items_message( trx_message_type, { hash } ) );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]()
+    {
+      return observer->count( trx_message_type ) > replies_before || observer->count( item_not_available_message_type ) != 0;
+    }, reply_timeout ), "the node did not answer" );
+    BOOST_REQUIRE_EQUAL( observer->count( item_not_available_message_type ), 0u );
+    BOOST_CHECK( observer->received( trx_message_type ).back().msg.as_trx_message( *thread_pool ).full_transaction->get_transaction_id() ==
+                 transaction->get_transaction_id() );
   } );
 }
 
@@ -3483,7 +3647,8 @@ BOOST_AUTO_TEST_CASE( colluding_block_streamers_rerequested_within_cap_test )
 
 /// A busy answer (item_busy_message) from a peer that doesn't defer its replies (no
 /// GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES in its hello) can't mean its replies to the node are backed up: it is
-/// taken as item_not_available, a strike and a demotion, and the transaction is asked of the other advertiser
+/// taken as item_not_available, a demotion, and the transaction is asked of the other advertiser; it is a strike once
+/// that one's copy is accepted
 BOOST_AUTO_TEST_CASE( busy_from_peer_not_deferring_replies_counts_as_not_available_test )
 {
   start_node( "", true );
@@ -3512,8 +3677,8 @@ BOOST_AUTO_TEST_CASE( busy_from_peer_not_deferring_replies_counts_as_not_availab
     BOOST_REQUIRE( wait_until( [&]() { return times_requested( *busy, hash ) != 0; }, reply_timeout ) );
     holder->advertise( { hash } );
     BOOST_REQUIRE( wait_until( [&]() { return holder->was_requested( hash ); }, reply_timeout ) );
+    BOOST_CHECK( wait_until( [&]() { return peer_info( *busy )[ "withholding_strikes" ].as_uint64() == 1; }, reply_timeout ) );
     const fc::variant_object info = peer_info( *busy );
-    BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 1u );
     BOOST_CHECK( info[ "transaction_fetching_demoted" ].as_bool() );
     BOOST_CHECK( !info[ "transaction_replies_backlogged" ].as_bool() );
     BOOST_CHECK_EQUAL( times_requested( *busy, hash ), 1u );
@@ -3604,8 +3769,14 @@ BOOST_AUTO_TEST_CASE( rejected_transaction_does_not_clear_strikes_test )
     auto peer = make_peer( "peer with a strike" );
     peer->stop_withholding();
     connect_active( *peer );
-    const item_hash_t missed = fc::ripemd160::hash( std::string( "missed" ) );
-    peer->advertise( { missed } );
+    auto holder = make_peer( "peer delivering what the first one withheld" );
+    connect_active( *holder );
+    const full_transaction_ptr missed = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ), "missed",
+                                                       get_default_expiration() );
+    peer->advertise( { missed->get_legacy_transaction_message_hash() } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( missed->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+    holder->provide( { missed } );
+    holder->advertise( { missed->get_legacy_transaction_message_hash() } );
     BOOST_REQUIRE( wait_until( [&]() { return peer_info( *peer )[ "withholding_strikes" ].as_uint64() == 1; }, reply_timeout ) );
     // demoted for transactions meanwhile
     fc::usleep( fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC + 1 ) );
@@ -3630,7 +3801,8 @@ BOOST_AUTO_TEST_CASE( rejected_transaction_does_not_clear_strikes_test )
 }
 
 /// A block the node only stores on a shorter fork, delivered by a peer that has a strike, is no delivery to the node:
-/// it doesn't clear the strike
+/// it doesn't clear the strike. The strike is for a block the peer advertised and answered item_not_available for,
+/// which another peer then delivered
 BOOST_AUTO_TEST_CASE( fork_only_block_does_not_clear_strikes_test )
 {
   const std::vector< block_ptr > fork = generate_chain( 7, 6 );
@@ -3640,12 +3812,16 @@ BOOST_AUTO_TEST_CASE( fork_only_block_does_not_clear_strikes_test )
   start_node();
   run( [&]()
   {
-    sync_node( chain, 7 );
-    // it has the fork up to its block 6, not its block 7
+    sync_node( chain, 6 );
+    // it has the fork up to its block 6, and neither the fork's block 7 nor the chain's
     auto peer = connect_live_peer( "peer on a shorter fork", std::vector< block_ptr >( fork.begin(), fork.begin() + 6 ) );
     peer->stop_withholding();
-    const item_hash_t missing( fork[ 6 ]->get_block_id() );
+    const item_hash_t missing( chain[ 6 ]->get_block_id() );
     peer->advertise( block_message_type, { missing } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( missing ); }, reply_timeout ) );
+    auto holder = connect_live_peer( "peer delivering the chain", chain );
+    holder->advertise( block_message_type, { missing } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
     BOOST_REQUIRE( wait_until( [&]() { return peer_info( *peer )[ "withholding_strikes" ].as_uint64() == 1; }, reply_timeout ) );
 
     const item_hash_t fork_block( fork[ 5 ]->get_block_id() );

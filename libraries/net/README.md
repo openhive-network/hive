@@ -61,8 +61,17 @@ at most `MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding), however much of a cop
 past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
 `BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time. A slow peer is asked later, not punished. Strikes
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
-replies); they are cleared only by a delivery that passed validation (a transaction the chain accepted, or a block
-pushed onto the chain we follow). During sync,
+replies), and only once another peer delivered that item and it passed validation within
+`UNAVAILABLE_ANSWER_LIFETIME_SEC` of the answer (`record_item_shown_available()`); until then, and for an item nobody
+delivers, the answer only demotes the peer. An honest peer answers so for an item that left its cache, as would every
+other peer it reached. A peer that advertises ids nobody has is so not disconnected for it: the demotion leaves it one
+request window of transactions per `UNAVAILABLE_ITEM_DEMOTION_SEC`, and blocks only when no other peer has them; its
+advertisements stay within `MAX_TRANSACTION_INVENTORY_PER_PEER`, a request it never answers ends its connection at the
+request timeout, and while our head is behind the peer expansion replaces peers that deliver no block. Strikes are
+cleared only by a delivery that passed validation (a transaction the chain accepted, or a block pushed onto the chain
+we follow). Past `WITHHOLDING_DISCONNECT_BREAKER_COUNT` strike disconnects within its window, a peer at
+`MAX_UNAVAILABLE_ITEM_STRIKES` is kept, demoted, and the first one kept so is logged. A late block copy and a strike
+stay separate: the first is never the second. During sync,
 `fetch_sync_items_loop` requests ranges of blocks by id from peers ahead of us instead.
 
 ## What is held back, and where
@@ -171,7 +180,7 @@ order still holds, but the reapply trims the pool below all three, so they engag
 
 Other disconnects happen where the cause is seen, not in this loop: the send queue passing its 1 MiB limit (besides
 the one message it may hold outside the limit) closes the connection at once; withholding strikes (`MAX_UNAVAILABLE_ITEM_STRIKES` item_not_available answers for advertised
-items; late or slow block copies are no strike), invalid blocks and blocks whose body
+items another peer then delivered; late or slow block copies are no strike; behind its breaker), invalid blocks and blocks whose body
 doesn't match their header (each behind its breaker), unrequested items, oversized inventory or requests, and the
 per-host limit at hello.
 
@@ -395,6 +404,10 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC` | `10` | s | demotion pair: transactions; strike spacing | reasoned |
 | `GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES` | `3` | strikes | disconnect at this many | reasoned |
 | `GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC` | `600` | s | a strike is forgotten after it | reasoned |
+| `GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC` | `(MAX_INVENTORY_SIZE_IN_MINUTES * 60)` | s | an item_not_available answer is a strike only if another peer delivers the item within it | derived |
+| `GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS` | `(64 * 1024)` | answers | answers waiting to be judged, node-wide; the oldest is forgotten past it | derived |
+| `GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT` | `5` | disconnects | strike-disconnect breaker trips at this many; past it a peer is demoted, not disconnected | reasoned |
+| `GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC` | `60` | s | its window | reasoned |
 | `GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC` | `60` | s | demotion pair: blocks; also what a late block copy costs (no strike) | reasoned |
 | `GRAPHENE_NET_TRANSACTION_BUSY_WINDOW_SEC` | `30` | s | a peer busy (item_busy) for more than half of it is demoted for transactions | reasoned |
 | `GRAPHENE_NET_WITHHOLDING_WARNING_INTERVAL_SEC` | `60` | s | log rate | n/a |
@@ -426,7 +439,9 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 
 | Name | Value | Unit | Purpose | Basis |
 |---|---|---|---|---|
-| `GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS` | `20` | blocks | message cache lifetime | inherited/reasoned |
+| `GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS` | `20` | blocks | block message cache lifetime, in applied blocks (a block only stored on a shorter fork doesn't count) | inherited/reasoned |
+| `GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC` | `(MAX_INVENTORY_SIZE_IN_MINUTES * 60 + 30)` | s | transaction message cache lifetime, however many blocks pass | derived |
+| `GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES` | `(128 * 1024 * 1024)` | bytes | transaction message cache bound; the oldest are dropped first past it | derived |
 | `GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_EXPECTED_SIZE` | `(256 * 1024)` | transactions | cache index presize | derived |
 | `GRAPHENE_NET_PRUNE_FAILED_IDS_MINUTES` | `15` | min | failed item ids kept | inherited/reasoned |
 | `GRAPHENE_NET_BANDWIDTH_MONITOR_INTERVAL_SECONDS` | `1` | s | bandwidth sample interval | inherited/reasoned |

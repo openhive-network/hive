@@ -469,6 +469,10 @@ namespace graphene { namespace net {
                                                            fc::seconds(GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_WINDOW_SEC)};
       disconnect_breaker _block_body_mismatch_disconnect_breaker{GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_COUNT,
                                                                  fc::seconds(GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_WINDOW_SEC)};
+      disconnect_breaker _withholding_disconnect_breaker{GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT,
+                                                         fc::seconds(GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC)};
+      // whether the peer the withholding breaker kept since it last let a strike disconnect go ahead was logged
+      bool _withholding_disconnect_breaker_warned = false;
       // monotone mirrors of the chain state used to judge advertised/queued block ids without a
       // delegate round trip per decision; refreshed on every accepted block (staleness is
       // conservative: at worst we briefly treat a just-dead fork block as still fetchable)
@@ -495,7 +499,9 @@ namespace graphene { namespace net {
       std::vector<uint32_t> _hard_fork_block_numbers; /// list of all block numbers where there are hard forks
 
       blockchain_tied_message_cache<std::shared_ptr<full_block_type>> _block_message_cache; /// cache blocks we have received and might be required to provide to other peers via inventory requests
-      blockchain_tied_message_cache<std::shared_ptr<full_transaction_type>> _transaction_message_cache{GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_EXPECTED_SIZE}; /// cache blocks we have received and might be required to provide to other peers via inventory requests
+      blockchain_tied_message_cache<std::shared_ptr<full_transaction_type>> _transaction_message_cache{GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_EXPECTED_SIZE,
+                                                                                                       fc::seconds(GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC),
+                                                                                                       GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES}; /// cache transactions we have received and might be required to provide to other peers via inventory requests
 
       fc::rate_limiting_group _rate_limiter;
 
@@ -525,6 +531,8 @@ namespace graphene { namespace net {
       fc::time_point _last_withholding_warning_time;
       uint32_t _strikes_since_withholding_warning = 0;
       uint32_t _strike_disconnects_since_withholding_warning = 0;
+      // item_not_available answers for advertised items, until another peer delivers the item or they are forgotten
+      unavailable_answers _unavailable_answers;
 
       /* We have two alternate paths through the schedule_peer_for_deletion code -- one that
        * uses a mutex to prevent one fiber from adding items to the queue while another is deleting
@@ -829,7 +837,8 @@ namespace graphene { namespace net {
       void record_requested_delivery(peer_connection* peer);
       void record_unavailable_advertised_item(peer_connection* peer, const item_id& item);
       void record_late_block_copy(peer_connection* peer, const item_id& item);
-      void record_withholding_strike(peer_connection* peer, const item_id& item);
+      void record_withholding_strike(peer_connection* peer, const item_id& item, fc::time_point answered);
+      void record_item_shown_available(const item_id& item, const node_id_t& delivering_peer);
       void expand_peers_while_starved();
       bool is_taken_up_for_peer_expansion(const peer_connection& peer) const;
       void end_peer_expansion(bool new_peer_delivered);
@@ -915,7 +924,7 @@ namespace graphene { namespace net {
       std::vector<peer_status> get_connected_peers() const;
       uint32_t                 get_connection_count() const;
 
-      void broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data);
+      void broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data, bool applied);
       void broadcast(const std::shared_ptr<full_transaction_type>& full_transaction, const message_propagation_data& propagation_data);
       void advertise_block(const std::shared_ptr<full_block_type>& full_block);
       void advertise_released_transactions();
@@ -5143,7 +5152,26 @@ namespace graphene { namespace net {
     void node_impl::record_requested_delivery(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      peer->unavailable_item_strikes.clear();
+      peer->unavailable_item_strikes.clear(fc::time_point::now());
+    }
+
+    // @p item, delivered by @p delivering_peer, passed validation: a transaction the chain accepted, or a block pushed
+    // onto the chain we follow.  Each other peer that answered item_not_available for it within
+    // GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC, and delivered nothing we asked for since, withheld an item that was
+    // available, and is struck (record_withholding_strike())
+    void node_impl::record_item_shown_available(const item_id& item, const node_id_t& delivering_peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      for (const unavailable_answers::answer& answer : _unavailable_answers.take(item, now))
+      {
+        if (answer.peer == delivering_peer)
+          continue;
+        const peer_connection_ptr peer = get_peer_by_node_id(answer.peer);
+        if (!peer || peer->unavailable_item_strikes.last_cleared() > answer.answered)
+          continue;
+        record_withholding_strike(peer.get(), item, answer.answered);
+      }
     }
 
     // A node can hold a full set of peers that answer keepalives and give it nothing else, and the connect loop dials
@@ -5272,11 +5300,11 @@ namespace graphene { namespace net {
 
     // The peer answered item_not_available for @p item, which it advertised and we asked it for.  It is demoted (no
     // transactions are asked of it for GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, or a block only if no other peer has
-    // it for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC), which counts as a strike; a peer that is only busy says so
-    // instead (on_item_busy_message()); at GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES strikes it is disconnected (see
-    // unavailable_item_strikes: answers while it is demoted, the rest of one request say, are no new strike, and
-    // strikes decay).  Advertising items it doesn't have and answering just before the request timeout would otherwise
-    // let a peer hold our requests, and the fetch gate's headroom, for nothing, again and again
+    // it for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC); a peer that is only busy says so instead
+    // (on_item_busy_message()).  The answer is a strike only if another peer then delivers the item and it passes
+    // validation (record_item_shown_available()): an honest peer answers so for an item that left its cache since it
+    // advertised it, as would every other peer it reached.  The demotion alone keeps a peer that advertises items
+    // nobody has from holding our requests, and the fetch gate's headroom, for more than one window per demotion
     void node_impl::record_unavailable_advertised_item(peer_connection* peer, const item_id& item)
     {
       VERIFY_CORRECT_THREAD();
@@ -5287,7 +5315,7 @@ namespace graphene { namespace net {
         peer->deprioritize_block_fetching();
       else
         peer->transaction_fetching_inhibited_until = std::max(peer->transaction_fetching_inhibited_until, now + demotion);
-      record_withholding_strike(peer, item);
+      _unavailable_answers.record(item, peer->node_id, now);
     }
 
     // The peer completed its copy of @p item, a block we asked it for, after its request's deadline (see
@@ -5304,20 +5332,39 @@ namespace graphene { namespace net {
            ("peer", peer->get_remote_endpoint())("item", item.item_hash));
     }
 
-    // Counts a strike against @p peer for answering item_not_available for @p item, which it advertised (see
-    // unavailable_item_strikes): at GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES it is disconnected.  Every strike is
+    // Counts a strike against @p peer for answering item_not_available for @p item at @p answered, which it advertised
+    // and another peer then delivered (see unavailable_item_strikes; the strike dates from the answer, so answers
+    // within a demotion of the last strike are no new one, however late the deliveries come): at
+    // GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES it is disconnected, unless the withholding disconnect breaker
+    // (GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT) is tripped: then it stays demoted, and the first peer kept so
+    // is logged once per tripping.  Every strike is
     // logged at debug level and counted in the p2p statistics; a warning names one at most once per
     // GRAPHENE_NET_WITHHOLDING_WARNING_INTERVAL_SEC, with how many strikes and disconnects came since the last one
-    void node_impl::record_withholding_strike(peer_connection* peer, const item_id& item)
+    void node_impl::record_withholding_strike(peer_connection* peer, const item_id& item, fc::time_point answered)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
-      if (!peer->unavailable_item_strikes.record(now))
+      if (!peer->unavailable_item_strikes.record(answered))
         return;
       ++_statistics.withholding.strikes;
       ++_strikes_since_withholding_warning;
       const uint32_t strikes = peer->unavailable_item_strikes.count(now);
-      const bool disconnecting = peer->unavailable_item_strikes.exhausted(now);
+      bool disconnecting = peer->unavailable_item_strikes.exhausted(now);
+      if (disconnecting && _withholding_disconnect_breaker.tripped(now))
+      {
+        disconnecting = false;
+        if (!_withholding_disconnect_breaker_warned)
+        {
+          wlog("withholding disconnect circuit breaker tripped: keeping peer ${peer} at ${strikes} strikes, demoted, as "
+               "${count} peers were disconnected for strikes within ${window} s; further peers kept so until the window "
+               "drains are not logged",
+               ("peer", peer->get_remote_endpoint())(strikes)("count", GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT)
+               ("window", GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC));
+          _withholding_disconnect_breaker_warned = true;
+        }
+      }
+      else if (disconnecting)
+        _withholding_disconnect_breaker_warned = false;
       if (disconnecting)
       {
         ++_statistics.withholding.disconnects;
@@ -5584,6 +5631,13 @@ namespace graphene { namespace net {
             record_block_delivered_by(delivering_peer.get());
             record_requested_delivery(delivering_peer.get());
           }
+        if (result != block_handling_result::ignored)
+        {
+          const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
+          const node_id_t delivered_by = delivering_peer ? delivering_peer->node_id : node_id_t();
+          record_item_shown_available(item_id(block_message_type, block_id), delivered_by);
+          record_item_shown_available(item_id(block_message_type, full_block->get_legacy_block_message_hash()), delivered_by);
+        }
       }
       catch (const block_older_than_undo_history& e)
       {
@@ -6095,6 +6149,9 @@ namespace graphene { namespace net {
         // one fork-db/block-log lookup per delivered block is trivial next to a push
         const bool block_recently_accepted = std::find(_most_recent_blocks_accepted.begin(), _most_recent_blocks_accepted.end(), block_id) != _most_recent_blocks_accepted.end();
         bool block_has_been_accepted = block_recently_accepted || _delegate->has_item(item_id(block_message_type, block_id));
+        // whether the block we push extends our chain or makes us switch to its fork: one only stored doesn't tick the
+        // message caches' block clocks
+        bool block_applied = false;
         if (!block_has_been_accepted &&
             _message_ids_currently_being_processed.find(block_id) == _message_ids_currently_being_processed.end())
         {
@@ -6109,6 +6166,7 @@ namespace graphene { namespace net {
                   (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())(legacy_block_message_hash));
           const block_handling_result result = _delegate->handle_block(full_block, false);
           message_validated_time = fc::time_point::now();
+          block_applied = result != block_handling_result::ignored;
           // the peer's copy matched its header, so its earlier bad copy no longer makes it a source of last resort.  A
           // block only stored on a shorter fork was not validated, and is no block we could use: it neither lifts a
           // demotion nor makes the peer a source
@@ -6116,6 +6174,8 @@ namespace graphene { namespace net {
           {
             record_block_delivered_by(originating_peer);
             record_requested_delivery(originating_peer);
+            record_item_shown_available(item_id(block_message_type, block_id), originating_peer->node_id);
+            record_item_shown_available(item_id(block_message_type, legacy_block_message_hash), originating_peer->node_id);
             if (late)
               record_late_block_copy(originating_peer, item_id(block_message_type, block_id));
             else
@@ -6193,7 +6253,7 @@ namespace graphene { namespace net {
         else
         {
           message_propagation_data propagation_data{message_receive_time, message_validated_time, originating_peer->node_id};
-          broadcast(full_block, propagation_data);
+          broadcast(full_block, propagation_data, block_applied);
         }
 
         if (is_hard_fork_block(block_num))
@@ -6581,6 +6641,7 @@ namespace graphene { namespace net {
       _transaction_inventory.mark_received(completion.message_hash);
       if (const peer_connection_ptr originating_peer = get_peer_by_node_id(completion.originating_peer))
         record_requested_delivery(originating_peer.get());
+      record_item_shown_available(received_item_id, completion.originating_peer);
       for (const peer_connection_ptr& active_peer : _active_connections)
       {
         ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
@@ -8431,7 +8492,8 @@ namespace graphene { namespace net {
       trigger_advertise_inventory_loop();
     }
 
-    void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data)
+    void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data,
+                              bool applied)
     {
       VERIFY_CORRECT_THREAD();
       const block_id_type& block_id = full_block->get_block_id();
@@ -8445,9 +8507,13 @@ namespace graphene { namespace net {
       /** Trigger block_accepted methods to potentially flush caches in both cases:
           - when node receives a block,
           - just produce (broadcast) block (as single block producer node in the network)
+          A block only stored on a shorter fork doesn't count: the chain didn't advance
       */
-      _block_message_cache.block_accepted();
-      _transaction_message_cache.block_accepted();
+      if (applied)
+      {
+        _block_message_cache.block_accepted();
+        _transaction_message_cache.block_accepted();
+      }
     }
 
     // queue the transactions the client held when they were validated (apply_transaction_completion()) and has released
@@ -8486,7 +8552,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       // this version is called directly from the client
       message_propagation_data propagation_data{fc::time_point::now(), fc::time_point::now(), _node_id};
-      broadcast(full_block, propagation_data);
+      broadcast(full_block, propagation_data, true);
     }
 
     void node_impl::broadcast(const std::shared_ptr<full_transaction_type>& full_transaction)
@@ -9158,9 +9224,41 @@ namespace graphene { namespace net {
     return true;
   }
 
-  void unavailable_item_strikes::clear()
+  void unavailable_item_strikes::clear(fc::time_point now)
   {
     _strike_times.clear();
+    _last_cleared = now;
+  }
+
+  void unavailable_answers::record(const item_id& item, const node_id_t& peer, fc::time_point now)
+  {
+    expire(now);
+    if (_answers.size() >= GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS)
+      _answers.get<by_age>().pop_front();
+    _answers.get<by_age>().push_back(entry{item, answer{peer, now}});
+  }
+
+  std::vector<unavailable_answers::answer> unavailable_answers::take(const item_id& item, fc::time_point now)
+  {
+    expire(now);
+    std::vector<answer> taken;
+    auto& by_item_index = _answers.get<by_item>();
+    const auto range = by_item_index.equal_range(item);
+    if (range.first == range.second)
+      return taken;
+    for (auto iter = range.first; iter != range.second; ++iter)
+      taken.push_back(iter->given);
+    by_item_index.erase(range.first, range.second);
+    std::sort(taken.begin(), taken.end(), [](const answer& a, const answer& b) { return a.answered < b.answered; });
+    return taken;
+  }
+
+  void unavailable_answers::expire(fc::time_point now)
+  {
+    const fc::time_point forgotten_before = now - fc::seconds(GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC);
+    auto& by_age_index = _answers.get<by_age>();
+    while (!by_age_index.empty() && by_age_index.front().given.answered < forgotten_before)
+      by_age_index.pop_front();
   }
 
   uint32_t unavailable_item_strikes::count(fc::time_point now) const
