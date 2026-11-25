@@ -546,21 +546,44 @@
 
 // a peer that answers item_not_available for an item it advertised to us is asked for no transactions for
 // GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, and for blocks only when no other peer has them for
-// GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC; such answers count as one strike per
-// GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, so a peer demoted for transactions earns at most one strike per
-// demotion.  At GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES strikes with no requested item delivered in between that
-// passed validation (a transaction the chain accepted, or a block pushed onto the chain we follow) it is disconnected.  Each strike is forgotten GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC
+// GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC.  Such an answer is a strike only once the item turns out to be available
+// elsewhere: another peer delivers it and the chain accepts it (a transaction it validated, or a block pushed onto the
+// chain we follow) within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC of the answer.  An honest peer answers so for an
+// item that left its cache, and so would every other peer it had reached, so an item nobody delivers costs the peers
+// that answered for it only the demotion.  A peer that advertises ids nobody has is not disconnected for it: the
+// demotion leaves it one request window of transactions per GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, and blocks
+// only when no other peer has them; its advertisements stay within GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_PER_PEER; a
+// request it never answers ends its connection at the request timeout; and while our head is behind, the peer
+// expansion (GRAPHENE_NET_DEFAULT_PEER_EXPANSION_TIMEOUT_SEC) replaces peers that deliver no block.  Strikes count one
+// per GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC at most.  At
+// GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES strikes with no requested item delivered in between that passed validation
+// (a transaction the chain accepted, or a block pushed onto the chain we follow) it is disconnected, unless the
+// withholding disconnect breaker below is tripped.  Each strike is forgotten GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC
 // after it was made: a peer in sync is rarely the first to advertise an item, so it rarely delivers one to clear them.
-// An honest peer says so only when an item left its cache, so the strikes cost it little; one whose replies to us
-// are backed up says it is busy instead (item_busy_message, to a peer that says in its hello it understands it), which
-// is no strike when it defers its replies (GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES).  A peer advertising items
-// it doesn't have would otherwise hold requests (and the fetch gate's headroom) for nothing as often as it likes.  A
+// One whose replies to us are backed up says it is busy instead (item_busy_message, to a peer that says in its hello it understands it), which
+// is no strike when it defers its replies (GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES).  A
 // late or slow block copy is no strike (see GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS), and a request the peer doesn't
 // answer at all ends its connection at the request timeout (see GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS).
 // Basis: reasoned.
 #define GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC                 10
 #define GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES                  3
 #define GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC             600
+
+// how long an item_not_available answer waits for another peer to deliver the item (see above): as long as we keep the
+// advertisement it answered for (GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES), after which the item is fetched from
+// nobody.  At most GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS answers wait, node-wide; past that the oldest is
+// forgotten, which costs its peer no strike.  An answer is an item id, a node id and a time, about 150 bytes held.
+// Basis: derived (the inventory window; the bound is about 10 MB).
+#define GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC               (GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES * 60)
+#define GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS               (64 * 1024)
+
+// circuit breaker for strike disconnects, with the semantics of the invalid-block breaker: past COUNT disconnects for
+// strikes within WINDOW seconds, a peer at GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES is kept, demoted, until the window
+// drains.  Many peers withholding at once more likely means our own state or link is off (every peer's cache emptied
+// by a burst of blocks, say) than that many withholding peers; the first strike kept so is logged, once per tripping.
+// Basis: reasoned.
+#define GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT          5
+#define GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC     60
 
 // a peer that answers busy (item_busy_message) for transactions we asked it for is busy from those requests until it
 // delivers a transaction (see transaction_busy_time); busy for more than half of a window this long, it is demoted for
@@ -743,6 +766,18 @@
  * the web wallet imposes on transactions.
  */
 #define GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS        20
+
+/**
+ * The transaction message cache keeps each transaction this long after it was cached (or refreshed), however many
+ * blocks pass: a transaction we advertised stays servable for longer than a peer keeps our advertisement as a fetch
+ * candidate (GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES), with room for the advertisement's own delay in our inventory
+ * loop and the peer's request timeout.  It holds at most GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES of
+ * transactions; past that the oldest are dropped first.  The block message cache keeps the block clock
+ * (GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS).
+ * Basis: derived (the inventory window plus 30 s; GRAPHENE_NET_MAX_TRX_PER_SECOND for 90 s at about 1.4 KiB each).
+ */
+#define GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC  (GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES * 60 + 30)
+#define GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES     (128 * 1024 * 1024)
 
 /**
  * Number of transactions the transaction message cache's message hash index is sized for

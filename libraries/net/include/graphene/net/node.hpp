@@ -636,7 +636,7 @@ namespace graphene { namespace net {
 
   /**
    * The strikes a peer holds for answering item_not_available (or item_busy_message without deferring its replies)
-   * for items it advertised and we asked it for.  A block copy that is late or slow is no strike: it only lowers the
+   * for items it advertised and we asked it for, once another peer delivered the item (see unavailable_answers).  A block copy that is late or slow is no strike: it only lowers the
    * peer's block-fetching priority (see peer_connection::is_block_fetching_deprioritized()), and a request the peer
    * never answers ends the connection at its timeout (see requested_items::timed_out()).  Answers within
    * GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC of the last one that counted are no new strike, each strike is forgotten GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC
@@ -649,8 +649,10 @@ namespace graphene { namespace net {
   public:
     /// Records an answer at @p now; returns whether it was a new strike
     bool record(fc::time_point now);
-    /// the peer delivered an item we asked it for
-    void clear();
+    /// the peer delivered an item we asked it for at @p now
+    void clear(fc::time_point now);
+    /// when clear() was last called: an answer given before then is no strike, the delivery came after it
+    fc::time_point last_cleared() const { return _last_cleared; }
     /// the strikes not yet forgotten at @p now
     uint32_t count(fc::time_point now) const;
     bool exhausted(fc::time_point now) const { return count(now) >= GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES; }
@@ -658,6 +660,50 @@ namespace graphene { namespace net {
   private:
     /// when each strike not yet forgotten was made, oldest first; strikes are a demotion apart, so few are kept
     std::deque<fc::time_point> _strike_times;
+    fc::time_point _last_cleared;
+  };
+
+  /**
+   * The item_not_available answers peers gave for items they advertised, waiting to be judged: one is a strike only
+   * if another peer delivers the item and the chain accepts it within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC of
+   * the answer (see GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC); an answer for an item nobody delivers is forgotten
+   * then.  At most GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS are kept, the oldest forgotten first.  All calls in
+   * time order, from one thread.
+   */
+  class unavailable_answers
+  {
+  public:
+    struct answer
+    {
+      node_id_t peer;
+      fc::time_point answered;
+    };
+
+    /// @p peer answered item_not_available for @p item at @p now
+    void record(const item_id& item, const node_id_t& peer, fc::time_point now);
+    /// @p item was delivered and accepted at @p now: removes and returns the answers given for it that are not yet
+    /// forgotten, oldest first
+    std::vector<answer> take(const item_id& item, fc::time_point now);
+    size_t size() const { return _answers.size(); }
+
+  private:
+    void expire(fc::time_point now);
+
+    struct entry
+    {
+      item_id item;
+      answer given;
+    };
+    struct by_item{};
+    struct by_age{};
+    typedef boost::multi_index_container<
+      entry,
+      boost::multi_index::indexed_by<
+        boost::multi_index::sequenced<boost::multi_index::tag<by_age>>,
+        boost::multi_index::hashed_non_unique<boost::multi_index::tag<by_item>,
+                                              boost::multi_index::member<entry, item_id, &entry::item>,
+                                              p2p_item_hash>>> entry_set_type;
+    entry_set_type _answers;
   };
 
   /**
