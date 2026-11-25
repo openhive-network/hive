@@ -670,6 +670,9 @@
 
 /// a peer we asked to close its connection that hasn't done so this many seconds later is disconnected forcibly
 #define GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT                 20
+/// a connection whose hello we refused is closed once our messages to it are written, or this many seconds after we
+/// asked it to close, whichever comes first
+#define GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC                 2
 /// a connection whose closing didn't finish this many seconds after it was terminated is deleted
 #define GRAPHENE_NET_FAILED_TERMINATE_TIMEOUT_SECONDS          120
 

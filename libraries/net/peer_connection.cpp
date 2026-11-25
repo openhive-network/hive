@@ -864,7 +864,7 @@ namespace graphene { namespace net
     {
       VERIFY_CORRECT_THREAD();
       negotiation_status = connection_negotiation_status::closing;
-      if (connection_terminated_time != fc::time_point::min())
+      if (connection_terminated_time == fc::time_point::min())
         connection_terminated_time = fc::time_point::now();
       _message_connection.close_connection();
     }

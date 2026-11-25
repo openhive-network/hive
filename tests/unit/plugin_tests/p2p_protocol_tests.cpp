@@ -196,6 +196,12 @@ struct p2p_protocol_fixture : public witness_fixture
 
   size_t number_of_connections() { return p2p().get_connected_peers().size(); }
 
+  /// How many of the node's connections are @p state: "handshaking", "closing" or "terminating" (see get_info())
+  uint32_t connections_in( const std::string& state ) { return p2p().get_info()[ state + "_connection_count" ].as< uint32_t >(); }
+
+  /// How many connections the node holds that are not active: handshaking, closing or terminating
+  uint32_t inactive_connections() { return connections_in( "handshaking" ) + connections_in( "closing" ) + connections_in( "terminating" ); }
+
   /// What the node reports of its connection to @p peer; requires that it lists it
   fc::variant_object peer_info( const test_peer& peer ) { return peer_info( peer.endpoint() ); }
 
@@ -1299,6 +1305,167 @@ BOOST_AUTO_TEST_CASE( closing_connection_message_test )
     for( const auto& peer : peers )
       peer->close();
     BOOST_CHECK( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+  } );
+}
+
+/// B5b (T): what a peer sends on a connection the node is closing has no effect: a block and a transaction it
+/// didn't ask for, a second hello and a request for block ids get no reply and no second closing message. The node
+/// closes the socket GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT (20 s) after its closing message, however the peer keeps
+/// sending, and the connection leaves every list. A peer that answers with its own closing message is closed at once.
+BOOST_AUTO_TEST_CASE( closing_connection_handles_nothing_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 3 );
+  start_node();
+  run( [&]()
+  {
+    auto lingering = make_peer( "peer that keeps sending on a closing connection" );
+    lingering->keep_open_when_asked_to_close();
+    connect_active( *lingering );
+    lingering->send( block_message( chain[ 0 ] ) );
+    BOOST_REQUIRE( lingering->wait_for( closing_connection_message_type, reply_timeout ) );
+    const fc::time_point asked_to_close = lingering->received( closing_connection_message_type ).front().time;
+    const size_t ids_replies = lingering->count( blockchain_item_ids_inventory_message_type );
+    const full_transaction_ptr transaction = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                             "sent while closing", get_default_expiration() );
+    const fc::time_point give_up = asked_to_close + fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT + 10 );
+    while( !lingering->closed() && fc::time_point::now() < give_up )
+    {
+      lingering->send( block_message( chain[ 1 ] ) );
+      lingering->send( trx_message( transaction ) );
+      lingering->send_hello();
+      lingering->send( fetch_blockchain_item_ids_message( block_message_type, {} ) );
+      fc::usleep( fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( lingering->closed(), "the node did not close the connection" );
+    BOOST_CHECK_LE( ( lingering->closed_at() - asked_to_close ).count(), fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT + 3 ).count() );
+    BOOST_CHECK_EQUAL( lingering->count( closing_connection_message_type ), 1u );
+    BOOST_CHECK_EQUAL( lingering->count( blockchain_item_ids_inventory_message_type ), ids_replies );
+    BOOST_CHECK( wait_until( [&]() { return number_of_connections() == 0 && inactive_connections() == 0; }, reply_timeout ) );
+
+    auto answering = make_peer( "peer that answers the closing message with its own" );
+    answering->keep_open_when_asked_to_close();
+    connect_active( *answering );
+    answering->send( block_message( chain[ 0 ] ) );
+    BOOST_REQUIRE( answering->wait_for( closing_connection_message_type, reply_timeout ) );
+    answering->send( closing_connection_message( "bye" ) );
+    BOOST_CHECK( answering->wait_closed( fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT / 4 ) ) );
+    BOOST_CHECK( wait_until( [&]() { return number_of_connections() == 0 && inactive_connections() == 0; }, reply_timeout ) );
+  } );
+}
+
+/// B5c: a connection whose hello the node refused is closed once the rejection and the closing message are written,
+/// within GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC, also when the peer doesn't close it when asked
+BOOST_AUTO_TEST_CASE( refused_hello_closed_promptly_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto peer = make_peer( "refused peer that keeps its socket open" );
+    peer->keep_open_when_asked_to_close();
+    peer->hello().signing_key = fc::ecc::private_key::generate();
+    peer->connect( node_endpoint() );
+    BOOST_REQUIRE( peer->wait_for( closing_connection_message_type, reply_timeout ) );
+    const fc::time_point asked_to_close = peer->received( closing_connection_message_type ).front().time;
+    BOOST_REQUIRE_MESSAGE( peer->wait_closed( fc::seconds( GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC + 3 ) ), "the node did not close the connection" );
+    BOOST_CHECK_LT( ( peer->closed_at() - asked_to_close ).count(), fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT / 2 ).count() );
+    BOOST_REQUIRE( peer->rejection() );
+    BOOST_CHECK_EQUAL( static_cast< int >( peer->rejection()->reason_code.value ), static_cast< int >( rejection_reason_code::invalid_hello_message ) );
+    require_closed_with( *peer, "Invalid signature in hello message" );
+    BOOST_CHECK( wait_until( [&]() { return inactive_connections() == 0; }, reply_timeout ) );
+  } );
+}
+
+/// B5d: sync blocks the node asked of a peer whose connection it starts closing are asked of another peer at once, not
+/// when that connection is gone (up to GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT later); so is a block it asked for in live
+/// mode, closed well within its 1 s request deadline. Copies of them the peer still sends are dropped without another
+/// disconnect. Each peer is closed for a second hello and keeps its socket.
+BOOST_AUTO_TEST_CASE( requests_of_closing_peer_handed_back_test )
+{
+  const uint32_t count = 10;
+  const std::vector< block_ptr > chain = generate_chain( count + 1 );
+  const std::vector< block_ptr > synced( chain.begin(), chain.begin() + count );
+  // the withholding peers must not be closed for ignoring requests before the case closes them
+  start_node( R"("active_ignored_request_timeout_microseconds":)" + std::to_string( fc::seconds( 120 ).count() ) );
+  run( [&]()
+  {
+    auto sync_withholder = make_peer( "sync source that withholds blocks" );
+    sync_withholder->serve_blocks( synced );
+    sync_withholder->ignore( fetch_items_message_type );
+    sync_withholder->keep_open_when_asked_to_close();
+    connect_active( *sync_withholder );
+    BOOST_REQUIRE( sync_withholder->wait_for( fetch_items_message_type, reply_timeout ) );
+
+    auto sync_source = make_peer( "sync source" );
+    sync_source->serve_blocks( synced );
+    connect_active( *sync_source );
+    fc::usleep( quiet_period );
+    BOOST_REQUIRE_EQUAL( get_block_num(), 0u );
+
+    sync_withholder->send_hello();
+    BOOST_REQUIRE( sync_withholder->wait_for( closing_connection_message_type, reply_timeout ) );
+    BOOST_CHECK_MESSAGE( head_reaches( count, fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT / 2 ) ), "head is " << get_block_num() );
+    sync_withholder->send( block_message( chain[ 0 ] ) );
+    BOOST_REQUIRE( wait_until( [&]() { return sync_source->in_sync(); }, reply_timeout ) );
+
+    const block_ptr& live_block = chain[ count ];
+    auto live_withholder = make_peer( "advertiser that withholds the block" );
+    live_withholder->provide_blocks( { live_block } );
+    live_withholder->ignore( fetch_items_message_type );
+    live_withholder->keep_open_when_asked_to_close();
+    connect_active( *live_withholder );
+    auto live_source = connect_live_peer( "second advertiser", chain );
+    live_withholder->advertise( block_message_type, { item_hash_t( live_block->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *live_withholder, live_block->get_block_id() ) != 0; }, reply_timeout ) );
+    live_source->advertise( block_message_type, { item_hash_t( live_block->get_block_id() ) } );
+    live_withholder->send_hello();
+    BOOST_REQUIRE( live_withholder->wait_for( closing_connection_message_type, reply_timeout ) );
+    BOOST_CHECK_MESSAGE( head_reaches( count + 1, fc::seconds( GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT / 2 ) ), "head is " << get_block_num() );
+    live_withholder->send( block_message( live_block ) );
+
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( sync_withholder->count( closing_connection_message_type ), 1u );
+    BOOST_CHECK_EQUAL( live_withholder->count( closing_connection_message_type ), 1u );
+    BOOST_CHECK( head_block_id() == live_block->get_block_id() );
+  } );
+}
+
+/// B5e: a block whose peer closed the connection while the chain was still busy with an earlier block, and which the
+/// chain then rejects, leaves no connection behind: the peer that left is in no list of the node, closing or other
+/// (counted through get_info()), and the node's other peer stays
+BOOST_AUTO_TEST_CASE( rejected_block_of_departed_peer_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0 && inactive_connections() == 0; }, reply_timeout ) );
+    chain_stall stall( *db, get_chain_plugin(), 6 );
+
+    auto staying = connect_live_peer( "peer of the block the chain is held in", chain );
+    staying->advertise( block_message_type, { item_hash_t( chain[ 5 ]->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+
+    const block_ptr bad = with_bad_signature( chain[ 6 ] );
+    auto leaving = make_peer( "peer that leaves while its block waits for the chain" );
+    leaving->provide_blocks( { bad } );
+    connect_active( *leaving );
+    leaving->advertise( block_message_type, { item_hash_t( bad->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *leaving, bad->get_block_id() ) != 0; }, reply_timeout ) );
+    // the delivery reaches the node and waits for the chain
+    fc::usleep( fc::seconds( 1 ) );
+    leaving->close();
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 1 && inactive_connections() == 0; }, reply_timeout ) );
+    BOOST_REQUIRE( stall.holding() );
+    stall.open();
+
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    // the chain rejects the bad block once it applied block 6
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( get_block_num(), 6u );
+    BOOST_CHECK_EQUAL( inactive_connections(), 0u );
+    BOOST_CHECK( node_lists( *staying ) );
+    BOOST_CHECK_EQUAL( number_of_connections(), 1u );
   } );
 }
 
