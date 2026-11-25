@@ -740,6 +740,8 @@ namespace graphene { namespace net {
       void on_message( peer_connection* originating_peer,
                        const message& received_message ) override;
 
+      bool refuse_hello_before_decoding( peer_connection* originating_peer, const message& received_hello );
+      void disconnect_after_unexpected_hello( peer_connection* originating_peer );
       void on_hello_message( peer_connection* originating_peer,
                              const hello_message& hello_message_received );
 
@@ -807,9 +809,6 @@ namespace graphene { namespace net {
 
       void on_get_current_connections_request_message(peer_connection* originating_peer,
                                                       const get_current_connections_request_message& get_current_connections_request_message_received);
-
-      void on_get_current_connections_reply_message(peer_connection* originating_peer,
-                                                    const get_current_connections_reply_message& get_current_connections_reply_message_received);
 
       void on_connection_closed(peer_connection* originating_peer) override;
 
@@ -2969,6 +2968,24 @@ namespace graphene { namespace net {
       }
     }
 
+    // for the messages that start with a list or a string, the least bytes one of its elements takes on the wire, so
+    // that a count the payload can't hold is refused before decoding resizes for it; 0 for the other messages
+    static size_t leading_element_size(uint32_t message_type)
+    {
+      switch (message_type)
+      {
+      case core_message_type_enum::connection_rejected_message_type:
+      case core_message_type_enum::legacy_connection_rejected_message_type:
+        return 1; // user_agent
+      case core_message_type_enum::address_message_type:
+        return fc::raw::pack_size(address_info());
+      case core_message_type_enum::legacy_address_message_type:
+        return fc::raw::pack_size(legacy_address_info());
+      default:
+        return 0;
+      }
+    }
+
     void node_impl::on_message(peer_connection* originating_peer, const message& received_message)
     {
       VERIFY_CORRECT_THREAD();
@@ -2997,6 +3014,10 @@ namespace graphene { namespace net {
              ("endpoint", originating_peer->get_remote_endpoint()));
         return;
       }
+      if (const size_t element_size = leading_element_size(received_message.msg_type))
+        FC_ASSERT(leading_count_fits(received_message.data, element_size),
+                  "${type} declares more elements than its ${size} bytes hold",
+                  ("type", graphene::net::core_message_type_enum(received_message.msg_type))("size", received_message.data.size()));
       if (exchanges_items(received_message.msg_type))
         originating_peer->last_item_exchange_time = fc::time_point::now();
       message_hash_type message_hash = received_message.id();
@@ -3010,6 +3031,8 @@ namespace graphene { namespace net {
       // New IPv6-aware message types (5018-5022)
       case core_message_type_enum::hello_message_type:
         originating_peer->peer_supports_ipv6 = true;
+        if (refuse_hello_before_decoding(originating_peer, received_message))
+          break;
         on_hello_message(originating_peer, received_message.as<hello_message>());
         break;
       case core_message_type_enum::connection_rejected_message_type:
@@ -3032,6 +3055,8 @@ namespace graphene { namespace net {
       {
         if (originating_peer->peer_supports_ipv6)
           break; // already processed new hello_message (5018)
+        if (refuse_hello_before_decoding(originating_peer, received_message))
+          break;
         auto legacy_msg = received_message.as<legacy_hello_message>();
         hello_message converted(legacy_msg.user_agent, legacy_msg.core_protocol_version,
                                 legacy_msg.inbound_address.to_address(), legacy_msg.inbound_port,
@@ -3111,22 +3136,17 @@ namespace graphene { namespace net {
         break;
       case core_message_type_enum::closing_connection_message_type:
         {
-          closing_connection_message closing_message_received;
-          try
+          // only the reason and the error flag are read: the exception that follows (older peers send whole chain
+          // exceptions) is never decoded.  The peer is closing the connection regardless of whether we can read its
+          // reason for doing so, so an unreadable goodbye is not a protocol error
+          fc::optional<closing_connection_message> closing_message_received = read_closing_connection_message(received_message.data);
+          if (!closing_message_received)
           {
-            closing_message_received = received_message.as<closing_connection_message>();
+            wlog("Unable to read the reason in the closing_connection_message from peer ${peer}, treating it as a close request "
+                 "with no details", ("peer", originating_peer->get_remote_endpoint()));
+            closing_message_received = closing_connection_message("<unable to decode the closing_connection_message this peer sent us>");
           }
-          catch (const fc::exception& e)
-          {
-            // The peer is closing the connection regardless of whether we can read its reason for
-            // doing so, so don't treat an undecodable goodbye as a protocol error (e.g. older peers
-            // embed an exception whose serialization can nest deeper than our recursion limit).
-            wlog("Unable to decode closing_connection_message from peer ${peer}, treating it as a close request "
-                 "with no details: ${e}",
-                 ("peer", originating_peer->get_remote_endpoint())("e", e.to_detail_string()));
-            closing_message_received.reason_for_closing = "<unable to decode the closing_connection_message this peer sent us>";
-          }
-          on_closing_connection_message(originating_peer, closing_message_received);
+          on_closing_connection_message(originating_peer, *closing_message_received);
           break;
         }
       case core_message_type_enum::block_message_type:
@@ -3151,7 +3171,9 @@ namespace graphene { namespace net {
         on_get_current_connections_request_message(originating_peer, received_message.as<get_current_connections_request_message>());
         break;
       case core_message_type_enum::get_current_connections_reply_message_type:
-        on_get_current_connections_reply_message(originating_peer, received_message.as<get_current_connections_reply_message>());
+        // this node never sends get_current_connections_request_message, so a reply is unsolicited and not decoded
+        dlog("ignoring get_current_connections_reply_message from peer ${endpoint}: we did not ask for one",
+             ("endpoint", originating_peer->get_remote_endpoint()));
         break;
 
       default:
@@ -3237,6 +3259,39 @@ namespace graphene { namespace net {
       const auto says = [&](const char* key) { return user_data.contains(key) && user_data[key].as_bool(); };
       originating_peer->received_transaction_size.set_peer_defers_replies(says(GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES));
       originating_peer->understands_item_busy = says(GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY);
+    }
+
+    // Returns whether @p received_hello, a hello or legacy hello, was refused undecoded: a hello after the peer's
+    // first ends the connection, and one find_hello_payload_problem() finds fault with is rejected
+    bool node_impl::refuse_hello_before_decoding( peer_connection* originating_peer, const message& received_hello )
+    {
+      VERIFY_CORRECT_THREAD();
+      if (originating_peer->their_state != peer_connection::their_connection_state::just_connected)
+      {
+        disconnect_after_unexpected_hello(originating_peer);
+        return true;
+      }
+      const char* problem = find_hello_payload_problem(received_hello.data, received_hello.msg_type == legacy_hello_message::type);
+      if (!problem)
+        return false;
+      wlog("Rejecting the ${size}-byte hello from peer ${peer} undecoded: ${problem}",
+           ("size", received_hello.data.size())("peer", originating_peer->get_remote_endpoint())("problem", problem));
+      originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+      send_connection_rejected_message(originating_peer,
+                                       originating_peer->get_socket().remote_endpoint(),
+                                       rejection_reason_code::invalid_hello_message,
+                                       problem);
+      fc::exception detailed_error(FC_LOG_MESSAGE(warn, "${problem}", ("problem", problem)));
+      disconnect_from_peer(originating_peer, problem, true, detailed_error);
+      return true;
+    }
+
+    void node_impl::disconnect_after_unexpected_hello( peer_connection* originating_peer )
+    {
+      VERIFY_CORRECT_THREAD();
+      wlog("unexpected hello_message from peer, disconnecting");
+      fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Received a unexpected hello_message"));
+      disconnect_from_peer(originating_peer, "Received a unexpected hello_message", true, detailed_error);
     }
 
     void node_impl::on_hello_message( peer_connection* originating_peer, const hello_message& hello_message_received )
@@ -3551,9 +3606,7 @@ namespace graphene { namespace net {
         //  can't really guard against is if we do a simulatenous open, we
         // probably need to think through that case.  We're not attempting that
         // yet, though, so it's ok to just disconnect here.
-        wlog("unexpected hello_message from peer, disconnecting");
-        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Received a unexpected hello_message"));
-        disconnect_from_peer(originating_peer, "Received a unexpected hello_message", true, detailed_error);
+        disconnect_after_unexpected_hello(originating_peer);
       }
     }
 
@@ -4875,17 +4928,15 @@ namespace graphene { namespace net {
 
       if( closing_connection_message_received.closing_due_to_error )
       {
-        elog( "Peer ${peer} is disconnecting us because of an error: ${msg}, exception: ${error}",
+        elog( "Peer ${peer} is disconnecting us because of an error: ${msg}",
              ( "peer", originating_peer->get_remote_endpoint() )
-             ( "msg", closing_connection_message_received.reason_for_closing )
-             ( "error", closing_connection_message_received.error ) );
+             ( "msg", closing_connection_message_received.reason_for_closing ) );
         std::ostringstream message;
         message << "Peer " << fc::variant( originating_peer->get_remote_endpoint() ).as_string() <<
                   " disconnected us: " << closing_connection_message_received.reason_for_closing;
-        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Peer ${peer} is disconnecting us because of an error: ${msg}, exception: ${error}",
+        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Peer ${peer} is disconnecting us because of an error: ${msg}",
                                                     ( "peer", originating_peer->get_remote_endpoint() )
-                                                    ( "msg", closing_connection_message_received.reason_for_closing )
-                                                    ( "error", closing_connection_message_received.error ) ));
+                                                    ( "msg", closing_connection_message_received.reason_for_closing ) ));
         _delegate->error_encountered( message.str(),
                                       detailed_error );
         originating_peer->record_connection_closed_error( detailed_error, true );
@@ -6897,12 +6948,6 @@ namespace graphene { namespace net {
         reply.current_connections.emplace_back(data_for_this_peer);
       }
       originating_peer->send_message(reply);
-    }
-
-    void node_impl::on_get_current_connections_reply_message(peer_connection* originating_peer,
-                                                             const get_current_connections_reply_message& get_current_connections_reply_message_received)
-    {
-      VERIFY_CORRECT_THREAD();
     }
 
 

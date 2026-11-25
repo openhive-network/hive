@@ -756,6 +756,80 @@ BOOST_AUTO_TEST_CASE( second_hello_test )
     peer->send_hello();
     require_closed_with( *peer, "unexpected hello" );
     BOOST_CHECK( wait_until( [&]() { return !node_lists( *peer ); }, reply_timeout ) );
+
+    // the second hello is not decoded: one that wouldn't decode ends the connection the same way, in either form,
+    // except a legacy hello after the peer's new one, which is ignored as it is in the handshake (A3)
+    for( uint32_t type : { hello_message_type, legacy_hello_message_type } )
+    {
+      auto garbling = make_peer( "repeating legacy peer" );
+      garbling->hello().hello_form = hello_options::form::legacy;
+      connect_active( *garbling );
+      garbling->send_raw( type, garbage( 40 ) );
+      require_closed_with( *garbling, "unexpected hello" );
+    }
+    auto both = make_peer( "peer sending both hellos" );
+    both->hello().hello_form = hello_options::form::both;
+    connect_active( *both );
+    both->send_raw( legacy_hello_message_type, garbage( 40 ) );
+    require_kept( *both );
+    BOOST_CHECK( node_lists( *both ) );
+  } );
+}
+
+/// A10a: a hello is checked before it is decoded. One over GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE, one with more
+/// than GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES user_data entries or a user_data value that isn't a scalar,
+/// and one whose user_agent declares more bytes than follow are rejected as invalid, in both forms, though the
+/// first three are signed correctly and would decode. A hello carrying the user_data released nodes send is accepted.
+BOOST_AUTO_TEST_CASE( hello_checked_before_decoding_test )
+{
+  start_node();
+  run( [&]()
+  {
+    for( hello_options::form form : { hello_options::form::current, hello_options::form::legacy } )
+      BOOST_TEST_CONTEXT( "legacy " << ( form == hello_options::form::legacy ) )
+      {
+        auto oversized = make_peer( "oversized hello" );
+        oversized->hello().hello_form = form;
+        oversized->hello().user_agent = std::string( GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE, 'a' );
+
+        auto crowded = make_peer( "crowded hello" );
+        crowded->hello().hello_form = form;
+        for( size_t i = 0; i < GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES; ++i )
+          crowded->hello().extra_user_data[ "k" + std::to_string( i ) ] = true;
+
+        auto nested = make_peer( "nested hello" );
+        nested->hello().hello_form = form;
+        nested->hello().extra_user_data[ "nested" ] = fc::mutable_variant_object( "a", 1 );
+
+        auto long_agent = make_peer( "long user_agent hello" );
+        long_agent->hello().count = 0;
+        long_agent->ignore( hello_message_type );
+        long_agent->ignore( legacy_hello_message_type );
+
+        for( test_peer* peer : { oversized.get(), crowded.get(), nested.get(), long_agent.get() } )
+          peer->connect( node_endpoint() );
+        std::vector< char > payload = fc::raw::pack_to_vector( fc::unsigned_int( 15 * 1024 * 1024 ) );
+        payload.resize( 200, 'a' );
+        long_agent->send_raw( form == hello_options::form::legacy ? legacy_hello_message_type : hello_message_type, payload );
+
+        for( test_peer* peer : { oversized.get(), crowded.get(), nested.get(), long_agent.get() } )
+          BOOST_TEST_CONTEXT( peer->hello().user_agent.substr( 0, 32 ) )
+            require_rejected( *peer, rejection_reason_code::invalid_hello_message );
+
+        auto released = make_peer( "released node" );
+        released->hello().hello_form = form;
+        fc::mutable_variant_object& user_data = released->hello().extra_user_data;
+        user_data[ "fc_git_revision_sha" ] = "0123456789abcdef0123456789abcdef01234567";
+        user_data[ "fc_git_revision_unix_timestamp" ] = uint32_t( 1763000000 );
+        user_data[ "platform" ] = "linux";
+        user_data[ "bitness" ] = uint32_t( 64 );
+        user_data[ "last_known_block_hash" ] = head_block_id();
+        user_data[ "last_known_block_time" ] = fc::time_point_sec( 1763000000 );
+        user_data[ "last_known_fork_block_number" ] = uint32_t( 0 );
+        user_data[ "last_available_zstd_compression_dictionary_number" ] = *hive::chain::get_last_available_zstd_compression_dictionary_number();
+        connect_active( *released );
+        require_kept( *released );
+      }
   } );
 }
 
@@ -1171,7 +1245,8 @@ BOOST_AUTO_TEST_CASE( oversized_message_header_test )
 /// message (the exception ends the read loop), for every core message type the node decodes. Truncated
 /// payloads don't decode for any type; 40 bytes of 0xff decode for the fixed-size types (whose extra
 /// bytes are ignored) but not for those that start with a length, which then claims far more than follows.
-/// legacy_hello is left out: on a connection that sent a hello it is ignored undecoded (see A3).
+/// The hellos are left out: on a connection that sent a hello they are refused or ignored undecoded (see A3, A10),
+/// and so is get_current_connections_reply, which the node never asks for (C7).
 BOOST_AUTO_TEST_CASE( undecodable_payload_test )
 {
   start_node();
@@ -1186,8 +1261,7 @@ BOOST_AUTO_TEST_CASE( undecodable_payload_test )
     const std::vector< uint32_t > length_prefixed_types = {
       item_ids_inventory_message_type, blockchain_item_ids_inventory_message_type, fetch_blockchain_item_ids_message_type,
       fetch_items_message_type, address_message_type, legacy_address_message_type, legacy_connection_rejected_message_type,
-      connection_rejected_message_type, check_firewall_message_type, check_firewall_reply_message_type,
-      get_current_connections_reply_message_type, hello_message_type, trx_message_type };
+      connection_rejected_message_type, check_firewall_message_type, check_firewall_reply_message_type, trx_message_type };
     struct attempt
     {
       uint32_t type;
@@ -1278,14 +1352,15 @@ BOOST_AUTO_TEST_CASE( dropped_connection_test )
 /// B5: a closing_connection_message, with or without closing_due_to_error and also one that doesn't decode,
 /// is a close request: the node records it and leaves closing the socket to the peer (it closes it itself
 /// only when it asked first), so the connection stays until the peer closes it, and then it is gone. An
-/// undecodable one doesn't end the connection as a decoding error would (B2).
+/// undecodable one doesn't end the connection as a decoding error would (B2), nor does one whose exception (which
+/// the node doesn't decode) is garbage filling the message, or one whose reason is longer than the node keeps.
 BOOST_AUTO_TEST_CASE( closing_connection_message_test )
 {
   start_node();
   run( [&]()
   {
     std::vector< std::unique_ptr< test_peer > > peers;
-    for( int i = 0; i < 3; ++i )
+    for( int i = 0; i < 5; ++i )
     {
       peers.push_back( make_peer( "closing peer" ) );
       connect_active( *peers.back() );
@@ -1294,6 +1369,12 @@ BOOST_AUTO_TEST_CASE( closing_connection_message_test )
     peers[ 0 ]->send( closing_connection_message( "bye" ) );
     peers[ 1 ]->send( closing_connection_message( "bye", true, fc::exception( FC_LOG_MESSAGE( warn, "the test is done with you" ) ) ) );
     peers[ 2 ]->send_raw( closing_connection_message_type, garbage( 40 ) );
+    message garbled_exception( closing_connection_message( "bye", true ) );
+    garbled_exception.data.pop_back(); // the absent exception
+    garbled_exception.data.resize( GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE, '\xff' );
+    garbled_exception.size = static_cast< uint32_t >( garbled_exception.data.size() );
+    peers[ 3 ]->send( garbled_exception );
+    peers[ 4 ]->send( closing_connection_message( std::string( GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE, 'r' ) ) );
     for( const auto& peer : peers )
       require_kept( *peer );
     for( const auto& peer : peers )
@@ -1678,7 +1759,8 @@ BOOST_AUTO_TEST_CASE( address_request_advertising_disabled_test )
   } );
 }
 
-/// C7: get_current_connections_request is answered with the connections, the asking one included
+/// C7: get_current_connections_request is answered with the connections, the asking one included; a
+/// get_current_connections_reply is ignored undecoded
 BOOST_AUTO_TEST_CASE( current_connections_test )
 {
   start_node();
@@ -1695,6 +1777,12 @@ BOOST_AUTO_TEST_CASE( current_connections_test )
     for( const test_peer* peer : { other.get(), asking.get() } )
       BOOST_CHECK( std::any_of( reply.current_connections.begin(), reply.current_connections.end(),
                                 [&]( const current_connection_data& c ) { return c.node_id == peer->node_id(); } ) );
+
+    // the node never asks for the connections, so a reply is ignored undecoded, whatever it holds
+    other->send_raw( get_current_connections_reply_message_type, garbage( 40 ) );
+    other->send( reply );
+    require_kept( *other );
+    request< current_time_reply_message >( *other, current_time_request_message( fc::time_point::now() ) );
   } );
 }
 

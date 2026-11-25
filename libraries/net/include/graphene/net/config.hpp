@@ -147,6 +147,25 @@
  */
 #define GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE          (64 * 1024)
 /**
+ * A hello or legacy hello larger than this is rejected (invalid_hello_message) before it is decoded.  The hellos
+ * nodes send are 630 to 680 bytes, with 10 to 12 user_data entries.
+ * Basis: reasoned (over ten times a real hello).
+ */
+#define GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE              (8 * 1024)
+/**
+ * A hello whose user_data has more entries than this is rejected before it is decoded, and so is one whose
+ * user_data holds anything but scalar values (null, numbers, bools, strings) or whose strings declare more bytes
+ * than follow (find_hello_payload_problem()).  Decoding a variant object takes time quadratic in its entries.
+ * Basis: reasoned (over five times the entries of a real hello).
+ */
+#define GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES         64
+/**
+ * How much of the reason a peer gives in its closing_connection_message is kept and logged; the rest is skipped
+ * unread, and so is the exception that follows its error flag (read_closing_connection_message()).
+ * Basis: reasoned (the reasons nodes give are a sentence).
+ */
+#define GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH           512
+/**
  * The size of a connection's read buffer and of the stcp_socket read and write buffers until we accept the peer's
  * hello (GRAPHENE_NET_CONNECTION_BUFFER_SIZE after that), so a connection that never gets there costs little memory.
  * Basis: measured (heap per handshaking connection about 62 KB against 211-232 KB with the full buffers).
