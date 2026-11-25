@@ -578,6 +578,28 @@ namespace graphene { namespace net {
     std::vector<current_connection_data> current_connections;
   };
 
+  /**
+   * Checks the payload of a hello_message (@p legacy false) or legacy_hello_message (@p legacy true) without
+   * decoding it: at most GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE bytes, no string (user_agent, a user_data key or
+   * value) declaring more bytes than follow, and user_data with at most GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES
+   * entries whose values are all scalars.  Returns nullptr if the payload passes, otherwise what is wrong with it.
+   * Bytes after user_data are not looked at, as decoding ignores them too.
+   */
+  const char* find_hello_payload_problem(const std::vector<char>& payload, bool legacy);
+
+  /**
+   * Whether the length or element count @p payload starts with (fc's unsigned_int) is readable and no larger than
+   * the bytes after it could hold at @p minimum_element_size bytes an element
+   */
+  bool leading_count_fits(const std::vector<char>& payload, size_t minimum_element_size);
+
+  /**
+   * Reads the reason (its first GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH bytes) and closing_due_to_error of a
+   * closing_connection_message payload, without decoding the exception that follows; error is left empty.  Empty if
+   * the reason or the flag can't be read.
+   */
+  fc::optional<closing_connection_message> read_closing_connection_message(const std::vector<char>& payload);
+
 } } // graphene::net
 
 FC_REFLECT_ENUM( graphene::net::core_message_type_enum,

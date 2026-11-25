@@ -225,6 +225,16 @@ other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MA
 connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
 over `MAX_BLOCK_IDS_TO_GET_PER_PEER`.
 
+Some messages are checked before they are decoded (`node_impl::on_message()`): a hello or legacy hello is rejected
+undecoded (invalid_hello_message) when `find_hello_payload_problem()` finds it over `MAXIMUM_HELLO_MESSAGE_SIZE`,
+with more than `MAXIMUM_HELLO_USER_DATA_ENTRIES` user_data entries, a user_data value that isn't a scalar, or a
+string declaring more bytes than follow; a hello after the first ends the connection undecoded, except the legacy
+hello a peer sends after its new one, which is ignored. Of a closing_connection_message only the reason (cut to
+`MAXIMUM_CLOSING_REASON_LENGTH`) and the error flag are read; the exception after them is skipped. An address or
+connection_rejected message whose leading count is larger than its payload could hold ends the connection like a
+payload that doesn't decode, and a get_current_connections_reply_message, which this node never asks for, is
+ignored undecoded.
+
 The first three stall rules share a 60 s interval but don't overlap: the breaker override only drops peers flagged by
 the breaker; the sync restart only asks the peers we keep; peer expansion only runs when enabled, with a window that
 must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a peer it
@@ -383,6 +393,9 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host | unvalidated |
 | `GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC` | `60` | s | log rate | n/a |
 | `GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE` | `(64 * 1024)` | bytes | largest message before hello | reasoned |
+| `GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE` | `(8 * 1024)` | bytes | largest hello or legacy hello decoded | reasoned |
+| `GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES` | `64` | entries | most hello user_data entries decoded (scalar values only) | reasoned |
+| `GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH` | `512` | bytes | closing reason kept and logged; its exception is not decoded | reasoned |
 | `GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE` | `(2 * 1024)` | bytes | buffers before hello | measured: heap per handshaking connection about 62 KB against 211-232 KB with the full buffers |
 | `GRAPHENE_NET_CONNECTION_BUFFER_SIZE` | `(64 * 1024)` | bytes | buffers after hello | reasoned |
 | `GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS_PER_HOST` | `2` | connections | default maximum_connections_per_host | unvalidated |

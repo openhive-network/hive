@@ -33,6 +33,7 @@
 
 #include <fc/crypto/rand.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 
@@ -51,7 +52,154 @@ namespace graphene { namespace net {
       return hive::siphash::siphash13(key, data, length);
     }
 
+    /// Reads a message payload as fc::raw packed it, checking each length against the bytes left before using it
+    class payload_reader
+    {
+    public:
+      explicit payload_reader(const std::vector<char>& payload) : _next(payload.data()), _left(payload.size()) {}
+
+      size_t left() const { return _left; }
+
+      bool skip(size_t count)
+      {
+        if (count > _left)
+          return false;
+        _next += count;
+        _left -= count;
+        return true;
+      }
+
+      bool read_byte(uint8_t& byte)
+      {
+        if (!_left)
+          return false;
+        byte = static_cast<uint8_t>(*_next);
+        return skip(1);
+      }
+
+      /// an fc::unsigned_int, decoded exactly as fc::raw::unpack() does, so the value is the one fc would use
+      bool read_unsigned_int(uint32_t& value)
+      {
+        uint32_t result = 0, shift = 0, bytes_read = 0;
+        uint8_t byte = 0;
+        do
+        {
+          if (!read_byte(byte))
+            return false;
+          result |= uint32_t(byte & 0x7f) << shift;
+          shift += 7;
+          ++bytes_read;
+        } while ((byte & 0x80) && bytes_read < 5);
+        value = result;
+        return true;
+      }
+
+      /// a string's length; true if the string's bytes follow, which are left unread
+      bool read_string_length(uint32_t& length)
+      {
+        return read_unsigned_int(length) && length <= _left;
+      }
+
+      bool skip_string()
+      {
+        uint32_t length = 0;
+        return read_string_length(length) && skip(length);
+      }
+
+      const char* next() const { return _next; }
+
+    private:
+      const char* _next;
+      size_t _left;
+    };
+
+    /// skips a scalar value of a packed fc::variant; false for anything else, or one that doesn't fit what is left
+    bool skip_scalar_variant(payload_reader& reader)
+    {
+      uint8_t type = 0;
+      if (!reader.read_byte(type))
+        return false;
+      switch (type)
+      {
+      case fc::variant::null_type:
+        return true;
+      case fc::variant::int64_type:
+      case fc::variant::uint64_type:
+      case fc::variant::double_type:
+        return reader.skip(8);
+      case fc::variant::bool_type:
+        return reader.skip(1);
+      case fc::variant::string_type:
+        return reader.skip_string();
+      default:
+        return false;
+      }
+    }
+
   } // namespace
+
+  const char* find_hello_payload_problem(const std::vector<char>& payload, bool legacy)
+  {
+    if (payload.size() > GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE)
+      return "hello message too large";
+    payload_reader reader(payload);
+    if (!reader.skip_string())
+      return "malformed user_agent in hello message";
+
+    // core_protocol_version, then inbound_address: a legacy one is an IPv4 address, a new one a family byte and
+    // the address
+    if (!reader.skip(sizeof(uint32_t)))
+      return "truncated hello message";
+    size_t address_size = sizeof(uint32_t);
+    if (!legacy)
+    {
+      uint8_t family = 0;
+      if (!reader.read_byte(family))
+        return "truncated hello message";
+      if (family != 0x04 && family != 0x06)
+        return "invalid inbound address in hello message";
+      address_size = family == 0x04 ? sizeof(fc::ip::ipv4_address::addr) : sizeof(fc::ip::ipv6_address::addr);
+    }
+    // inbound_port, outbound_port, node_public_key, signed_shared_secret
+    if (!reader.skip(address_size + 2 * sizeof(uint16_t) + sizeof(node_id_t) + sizeof(fc::ecc::compact_signature)))
+      return "truncated hello message";
+
+    uint32_t entries = 0;
+    if (!reader.read_unsigned_int(entries))
+      return "truncated hello message";
+    if (entries > GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES)
+      return "too many user_data entries in hello message";
+    for (uint32_t i = 0; i < entries; ++i)
+    {
+      if (!reader.skip_string())
+        return "malformed user_data key in hello message";
+      if (!skip_scalar_variant(reader))
+        return "user_data value in hello message is not a scalar or is malformed";
+    }
+    return nullptr;
+  }
+
+  bool leading_count_fits(const std::vector<char>& payload, size_t minimum_element_size)
+  {
+    payload_reader reader(payload);
+    uint32_t count = 0;
+    return reader.read_unsigned_int(count) && uint64_t(count) * minimum_element_size <= reader.left();
+  }
+
+  fc::optional<closing_connection_message> read_closing_connection_message(const std::vector<char>& payload)
+  {
+    payload_reader reader(payload);
+    uint32_t reason_length = 0;
+    if (!reader.read_string_length(reason_length))
+      return fc::optional<closing_connection_message>();
+    const char* reason = reader.next();
+    reader.skip(reason_length);
+    uint8_t closing_due_to_error = 0;
+    if (!reader.read_byte(closing_due_to_error))
+      return fc::optional<closing_connection_message>();
+    return closing_connection_message(std::string(reason, std::min<size_t>(reason_length, GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH)),
+                                      closing_due_to_error != 0);
+  }
 
   size_t p2p_item_hash::operator()(const item_hash_t& hash) const
   {
