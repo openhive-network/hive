@@ -23,6 +23,7 @@
 #include <boost/any.hpp>
 
 #include <chrono>
+#include <mutex>
 
 using std::string;
 using std::vector;
@@ -144,6 +145,8 @@ public:
   shutdown_mgr shutdown_helper;
 
   std::unique_ptr<graphene::net::node> node;
+  /// held while node is set or reset, and by the hand-overs that don't wait for the p2p thread, which run on other threads
+  std::mutex node_mutex;
 
   plugins::chain::chain_plugin& chain;
 
@@ -157,12 +160,11 @@ bool p2p_plugin_impl::has_item( const graphene::net::item_id& id )
 {
   try
   {
+    // Only blocks are looked up: the node asks about nothing else, and for any other type the answer would need the
+    // chain's read lock, which the p2p thread must not wait for (the chain's writer can be waiting for the p2p thread)
     if( id.item_type == graphene::net::block_message_type )
       return chain.block_reader().is_known_block(id.item_hash);
-    else
-      return chain.db().with_read_lock( [&]() {
-        return chain.db().is_known_transaction(id.item_hash);
-      });
+    return false;
   }
   FC_CAPTURE_LOG_AND_RETHROW( (id) )
 }
@@ -672,7 +674,10 @@ void p2p_plugin::plugin_finalize_startup()
 
   my->p2p_thread.async( [this]
   {
-    my->node.reset(new graphene::net::node(my->user_agent, get_app(), my->chain.get_thread_pool()));
+    {
+      std::lock_guard<std::mutex> guard( my->node_mutex );
+      my->node.reset(new graphene::net::node(my->user_agent, get_app(), my->chain.get_thread_pool()));
+    }
     my->node->load_configuration(get_app().data_dir() / "p2p");
     my->node->set_node_delegate( &(*my) );
 
@@ -844,7 +849,12 @@ void p2p_plugin::plugin_pre_shutdown() {
     ilog("Waiting for p2p_thread quit");
     my->p2p_thread.quit();
     ilog("p2p_thread quit done");
-    my->node.reset();
+    std::unique_ptr<graphene::net::node> closed_node;
+    {
+      std::lock_guard<std::mutex> guard( my->node_mutex );
+      closed_node = std::move( my->node );
+    }
+    closed_node.reset();
   }
   else
   {
@@ -876,6 +886,27 @@ void p2p_plugin::broadcast_transaction(const std::shared_ptr<hive::chain::full_t
 
   ulog("Broadcasting tx #${id}", ("id", full_transaction->get_transaction_id()));
   my->node->broadcast(full_transaction);
+}
+
+void p2p_plugin::broadcast_block_without_waiting(const std::shared_ptr<hive::chain::full_block_type>& full_block)
+{
+  std::lock_guard<std::mutex> guard( my->node_mutex );
+  if( !my->node )
+    return;
+
+  ulog("Broadcasting block #${block_num} with ${transaction_count} transactions",
+       ("block_num", full_block->get_block_num())("transaction_count", full_block->get_full_transactions().size()));
+  my->node->broadcast_without_waiting(full_block);
+}
+
+void p2p_plugin::broadcast_transaction_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction)
+{
+  std::lock_guard<std::mutex> guard( my->node_mutex );
+  if( !my->node )
+    return;
+
+  ulog("Broadcasting tx #${id}", ("id", full_transaction->get_transaction_id()));
+  my->node->broadcast_without_waiting(full_transaction);
 }
 
 void p2p_plugin::set_block_production( bool producing_blocks )

@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <limits>
 #include <tuple>
+#include <variant>
 #include <boost/tuple/tuple.hpp>
 #include <boost/circular_buffer.hpp>
 #include <boost/core/bit.hpp>
@@ -497,7 +498,7 @@ namespace graphene { namespace net {
       // is not dialed (see is_endpoint_of_connected_node()); at most GRAPHENE_NET_MAX_PEERDB_SIZE entries
       std::map<fc::ip::endpoint, node_id_t> _node_id_by_dialed_endpoint;
 
-      uint32_t _sync_item_type;
+      uint32_t _sync_item_type; /// set in the constructor, before any peer can be asked for sync item ids
       uint32_t _total_number_of_unfetched_items; /// the number of items we still need to fetch while syncing
       std::vector<uint32_t> _hard_fork_block_numbers; /// list of all block numbers where there are hard forks
 
@@ -578,6 +579,9 @@ namespace graphene { namespace net {
       std::shared_ptr<completion_queue<transaction_completion>> _transaction_completions;
       /// filled through the delegate's transaction_release_callback, advertised on our thread
       std::shared_ptr<completion_queue<std::shared_ptr<full_transaction_type>>> _released_transactions;
+      using handed_over_item = std::variant<std::shared_ptr<full_block_type>, std::shared_ptr<full_transaction_type>>;
+      /// filled by node::broadcast_without_waiting() on the client's threads, broadcast on our thread in the order handed over
+      std::shared_ptr<completion_queue<handed_over_item>> _handed_over_items;
       in_flight_limit _transactions_in_flight;
       /// since when the transactions in flight have been at maximum_transactions_in_flight, while they are
       std::optional<fc::time_point> _in_flight_cap_reached_since;
@@ -767,6 +771,8 @@ namespace graphene { namespace net {
       void on_address_message( peer_connection* originating_peer,
                                const address_message& address_message_received );
 
+      bool accept_sync_message( peer_connection* originating_peer, const char* message_name, uint32_t item_type,
+                                size_t id_count, size_t max_ids );
       void on_fetch_blockchain_item_ids_message( peer_connection* originating_peer,
                                                  const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received );
       bool is_item_id_being_processed(const item_hash_t& block_id);
@@ -934,6 +940,7 @@ namespace graphene { namespace net {
       void broadcast(const std::shared_ptr<full_transaction_type>& full_transaction, const message_propagation_data& propagation_data);
       void advertise_block(const std::shared_ptr<full_block_type>& full_block);
       void advertise_released_transactions();
+      void broadcast_handed_over_items();
       void broadcast(const std::shared_ptr<full_block_type>& full_block);
       void broadcast(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
 
@@ -1057,6 +1064,7 @@ namespace graphene { namespace net {
       _recent_block_interval_in_seconds(HIVE_BLOCK_INTERVAL),
       _user_agent_string(user_agent),
       _most_recent_blocks_accepted(GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS),
+      _sync_item_type(block_message_type),
       _total_number_of_unfetched_items(0),
       _rate_limiter(0, 0),
       _last_reported_number_of_connections(0),
@@ -1091,6 +1099,12 @@ namespace graphene { namespace net {
           if (!released->is_closed())
             advertise_released_transactions();
         }, "advertise_released_transactions");
+      });
+      _handed_over_items = std::make_shared<completion_queue<handed_over_item>>([this]() {
+        _thread->async([this, handed_over = _handed_over_items]() {
+          if (!handed_over->is_closed())
+            broadcast_handed_over_items();
+        }, "broadcast_handed_over_items");
       });
     }
 
@@ -3790,10 +3804,33 @@ namespace graphene { namespace net {
       // we've processed it, there's nothing else to do
     }
 
+    // Sync covers blocks only (_sync_item_type), and a sync message holds at most max_ids ids; one that doesn't keep to
+    // that ends the connection before anything else is done with it.  Returns whether the message is to be handled.
+    bool node_impl::accept_sync_message(peer_connection* originating_peer, const char* message_name, uint32_t item_type,
+                                        size_t id_count, size_t max_ids)
+    {
+      VERIFY_CORRECT_THREAD();
+      std::string reason;
+      if (item_type != block_message_type)
+        reason = std::string("You sent me a ") + message_name + " of item type " + std::to_string(item_type) + ", only blocks are synced";
+      else if (id_count > max_ids)
+        reason = std::string("You sent me a ") + message_name + " of " + std::to_string(id_count) + " ids, more than the " +
+                 std::to_string(max_ids) + " I accept";
+      if (reason.empty())
+        return true;
+      wlog("Disconnecting from peer ${peer}: ${reason}", ("peer", originating_peer->get_remote_endpoint())(reason));
+      fc::exception error_for_peer(FC_LOG_MESSAGE(error, "${reason}", (reason)));
+      disconnect_from_peer(originating_peer, reason, true, error_for_peer);
+      return false;
+    }
+
     void node_impl::on_fetch_blockchain_item_ids_message(peer_connection* originating_peer,
                                                          const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      if (!accept_sync_message(originating_peer, "blockchain synopsis", fetch_blockchain_item_ids_message_received.item_type,
+                               fetch_blockchain_item_ids_message_received.blockchain_synopsis.size(), GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS))
+        return;
       item_id peers_last_item_seen = item_id(fetch_blockchain_item_ids_message_received.item_type, item_hash_t());
       if (fetch_blockchain_item_ids_message_received.blockchain_synopsis.empty())
       {
@@ -3822,6 +3859,8 @@ namespace graphene { namespace net {
         return;
       }
 
+      static_assert(DEFAULT_MAX_BLOCK_IDS_TO_FETCH <= GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY,
+                    "our replies to fetch_blockchain_item_ids must stay within what peers accept");
       blockchain_item_ids_inventory_message reply_message;
       reply_message.item_type = fetch_blockchain_item_ids_message_received.item_type;
       reply_message.total_remaining_item_count = 0;
@@ -4051,6 +4090,9 @@ namespace graphene { namespace net {
                                                              const blockchain_item_ids_inventory_message& blockchain_item_ids_inventory_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      if (!accept_sync_message(originating_peer, "list of sync item ids", blockchain_item_ids_inventory_message_received.item_type,
+                               blockchain_item_ids_inventory_message_received.item_hashes_available.size(), GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY))
+        return;
       // ignore unless we asked for the data
       if( originating_peer->item_ids_requested_from_peer )
       {
@@ -4227,8 +4269,12 @@ namespace graphene { namespace net {
               originating_peer->last_block_delegate_has_seen = item_hashes_received.front();
               originating_peer->last_block_time_delegate_has_seen = _delegate->get_block_time(item_hashes_received.front());
               item_hashes_received.pop_front();
-              originating_peer->first_id_block_number = _delegate->get_block_number(item_hashes_received.front());
-              originating_peer->reset_id_search_for_peer();
+              // a reply of just that block offers nothing new to search
+              if (!item_hashes_received.empty())
+              {
+                originating_peer->first_id_block_number = _delegate->get_block_number(item_hashes_received.front());
+                originating_peer->reset_id_search_for_peer();
+              }
             }
             else
             {
@@ -4239,6 +4285,18 @@ namespace graphene { namespace net {
 
           if (!item_hashes_received.empty() && !originating_peer->ids_of_items_to_get.empty())
             assert(item_hashes_received.front() != originating_peer->ids_of_items_to_get.back());
+
+          if (originating_peer->ids_of_items_to_get.size() + item_hashes_received.size() > GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER)
+          {
+            wlog("Disconnecting from peer ${peer} whose block ids would take the list of ids to fetch from it to ${count}, over ${limit}",
+                 ("peer", originating_peer->get_remote_endpoint())
+                 ("count", originating_peer->ids_of_items_to_get.size() + item_hashes_received.size())
+                 ("limit", GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER));
+            fc::exception error_for_peer(FC_LOG_MESSAGE(error, "You offered me more sync block ids than I keep for one peer (${limit})",
+                                                        ("limit", GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER)));
+            disconnect_from_peer(originating_peer, "You offered me more sync block ids than I keep for one peer", true, error_for_peer);
+            return;
+          }
 
           // append the remaining items to the peer's list
           boost::push_back(originating_peer->ids_of_items_to_get, item_hashes_received);
@@ -7102,6 +7160,8 @@ namespace graphene { namespace net {
       // transactions still being validated are discarded when their validation ends
       _transaction_completions->close();
       _released_transactions->close();
+      // blocks and transactions handed over without waiting from now on are dropped
+      _handed_over_items->close();
       _transactions_in_flight.close();
 
       try
@@ -8631,6 +8691,13 @@ namespace graphene { namespace net {
       trigger_advertise_inventory_loop();
     }
 
+    void node_impl::broadcast_handed_over_items()
+    {
+      VERIFY_CORRECT_THREAD();
+      for (const handed_over_item& item : _handed_over_items->take_all())
+        std::visit([this](const auto& full_item) { broadcast(full_item); }, item);
+    }
+
     void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block)
     {
       VERIFY_CORRECT_THREAD();
@@ -8934,6 +9001,17 @@ namespace graphene { namespace net {
   void node::broadcast(const std::shared_ptr<full_transaction_type>& full_transaction) 
   { 
     INVOKE_IN_IMPL(broadcast, full_transaction);
+  }
+
+  // not through INVOKE_IN_IMPL: the queue is thread-safe and broadcast_handed_over_items() runs on our thread
+  void node::broadcast_without_waiting(const std::shared_ptr<full_block_type>& full_block)
+  {
+    my->_handed_over_items->push(full_block);
+  }
+
+  void node::broadcast_without_waiting(const std::shared_ptr<full_transaction_type>& full_transaction)
+  {
+    my->_handed_over_items->push(full_transaction);
   }
 
   void node::sync_from(const item_id& current_head_block, const std::vector<uint32_t>& hard_fork_block_numbers)

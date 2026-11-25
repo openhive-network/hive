@@ -305,6 +305,8 @@ namespace graphene { namespace net {
 
          /**
           *  If delegate has the item, the network has no need to fetch it.
+          *  The node asks only about blocks, from its own thread, so the answer must not wait for the chain's lock;
+          *  for any other item type the delegate may answer false.
           */
          virtual bool has_item( const net::item_id& id ) = 0;
 
@@ -528,6 +530,16 @@ namespace graphene { namespace net {
          */
         virtual void broadcast(const std::shared_ptr<full_block_type>& full_block);
         virtual void broadcast(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
+
+        /**
+         *  As broadcast(), but returns at once instead of waiting for the node's thread, for callers that must not
+         *  wait for it (the chain's writer thread, which the node's thread may be waiting for).  The node broadcasts
+         *  the blocks and transactions handed over this way later, on its thread, in the order they were handed over;
+         *  those handed over once close() has begun are dropped.  Thread-safe, but not to be called while the node
+         *  is being destroyed.
+         */
+        void broadcast_without_waiting(const std::shared_ptr<full_block_type>& full_block);
+        void broadcast_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
 
         /**
          *  Node starts the process of fetching all items after item_id of the

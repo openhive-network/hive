@@ -120,9 +120,10 @@ class witness_plugin_impl
       p2p( app.get_plugin< hive::plugins::p2p::p2p_plugin >() ) {}
     virtual ~witness_generate_block_flow_control() = default;
 
+    // called on the chain's writer thread, under the write lock, which the p2p thread may be waiting for
     virtual void on_fork_db_insert() const override
     {
-      p2p.broadcast_block( full_block );
+      p2p.broadcast_block_without_waiting( full_block );
       generate_block_flow_control::on_fork_db_insert();
     }
 
@@ -286,8 +287,9 @@ class witness_plugin_impl
               uint32_t skip = _db.get_node_skip_flags();
 
               _chain_plugin.push_transaction(full_transaction, skip);
+              // on the writer thread, under the write lock, which the p2p thread may be waiting for
               if( _is_p2p_enabled )
-                theApp.get_plugin<hive::plugins::p2p::p2p_plugin>().broadcast_transaction(full_transaction);
+                theApp.get_plugin<hive::plugins::p2p::p2p_plugin>().broadcast_transaction_without_waiting(full_transaction);
             }
             else
             {

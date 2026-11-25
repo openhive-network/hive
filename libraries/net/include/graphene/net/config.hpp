@@ -496,6 +496,35 @@
  */
 #define GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH               20000
 
+/**
+ * The most ids a fetch_blockchain_item_ids synopsis may hold; a longer one ends the connection before any of its ids
+ * is looked up.  A synopsis (create_blockchain_synopsis_for_peer(), fork_database::get_blockchain_synopsis()) holds
+ * the block before the first reversible one, then halves the distance to the newest block the node knows the peer
+ * has, ids it was offered but has not fetched yet included, and may start with one more id read from the block log:
+ * at most 2 + log2 of that distance.  For any 32-bit block number that is 34 ids; on mainnet (about 10^8 blocks) 29,
+ * the same for a node far behind holding a full list of ids not fetched yet.  Released nodes (1.28.8, 1.28.9-rc2)
+ * build it the same way.
+ * Basis: reasoned (about 30 times the largest synopsis an honest node sends).
+ */
+#define GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS             1000
+
+/**
+ * The most block ids a blockchain_item_ids_inventory may hold; a longer one ends the connection before any of its ids
+ * is looked up.  It is the page size a node answers fetch_blockchain_item_ids with (DEFAULT_MAX_BLOCK_IDS_TO_FETCH in
+ * node.hpp, also in released nodes), and no honest reply is longer.
+ * Basis: derived (from the sender's page size).
+ */
+#define GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY             10000
+
+/**
+ * The most block ids a peer offered us for sync that we keep to fetch (peer_connection::ids_of_items_to_get); a reply
+ * that would take the list over it ends the connection.  We ask for more ids only while the list holds at most
+ * GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH, so an honest peer takes it to that plus one page; the rest is headroom for
+ * the requests made when a peer has nothing outstanding, which don't look at the list's size.
+ * Basis: derived.
+ */
+#define GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER           (GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH + 4 * GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY)
+
 #define GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME 200
 #define GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_PREFETCH           (100* GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME)
 
