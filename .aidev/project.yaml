@@ -1,4 +1,4 @@
-# Profile for hive-security/hive (private copy of hive/hive for security fixes; internal issues only), written by `aidev project scaffold` (#13561).
+# Profile for hive-security/hive-security (private copy of hive/hive for security fixes; internal issues only), written by `aidev project scaffold` (#13561).
 #
 # Schema reference: docs/architecture/project-profile.md
 # Onboarding procedure: the `onboard-external-project` skill.
@@ -12,7 +12,7 @@ project: hive-security
 
 gitlab:
   host: "gitlab.syncad.com"
-  path: "hive-security/hive"
+  path: "hive-security/hive-security"
   id: 650
 
 # AIDEV integrates into its own branch; people merge it into develop through
