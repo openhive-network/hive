@@ -129,11 +129,15 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
     //we've found a longer fork, so do a fork switch to pop back to the common block of the two forks
     if (blocks.back()->get_block_header().previous != state_head_block_id)
     {
-      block_ctrl.on_fork_apply();
       ilog("calling switch_forks() from push_block()");
-      switch_forks( new_head->get_block_id(), new_head->get_block_num(),
-                    skip, &block_ctrl, state_head_block_id, state_head_block_num,
-                    apply_block_extended, pop_block_extended );
+      if( !switch_forks( new_head->get_block_id(), new_head->get_block_num(),
+                         skip, &block_ctrl, state_head_block_id, state_head_block_num,
+                         apply_block_extended, pop_block_extended ) )
+      {
+        // the peer may only have relayed the branch, so it is not treated as having sent an invalid block
+        block_ctrl.on_fork_ignore();
+        return false;
+      }
       _app.notify_fork( new_head->get_block_num(), new_head->get_block_id().str());
       return true;
     }
@@ -174,22 +178,48 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
   return false;
 }
 
-void sync_block_writer::switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
+uint32_t sync_block_writer::get_last_irreversible_block_num() const
+{
+  return std::max( _fork_db.get_last_irreversible_block_num(), _db.get_last_irreversible_block_num() );
+}
+
+bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
   uint32_t skip, const block_flow_control* pushed_block_ctrl,
   const block_id_type original_head_block_id, const uint32_t original_head_block_number,
   apply_block_t apply_block_extended, pop_block_t pop_block_extended )
 {
+  const auto [new_branch, old_branch] = _fork_db.fetch_branch_from(new_head_block_id, original_head_block_id);
+  const block_id_type common_block_id = new_branch.back()->previous_id();
+  const uint32_t common_block_number = new_branch.back()->get_block_num() - 1;
+
+  // checked before anything is popped: the blocks above the common block are popped, and the last irreversible
+  // block must not be one of them
+  const uint32_t last_irreversible_block_num = get_last_irreversible_block_num();
+  if( common_block_number < last_irreversible_block_num )
+  {
+    if( new_head_block_num != _last_refused_switch_head_num )
+    {
+      _last_refused_switch_head_num = new_head_block_num;
+      ilog( "Not switching to fork ${new_head_block_id} (#${new_head_block_num}): it branches off at #${common_block_number}, "
+            "below the last irreversible block #${last_irreversible_block_num}; removing its blocks",
+            (new_head_block_id)(new_head_block_num)(common_block_number)(last_irreversible_block_num) );
+    }
+    // fork_database::push_block() may already have made the new branch's tip the head
+    _fork_db.discard_branch( new_branch.back()->get_block_id(), _fork_db.fetch_block( original_head_block_id, true ) );
+    return false;
+  }
+
+  if( pushed_block_ctrl != nullptr )
+    pushed_block_ctrl->on_fork_apply();
+
   BOOST_SCOPE_EXIT(void) { ilog("Done fork switch"); } BOOST_SCOPE_EXIT_END
   ilog("Switching to fork: ${id}", ("id", new_head_block_id));
   ilog("Before switching, head_block_id is ${original_head_block_id} head_block_number ${original_head_block_number}", (original_head_block_id)(original_head_block_number));
-  const auto [new_branch, old_branch] = _fork_db.fetch_branch_from(new_head_block_id, original_head_block_id);
 
   ilog("Destination branch block ids:");
   std::for_each(new_branch.begin(), new_branch.end(), [](const item_ptr& item) {
     ilog(" - ${id}", ("id", item->get_block_id()));
   });
-  const block_id_type common_block_id = new_branch.back()->previous_id();
-  const uint32_t common_block_number = new_branch.back()->get_block_num() - 1;
 
   ilog(" - common_block_id ${common_block_id} common_block_number ${common_block_number} (block before first block in branch, should be common)", (common_block_id)(common_block_number));
 
@@ -244,11 +274,9 @@ void sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       // and we should switch back to the original fork because longer == good.  But it's also possible that
       // the bad block was late in the fork, and even without the bad blocks the new fork is longer so we
       // should stay.  And a third possibility is that the fork is shorter, but one of the blocks on the fork
-      // became irreversible, so switching back is no longer an option.
-      // Note: database method calls to get_last_irreversible_block_num & head_block_num have been replaced by
-      //       the ones from fork_db below:
-      //if (get_last_irreversible_block_num() < common_block_number && head_block_num() < original_head_block_number)
-      if( _fork_db.get_last_irreversible_block_num() < common_block_number &&
+      // became irreversible, so switching back is no longer an option.  Going back pops down to the common
+      // block, which is allowed when the last irreversible block is the common block itself.
+      if( get_last_irreversible_block_num() <= common_block_number &&
           _fork_db.get_head()->get_block_num() < original_head_block_number )
       {
         // pop all blocks from the bad fork
@@ -276,6 +304,7 @@ void sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
     }
   }
   ilog("done pushing blocks from new fork");
+  return true;
 } // switch_forks
 
 std::optional<block_write_i::new_last_irreversible_block_t> 
