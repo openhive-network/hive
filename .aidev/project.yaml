@@ -1,4 +1,4 @@
-# Profile for hive/hive, written by `aidev project scaffold` (#13561).
+# Profile for hive-security/hive (private copy of hive/hive for security fixes; internal issues only), written by `aidev project scaffold` (#13561).
 #
 # Schema reference: docs/architecture/project-profile.md
 # Onboarding procedure: the `onboard-external-project` skill.
@@ -8,12 +8,12 @@
 # binding below is the command a maintainer said this project runs, and it
 # is reviewed and edited like any other declaration.
 version: 2
-project: hive
+project: hive-security
 
 gitlab:
   host: "gitlab.syncad.com"
-  path: "hive/hive"
-  id: 198
+  path: "hive-security/hive"
+  id: 650
 
 # AIDEV integrates into its own branch; people merge it into develop through
 # merge requests (as in hive/haf), so `stable` is omitted and `aidev release`
@@ -43,6 +43,9 @@ environment:
 
 issues:
   intake_label: todo
+  # Security work stays out of GitLab: every issue lives in the internal tracker.
+  tracker:
+    mode: internal
   taxonomy: ".aidev/labels.yaml"
   decompose:
     # `never` is where an external project starts: nothing marks work
