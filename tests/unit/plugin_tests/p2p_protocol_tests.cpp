@@ -14,6 +14,8 @@
 
 #include <fc/bitutil.hpp>
 #include <fc/io/json.hpp>
+#include <fc/log/appender.hpp>
+#include <fc/log/log_message.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -543,6 +545,50 @@ private:
   bool _holding = false;
   bool _open = false;
   hive::chain::database::signal_connection_ptr _connection;
+};
+
+/**
+ * Holds the node's thread, from arm() until open(), when it next logs that a peer became active (node_impl::
+ * move_peer_to_active_list()): the thread then waits as one waiting for a lock does, while the chain's threads go on.
+ * Installed on the "sync" logger, which only the node's thread writes to and which logs nothing below warn by default,
+ * so it is added while no call iterates over the logger's appenders.
+ */
+class p2p_thread_hold : public fc::appender
+{
+public:
+  void log( const fc::log_message& m ) override
+  {
+    if( m.get_format().rfind( "New peer is connected", 0 ) != 0 )
+      return;
+    std::unique_lock< std::mutex > lock( _mutex );
+    if( !_armed )
+      return;
+    _armed = false;
+    _holding = true;
+    _released.wait( lock, [this]() { return _open; } );
+    _holding = false;
+  }
+
+  void arm() { std::lock_guard< std::mutex > guard( _mutex ); _armed = true; }
+
+  /// whether the node's thread is held now
+  bool holding() const { std::lock_guard< std::mutex > guard( _mutex ); return _holding; }
+
+  void open()
+  {
+    {
+      std::lock_guard< std::mutex > guard( _mutex );
+      _open = true;
+    }
+    _released.notify_all();
+  }
+
+private:
+  mutable std::mutex _mutex;
+  std::condition_variable _released;
+  bool _armed = false;
+  bool _holding = false;
+  bool _open = false;
 };
 
 /// Whether a compressed_block_message names a compression dictionary (see core_messages.cpp)
@@ -2113,6 +2159,59 @@ BOOST_AUTO_TEST_CASE( block_advertisement_test )
           return true;
       return false;
     }, reply_timeout ) );
+  } );
+}
+
+/// The witness plugin hands its blocks to the p2p layer without waiting for the node's thread, although the chain's
+/// writer does that under its write lock: while that thread is held, blocks are still produced, and once it is free,
+/// the ones produced meanwhile are advertised to an in-sync peer, the older one no later than the newer one
+BOOST_AUTO_TEST_CASE( own_blocks_handed_over_without_waiting_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    auto observer = make_peer( "listening peer" );
+    connect_in_sync( *observer );
+
+    const auto hold = fc::shared_ptr< p2p_thread_hold >( new p2p_thread_hold() );
+    fc::logger sync_logger = fc::logger::get( "sync" );
+    const fc::log_level sync_level = sync_logger.get_log_level();
+    sync_logger.add_appender( hold );
+    sync_logger.set_log_level( fc::log_level::info );
+    // the hold stays installed (removing it could race with a log call), but open and with the logger back at its level
+    BOOST_SCOPE_EXIT( &hold, &sync_logger, sync_level )
+    {
+      hold->open();
+      sync_logger.set_log_level( sync_level );
+    } BOOST_SCOPE_EXIT_END
+
+    // read from the block storage, not the chain's state: a writer waiting for the held thread would keep its write lock
+    const auto stored_head = [&]() { return get_block_reader().head_block_num(); };
+    hold->arm();
+    auto arriving = make_peer( "peer whose arrival holds the node's thread" );
+    arriving->connect( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return hold->holding(); }, reply_timeout ), "the node's thread was not held" );
+    const uint32_t held_at = stored_head();
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stored_head() >= held_at + 2; }, fc::seconds( 4 * HIVE_BLOCK_INTERVAL ) ),
+                           "head is " << stored_head() << ", " << held_at << " when the node's thread was held" );
+    BOOST_REQUIRE( hold->holding() );
+    hold->open();
+
+    const block_id_type older = block_id( held_at + 1 );
+    const block_id_type newer = block_id( held_at + 2 );
+    BOOST_REQUIRE( wait_until( [&]() { return block_advertised( *observer, older ) && block_advertised( *observer, newer ); }, reply_timeout ) );
+    const std::vector< item_ids_inventory_message > inventories = observer->received_as< item_ids_inventory_message >();
+    const auto first_advertising = [&]( const block_id_type& id )
+    {
+      return std::find_if( inventories.begin(), inventories.end(), [&]( const item_ids_inventory_message& inventory )
+      {
+        return std::find( inventory.item_hashes_available.begin(), inventory.item_hashes_available.end(), id ) != inventory.item_hashes_available.end();
+      } );
+    };
+    BOOST_CHECK( first_advertising( older ) <= first_advertising( newer ) );
+    BOOST_REQUIRE( wait_until( [&]() { return node_lists( *arriving ); }, reply_timeout ) );
   } );
 }
 
@@ -5311,6 +5410,152 @@ BOOST_AUTO_TEST_CASE( unrequested_sync_ids_test )
     require_kept( *peer );
     BOOST_CHECK_EQUAL( peer->count( fetch_items_message_type ), 0u );
     BOOST_CHECK_EQUAL( get_block_num(), 0u );
+  } );
+}
+
+/// A request for block ids or a reply to ours whose item type is not the block type ends the connection at the first
+/// such message, unanswered, while the chain's writer is held inside the application of a block with the write lock
+/// taken: the node doesn't wait for the chain to judge it
+BOOST_AUTO_TEST_CASE( sync_messages_of_other_item_types_test )
+{
+  const uint32_t count = 10;
+  const uint32_t stall_at = 6;
+  const std::vector< block_ptr > chain = generate_chain( count );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, stall_at - 1 );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+    const item_hash_t head = head_block_id();
+    chain_stall stall( *db, get_chain_plugin(), stall_at );
+    auto source = make_peer( "source" );
+    source->serve_blocks( chain );
+    connect_active( *source );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+
+    auto asking = make_peer( "asking for transaction ids" );
+    connect_active( *asking );
+    BOOST_REQUIRE( wait_until( [&]() { return asking->in_sync(); }, reply_timeout ) );
+    const size_t replies_before = asking->count( blockchain_item_ids_inventory_message_type );
+    asking->send( fetch_blockchain_item_ids_message( trx_message_type, { head } ) );
+    require_closed_with( *asking, "only blocks are synced" );
+    BOOST_CHECK_EQUAL( asking->count( blockchain_item_ids_inventory_message_type ), replies_before );
+
+    auto answering = make_peer( "answering with transaction ids" );
+    answering->on( fetch_blockchain_item_ids_message_type, []( test_peer& self, const message& m )
+    {
+      const fetch_blockchain_item_ids_message request = m.as< fetch_blockchain_item_ids_message >();
+      self.send( blockchain_item_ids_inventory_message( 0, trx_message_type, { request.blockchain_synopsis.back() } ) );
+    } );
+    answering->connect( node_endpoint() );
+    require_closed_with( *answering, "only blocks are synced" );
+    BOOST_CHECK_EQUAL( answering->count( fetch_blockchain_item_ids_message_type ), 1u );
+    BOOST_CHECK( stall.holding() );
+  } );
+}
+
+/// A synopsis of more than GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS ids, or a reply to the node's request for block ids
+/// of more than GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY ids, ends the connection unanswered. Ones at the limits are
+/// handled, and so is the longest synopsis an honest node sends (34 ids, for any 32-bit block number).
+BOOST_AUTO_TEST_CASE( sync_message_size_limits_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint32_t blocks = 20;
+    schedule_blocks( blocks );
+    BOOST_REQUIRE_EQUAL( get_block_num(), blocks );
+    const item_hash_t head = block_id( blocks );
+
+    // ids the node doesn't know, then its head, so that it answers with just the head
+    const auto synopsis_of = [&]( size_t size )
+    {
+      std::vector< item_hash_t > synopsis;
+      for( size_t i = 1; i < size; ++i )
+        synopsis.push_back( fake_block_id( static_cast< uint32_t >( i ), "unknown synopsis block" ) );
+      synopsis.push_back( head );
+      return synopsis;
+    };
+    for( const size_t size : { size_t( 34 ), size_t( GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS ) } )
+    {
+      auto peer = make_peer( "synopsis of " + std::to_string( size ) + " ids" );
+      connect_active( *peer );
+      const blockchain_item_ids_inventory_message reply =
+        request< blockchain_item_ids_inventory_message >( *peer, fetch_blockchain_item_ids_message( block_message_type, synopsis_of( size ) ) );
+      BOOST_REQUIRE_EQUAL( reply.item_hashes_available.size(), 1u );
+      BOOST_CHECK( reply.item_hashes_available.front() == head );
+      require_kept( *peer );
+    }
+    auto long_synopsis = make_peer( "synopsis over the limit" );
+    connect_active( *long_synopsis );
+    const size_t replies_before = long_synopsis->count( blockchain_item_ids_inventory_message_type );
+    long_synopsis->send( fetch_blockchain_item_ids_message( block_message_type, synopsis_of( GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS + 1 ) ) );
+    require_closed_with( *long_synopsis, "more than the" );
+    BOOST_CHECK_EQUAL( long_synopsis->count( blockchain_item_ids_inventory_message_type ), replies_before );
+
+    // the node's head, then ids of blocks after it; the node's later requests are left unanswered
+    const auto answering_with = [&]( size_t size )
+    {
+      auto peer = make_peer( "reply of " + std::to_string( size ) + " ids" );
+      auto answered = std::make_shared< std::atomic< bool > >( false );
+      peer->on( fetch_blockchain_item_ids_message_type, [&, size, answered]( test_peer& self, const message& )
+      {
+        if( answered->exchange( true ) )
+          return;
+        std::vector< item_hash_t > ids{ head };
+        for( uint32_t num = blocks + 1; ids.size() < size; ++num )
+          ids.push_back( fake_block_id( num, "offered block" ) );
+        self.send( blockchain_item_ids_inventory_message( 0, block_message_type, ids ) );
+      } );
+      peer->connect( node_endpoint() );
+      return peer;
+    };
+    auto at_limit = answering_with( GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY );
+    BOOST_REQUIRE( at_limit->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ) );
+    require_kept( *at_limit );
+    auto over_limit = answering_with( GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY + 1 );
+    require_closed_with( *over_limit, "more than the" );
+    BOOST_CHECK_EQUAL( over_limit->count( fetch_items_message_type ), 0u );
+  } );
+}
+
+/// A reply of just a block the node has, once the ids the peer offered before were all dropped (they don't follow on
+/// from it: the peer switched forks), leaves the node with no ids to fetch from the peer; it asks the peer again and
+/// keeps it
+BOOST_AUTO_TEST_CASE( sync_ids_reply_of_one_known_block_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint32_t blocks = 20;
+    schedule_blocks( blocks );
+    BOOST_REQUIRE_EQUAL( get_block_num(), blocks );
+    const item_hash_t head = block_id( blocks );
+    const item_hash_t last_offered = fake_block_id( blocks + 5, "abandoned fork" );
+
+    std::atomic< int > replies = 0;
+    auto peer = make_peer( "peer that switched forks" );
+    peer->on( fetch_blockchain_item_ids_message_type, [&]( test_peer& self, const message& )
+    {
+      if( replies++ == 0 )
+      {
+        // the node's head, then blocks it doesn't have, with more to come
+        std::vector< item_hash_t > ids{ head };
+        for( uint32_t num = blocks + 1; num <= blocks + 5; ++num )
+          ids.push_back( fake_block_id( num, "abandoned fork" ) );
+        self.send( blockchain_item_ids_inventory_message( 10, block_message_type, ids ) );
+      }
+      else
+        self.send( blockchain_item_ids_inventory_message( 0, block_message_type, { head } ) );
+    } );
+    peer->connect( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( peer->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout, 3 ), "the node did not ask a third time" );
+    const std::vector< fetch_blockchain_item_ids_message > requests = peer->received_as< fetch_blockchain_item_ids_message >();
+    // the second request still built on the offered ids, the third one no more
+    BOOST_CHECK( requests[ 1 ].blockchain_synopsis.back() == last_offered );
+    BOOST_CHECK( requests[ 2 ].blockchain_synopsis.back() == head );
+    BOOST_CHECK( !peer->closed() );
+    BOOST_CHECK_EQUAL( get_block_num(), blocks );
   } );
 }
 

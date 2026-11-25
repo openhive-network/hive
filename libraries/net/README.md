@@ -74,6 +74,12 @@ we follow). Past `WITHHOLDING_DISCONNECT_BREAKER_COUNT` strike disconnects withi
 stay separate: the first is never the second. During sync,
 `fetch_sync_items_loop` requests ranges of blocks by id from peers ahead of us instead.
 
+The node asks its delegate only about blocks (`has_item()`), which the p2p plugin answers without the chain's lock.
+The witness plugin, on the chain's writer thread and under the write lock, doesn't wait for the p2p thread either: it
+hands its blocks and fast-confirm transactions over with `broadcast_without_waiting()`, and the p2p thread broadcasts
+them in the order they were handed over (from `node::close()` on, they are dropped). API callers still wait for the p2p
+thread with `broadcast()`.
+
 ## What is held back, and where
 
 | Structure | Side | Bound | Age bound |
@@ -214,7 +220,10 @@ Other disconnects happen where the cause is seen, not in this loop: the send que
 the one message it may hold outside the limit) closes the connection at once; withholding strikes (`MAX_UNAVAILABLE_ITEM_STRIKES` item_not_available answers for advertised
 items another peer then delivered; late or slow block copies are no strike; behind its breaker), invalid blocks and blocks whose body
 doesn't match their header (each behind its breaker), unrequested items, oversized inventory or requests, and the
-per-host limit at hello.
+per-host limit at hello. A sync message (fetch_blockchain_item_ids, blockchain_item_ids_inventory) of an item type
+other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MAX_BLOCK_IDS_PER_INVENTORY`, ends the
+connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
+over `MAX_BLOCK_IDS_TO_GET_PER_PEER`.
 
 The first three stall rules share a 60 s interval but don't overlap: the breaker override only drops peers flagged by
 the breaker; the sync restart only asks the peers we keep; peer expansion only runs when enabled, with a window that
@@ -432,6 +441,9 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING` | `200` | blocks | default maximum_blocks_per_peer_during_syncing | inherited/reasoned |
 | `GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST` | `MAX_BLOCKS_PER_PEER_DURING_SYNCING` | blocks | largest block request accepted | derived |
 | `GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH` | `20000` | ids | sync id prefetch | inherited/reasoned |
+| `GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS` | `1000` | ids | longest fetch_blockchain_item_ids synopsis accepted (honest: at most 34, 29 on mainnet) | reasoned |
+| `GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY` | `10000` | ids | longest blockchain_item_ids_inventory accepted (the sender's page, `DEFAULT_MAX_BLOCK_IDS_TO_FETCH`) | derived |
+| `GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER` | `(MIN_BLOCK_IDS_TO_PREFETCH + 4 * MAX_BLOCK_IDS_PER_INVENTORY)` | ids | sync block ids kept per peer | derived |
 | `GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME` | `200` | blocks | sync blocks in processing | inherited/reasoned |
 | `GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_PREFETCH` | `(100* MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME)` | blocks | sync blocks prefetched | inherited/reasoned |
 | `GRAPHENE_NET_FUTURE_SYNC_BLOCKS_GRACE_PERIOD_SEC` | `(60 * 60)` | s | clock skew allowed in sync | inherited/reasoned |
