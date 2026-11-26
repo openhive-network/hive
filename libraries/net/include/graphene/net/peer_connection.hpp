@@ -162,8 +162,9 @@ namespace graphene { namespace net
          * before it can be sent can start before its turn comes; may be called more than once
          */
         virtual void prepare(peer_connection_delegate* /* node */, peer_connection* /* peer */) {}
-        /** returns roughly the number of bytes of memory the message is consuming while
-         * it is sitting on the queue; the same value for the whole time it is queued
+        /** returns roughly the number of bytes of memory the message's body is consuming while it is sitting on the
+         * queue, beside the queued object itself (GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, which the queue adds);
+         * the same value for the whole time it is queued
          */
         virtual size_t get_size_in_queue() = 0;
         virtual ~queued_message() {}
@@ -379,6 +380,9 @@ namespace graphene { namespace net
       // GRAPHENE_NET_NOT_AVAILABLE_WARNING_INTERVAL_SEC; the requests answered so in between are counted in the next one
       fc::time_point last_not_available_warning_time;
       uint32_t not_available_answers_since_warning = 0;
+      // transactions this peer asked for that we have and answered as not available (or busy): its replies already
+      // waiting were at GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER or GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER
+      uint64_t transaction_replies_refused = 0;
       /// @}
       void reset_id_search_for_peer() { last_requested_block_number_for_peers_on_this_fork = first_id_block_number - 1; }
       /// latency timing data
@@ -469,9 +473,10 @@ namespace graphene { namespace net
       /** queues the message; one that would take the queue over GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES closes
        * the connection instead, unless nothing is queued or being written: a single message is always accepted into an
        * empty queue whatever its size, and the messages queued while it waits or is written are held to the limit
-       * without it
+       * without it.  Each message counts GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its get_size_in_queue().
+       * Returns whether the message was queued: false once the queue passed its limit, by this message or before
        */
-      void send_queueable_message(std::unique_ptr<queued_message>&& message_to_send);
+      bool send_queueable_message(std::unique_ptr<queued_message>&& message_to_send);
       /// queues the block the peer asked for as @p requested_item; it is looked up shortly before it is sent
       void send_block_message(const item_hash_t& requested_item);
       /// sends a trx_message for the transaction, written from its cached serialization without a per-peer copy
@@ -574,17 +579,20 @@ namespace graphene { namespace net
     private:
       void send_queued_messages_task();
       /// queues the deferred transaction replies the queue has room for, and the oldest whatever its size if the queue
-      /// is empty (nothing queued or being written); true if it queued any
+      /// is empty (nothing queued or being written); true only if it queued any, so false when the queue refused the first
       bool queue_deferred_transaction_replies();
       /// queues inventories of the waiting transaction ids, the newest call's first and each call's in order, while the
-      /// queue has room for any; true if it queued any
+      /// queue has room for any; true only if it queued any
       bool queue_deferred_transaction_inventory();
       /// drops the waiting transaction ids that started waiting before @p oldest_to_keep
       void drop_stale_transaction_inventory(fc::time_point oldest_to_keep);
       /// logs, at most once per GRAPHENE_NET_DROPPED_TRANSACTION_INVENTORY_REPORT_INTERVAL_SEC, the waiting transaction ids dropped since the last time
       void report_dropped_transaction_inventory();
       bool send_flush_wait_is_over() const;
+      /// waits, while transaction traffic alone is queued, for more of it up to the send flush delay; returns at once if nothing is queued
       void wait_for_transaction_batch_to_grow();
+      /// what @p queued counts in the queue's size: its body and GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES
+      static size_t counted_size_in_queue(queued_message& queued);
       /// appends the message's bytes to messages_to_write and returns true, or logs and returns false if it cannot be built
       bool build_queued_message(queued_message& message_to_build, size_t queue_position,
                                 std::vector<message_to_write>& messages_to_write, std::deque<message>& built_messages);

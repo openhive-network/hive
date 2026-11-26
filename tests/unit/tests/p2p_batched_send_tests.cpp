@@ -332,14 +332,22 @@ struct stalling_queued_message : peer_connection::queued_message
   size_t get_size_in_queue() override { return size_in_queue; }
 };
 
-/// A message that alone takes the whole queue limit, so queueing it closes the connection unless the queue is empty.
+/// A message that alone takes the whole queue limit, its overhead included, so queueing it closes the connection unless
+/// the queue is empty.
 struct queue_limit_sized_message : peer_connection::queued_message
 {
   message message_to_send;
 
   explicit queue_limit_sized_message( message message_to_send ) : message_to_send( std::move( message_to_send ) ) {}
   message get_message( graphene::net::peer_connection_delegate*, peer_connection* ) override { return message_to_send; }
-  size_t get_size_in_queue() override { return GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES; }
+  size_t get_size_in_queue() override { return GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES - GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES; }
+};
+
+/// A message with an empty body.
+struct empty_queued_message : peer_connection::queued_message
+{
+  message get_message( graphene::net::peer_connection_delegate*, peer_connection* ) override { return make_message( 5004, 0, 'e' ); }
+  size_t get_size_in_queue() override { return 0; }
 };
 
 /// The transaction ids listed by the inventories @p delegate received, in the order they arrived; checks that every
@@ -781,7 +789,7 @@ BOOST_AUTO_TEST_CASE( transaction_replies_over_the_queue_limit_wait_for_it_to_dr
   size_t accepted = 0;
   while( pair.sender->send_transaction_reply( transaction ) )
     ++accepted;
-  const size_t queued_at_once = GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES / transaction_size;
+  const size_t queued_at_once = GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES / ( transaction_size + GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES );
   // whichever bound on the waiting ones is reached first: their bytes, for transactions of this size
   const size_t may_wait = std::min<size_t>( GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER,
                                             GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER / transaction_size );
@@ -835,7 +843,7 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_replies_are_bounded_in_bytes )
       ++accepted;
       BOOST_REQUIRE_LE( pair.sender->get_deferred_transaction_reply_bytes(), byte_bound );
     }
-    const size_t queued_at_once = GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES / transaction_size;
+    const size_t queued_at_once = GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES / ( transaction_size + GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES );
     const size_t waiting = accepted - queued_at_once;
     BOOST_CHECK_EQUAL( pair.sender->get_deferred_transaction_reply_bytes(), waiting * transaction_size );
     if( transaction_size * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER > byte_bound )
@@ -922,9 +930,10 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_is_bounded )
 {
   connected_pair pair;
 
-  // fill the inventory budget with inventories of 1000 ids (20006 bytes each), then advertise more than may wait
+  // fill the inventory budget with inventories of 1000 ids (20006 bytes each and the overhead), then advertise more than may wait
   std::vector<graphene::net::item_hash_t> queued_at_once;
-  for( size_t i = 0; ( queued_at_once.size() + 1000 ) * 20 + ( i + 1 ) * 6 <= GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES; ++i )
+  for( size_t i = 0; ( queued_at_once.size() + 1000 ) * 20 + ( i + 1 ) * ( 6 + GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES ) <=
+                     GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES; ++i )
   {
     const std::vector<graphene::net::item_hash_t> ids = transaction_ids( "filler " + std::to_string( i ), 1000 );
     queued_at_once.insert( queued_at_once.end(), ids.begin(), ids.end() );
@@ -966,9 +975,9 @@ BOOST_AUTO_TEST_CASE( waiting_transaction_inventory_goes_newest_first_as_far_as_
   connected_pair pair;
 
   // a stalled message leaves room for an inventory of 10 ids
-  const size_t room_for_ten = 4 + 1 + 10 * 20;
+  const size_t room_for_ten = GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + 4 + 1 + 10 * 20;
   pair.sender->send_queueable_message( std::make_unique<stalling_queued_message>(
-    fc::milliseconds( 200 ), GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES - room_for_ten ) );
+    fc::milliseconds( 200 ), GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES - GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES - room_for_ten ) );
   const std::vector<graphene::net::item_hash_t> backlog = transaction_ids( "backlog", 100 );
   pair.sender->send_transaction_inventory( backlog );
   const std::vector<graphene::net::item_hash_t> fresh = transaction_ids( "fresh", 5 );
@@ -1081,7 +1090,7 @@ BOOST_AUTO_TEST_CASE( message_over_the_queue_limit_is_accepted_into_an_empty_que
       if( being_written )
         fc::usleep( fc::milliseconds( 50 ) ); // the send task takes it off the queue and blocks writing it
       const message behind_a = make_message( 5001, GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / 2, 'a' );
-      const message behind_b = make_message( 5002, GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / 2 - 16, 'b' );
+      const message behind_b = make_message( 5002, GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / 2 - 2 * GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, 'b' );
       pair.sender->send_message( behind_a );
       pair.sender->send_message( behind_b );
       fc::usleep( fc::milliseconds( 50 ) );
@@ -1138,6 +1147,30 @@ BOOST_AUTO_TEST_CASE( queue_holding_messages_still_closes_past_the_limit )
       BOOST_CHECK( pair.receiver_delegate.closed );
     }
   }
+}
+
+/// Every queued message counts GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its body, so toward a peer that reads
+/// nothing, messages with an empty body fill the send queue too: as many are queued as the limit holds with their
+/// overhead, the next one is not queued and closes the connection, and none is queued after that.
+BOOST_AUTO_TEST_CASE( messages_with_an_empty_body_fill_the_send_queue )
+{
+  connected_pair pair;
+  blocking_write_hooks blocking;
+  pair.sender->get_socket().set_io_hooks( &blocking );
+
+  const size_t held = GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES;
+  size_t queued = 0;
+  // nothing here yields, so the send task takes none of them off the queue meanwhile
+  while( queued <= 4 * held && pair.sender->send_queueable_message( std::make_unique<empty_queued_message>() ) )
+    ++queued;
+  BOOST_CHECK_EQUAL( queued, held );
+  BOOST_CHECK( !pair.sender->send_queueable_message( std::make_unique<empty_queued_message>() ) );
+
+  blocking.blocked = false;
+  const fc::time_point deadline = fc::time_point::now() + fc::seconds( 30 );
+  while( !pair.receiver_delegate.closed && fc::time_point::now() < deadline )
+    fc::usleep( fc::milliseconds( 1 ) );
+  BOOST_CHECK( pair.receiver_delegate.closed );
 }
 
 /// A requested transaction larger than the send queue's limit is queued beside the other replies, outside the limit,

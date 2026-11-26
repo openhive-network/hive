@@ -242,10 +242,12 @@
 // A peer's send queue holds at most GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES; a message that would take it over
 // closes the connection.  The one exception is a single message outside the limit, one at a time, whatever else is
 // queued: one larger than the limit, or a transaction reply larger than the transaction budget.  A transaction may be
-// as large as the head block allows (maximum_block_size - 256), and the witnesses may vote blocks up to
-// HIVE_MAX_BLOCK_SIZE, over the limit.  What is queued with it, while it waits or is written, is held to the limit
-// without it, and a second such message while it is queued or written closes the connection.  So a peer holds at most
-// the limit plus that one message; a transaction is written from its shared serialization, and the socket write
+// as large as the head block allows (the voted maximum_block_size - 256, so at most HIVE_MAX_BLOCK_SIZE - 256), over the
+// limit.  What is queued with it, while it waits or is written, is held to the limit without it, and a second such
+// message while it is queued or written closes the connection.  Every queued message counts
+// GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its body, so a message with an empty body is not free and the queue
+// holds at most GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES messages.  So
+// a peer holds at most the limit plus that one message; a transaction is written from its shared serialization, and the socket write
 // stages any batch through one GRAPHENE_NET_CONNECTION_BUFFER_SIZE buffer rather than a private copy of it.  A queued block counts only the few bytes of its placeholder
 // (peer_connection::virtual_queued_block_message): it is looked up and built only when it nears the front of the queue
 // (GRAPHENE_NET_BLOCK_MESSAGES_PREPARED_AHEAD), so blocks never use the queue's bytes, and need no share of them.  What
@@ -258,6 +260,14 @@
 
 /// Basis: reasoned (inherited from graphene).
 #define GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES        (1024 * 1024)
+
+/**
+ * What each message in a peer's send queue counts against GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES (and in the
+ * queue's size everywhere it is compared) beside its body (queued_message::get_size_in_queue()): the queued_message
+ * object, its heap block and its slot in the queue.  peer_connection.cpp checks that it covers each kind of queued message.
+ * Basis: measured (about 85 bytes a message on x86-64), rounded up.
+ */
+#define GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES           128
 
 /**
  * The one transaction byte budget the node and its peers' send queues agree on.  The four 512 KiB limits are this
@@ -275,8 +285,8 @@
 /**
  * The transactions a peer asks for are queued for it only while its send queue, not counting its one message outside
  * GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES, holds at most this many bytes with them; one larger than this takes
- * that place outside the limit once it is free (a transaction may be up to maximum_block_size - 256 bytes, not
- * HIVE_MAX_TRANSACTION_SIZE).  The rest of the reply waits outside the queue and is queued, in order, as the queue
+ * that place outside the limit once it is free (a transaction may be as large as the voted maximum_block_size - 256
+ * bytes, up to HIVE_MAX_BLOCK_SIZE - 256).  The rest of the reply waits outside the queue and is queued, in order, as the queue
  * drains, and transaction inventory isn't queued while any of it waits.
  * Basis: derived (GRAPHENE_NET_TRANSACTION_BUDGET_BYTES).
  */

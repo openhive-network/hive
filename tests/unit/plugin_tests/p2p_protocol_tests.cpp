@@ -937,6 +937,37 @@ BOOST_AUTO_TEST_CASE( hello_checked_before_decoding_test )
   } );
 }
 
+/// A10: a connection_accepted that answers no hello of the node's has no effect: a second one on an accepted connection
+/// doesn't restart the address exchange, and one after the peer rejected the node's hello doesn't undo the rejection,
+/// so the node still closes the connection once addresses are exchanged
+BOOST_AUTO_TEST_CASE( unexpected_connection_accepted_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto repeating = make_peer( "peer accepting twice" );
+    connect_active( *repeating );
+    BOOST_REQUIRE( wait_until( [&]() { return node_lists( *repeating ); }, reply_timeout ) );
+    const size_t address_requests = repeating->count( address_request_message_type );
+    BOOST_REQUIRE_EQUAL( address_requests, 1u );
+    repeating->send( connection_accepted_message() );
+    require_kept( *repeating );
+    BOOST_CHECK_EQUAL( repeating->count( address_request_message_type ), address_requests );
+    BOOST_CHECK( node_lists( *repeating ) );
+
+    auto turning = make_peer( "peer accepting after rejecting" );
+    turning->on( hello_message_type, []( test_peer& self, const message& )
+    {
+      self.send( connection_rejected_message( "test peer", GRAPHENE_NET_PROTOCOL_VERSION, self.endpoint(),
+                                              rejection_reason_code::unspecified, "rejected by the test" ) );
+      self.send( connection_accepted_message() );
+    } );
+    turning->connect( node_endpoint() );
+    require_closed_with( *turning, "You rejected my connection request" );
+    BOOST_CHECK_EQUAL( turning->count( fetch_blockchain_item_ids_message_type ), 0u );
+  } );
+}
+
 /// A11: a peer that rejects the node's hello, for each reason code, on inbound and outbound connections:
 /// the node asks for addresses and then closes the connection, except after connected_to_self, which it
 /// closes at once
@@ -1774,6 +1805,63 @@ BOOST_AUTO_TEST_CASE( slow_reader_test )
     BOOST_CHECK( brief_reads );
     require_kept( *brief );
     BOOST_CHECK( node_lists( *brief ) );
+  } );
+}
+
+/// B8: every message in a peer's send queue counts GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its body, so a peer
+/// that stops reading and keeps sending requests with an empty body whose replies are nearly empty too (address
+/// requests, answered with no addresses as peer advertising is disabled) is disconnected once its queue passes
+/// GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES, long before the slow-reader rule would drop it, though the replies
+/// queued hold far fewer bytes than the limit. It stops reading as in B7, until the node has written nothing to it for
+/// half a second.
+BOOST_AUTO_TEST_CASE( empty_replies_fill_the_send_queue_test )
+{
+  start_node( R"("peer_advertising_disabled":true)" );
+  run( [&]()
+  {
+    schedule_blocks( 300 );
+    auto stalled = make_peer( "peer that stops reading" );
+    std::atomic< bool > reads = false;
+    BOOST_SCOPE_EXIT( &reads ) { reads = true; } BOOST_SCOPE_EXIT_END
+    connect_active( *stalled );
+    BOOST_REQUIRE( wait_until( [&]() { return node_lists( *stalled ); }, reply_timeout ) );
+    stalled->on( blockchain_item_ids_inventory_message_type, [&reads]( test_peer&, const message& )
+    {
+      while( !reads )
+        fc::usleep( fc::milliseconds( 20 ) );
+    } );
+
+    const fetch_blockchain_item_ids_message ids_request( block_message_type, {} );
+    uint64_t last_sent = 0;
+    int unchanged = 0;
+    const fc::time_point fill_deadline = fc::time_point::now() + fc::seconds( 60 );
+    while( unchanged < 5 && fc::time_point::now() < fill_deadline )
+    {
+      for( int i = 0; i < 10; ++i )
+        stalled->send( ids_request );
+      fc::usleep( fc::milliseconds( 100 ) );
+      const uint64_t sent = peer_info( *stalled )[ "bytessent" ].as_uint64();
+      unchanged = sent == last_sent ? unchanged + 1 : 0;
+      last_sent = sent;
+    }
+    BOOST_REQUIRE_MESSAGE( unchanged >= 5, "the node kept writing to a peer that doesn't read" );
+    const fc::time_point stalled_at = fc::time_point::now();
+
+    // four times as many replies as the queue holds with their overhead, a few bytes each without it
+    const size_t requests = 4 * GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES;
+    bool dropped = false;
+    for( size_t sent = 0; sent < requests && !dropped; sent += 500 )
+    {
+      for( int i = 0; i < 500; ++i )
+        stalled->send( address_request_message() );
+      // paced, so the node reads them as fast as they come and the peer's own queue stays short
+      dropped = wait_until( [&]() { return !node_lists( *stalled ); }, fc::milliseconds( 20 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( dropped || wait_until( [&]() { return !node_lists( *stalled ); }, reply_timeout ),
+                           "the node kept a peer whose replies filled its send queue" );
+    BOOST_CHECK_LT( ( fc::time_point::now() - stalled_at ).count(), fc::seconds( GRAPHENE_NET_SEND_STALL_DISCONNECT_SEC / 2 ).count() );
+    reads = true;
+    BOOST_CHECK( stalled->wait_closed( reply_timeout ) );
   } );
 }
 
@@ -4310,7 +4398,9 @@ BOOST_AUTO_TEST_CASE( busy_answers_not_struck_test )
 /// A peer that asks the node for transactions and stops reading the replies, which understands item_busy_message
 /// (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY), is told the node is busy for those over its reply budget
 /// (GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER), not that it doesn't have them: that would count against
-/// the node as withholding. Every request is answered, with a transaction or as busy, once it reads again
+/// the node as withholding. It asks one request at a time until the node refused some, so the busy answers stay well
+/// inside the send queue's limit whatever the sockets hold, and the connection is kept. Every request is answered,
+/// with a transaction or as busy, once it reads again
 BOOST_AUTO_TEST_CASE( busy_answered_to_a_reader_that_stops_test )
 {
   start_node( "", true );
@@ -4325,10 +4415,10 @@ BOOST_AUTO_TEST_CASE( busy_answered_to_a_reader_that_stops_test )
     reader->hello().understands_item_busy = true;
     connect_in_sync( *reader );
 
-    // large transactions, asked for again and again: replies over the budget (and what the send queue and the
-    // sockets hold, several MB) are refused, but too few busy answers for the send queue's limit to close the connection
+    // large transactions, asked for again and again, until replies over the budget (and what the send queue and the
+    // sockets hold) are refused
     const size_t transaction_count = 50;
-    const size_t requests = 240;
+    const size_t max_requests = 1000;
     std::vector< full_transaction_ptr > transactions;
     std::vector< item_hash_t > hashes;
     for( size_t i = 0; i < transaction_count; ++i )
@@ -4352,8 +4442,24 @@ BOOST_AUTO_TEST_CASE( busy_answered_to_a_reader_that_stops_test )
       while( !reads )
         fc::usleep( fc::milliseconds( 20 ) );
     } );
-    for( size_t i = 0; i < requests; ++i )
-      reader->send( fetch_items_message( trx_message_type, hashes ) );
+    const message request{ fetch_items_message( trx_message_type, hashes ) };
+    const auto refused = [&]() { return peer_info( *reader )[ "transaction_replies_refused" ].as_uint64(); };
+    size_t requests = 0;
+    while( refused() == 0 && requests < max_requests )
+    {
+      const uint64_t received_before = peer_info( *reader )[ "bytesrecv" ].as_uint64();
+      reader->send( request );
+      ++requests;
+      BOOST_REQUIRE( wait_until( [&]()
+      {
+        return peer_info( *reader )[ "bytesrecv" ].as_uint64() >= received_before + sizeof( message_header ) + request.size;
+      }, reply_timeout ) );
+    }
+    const uint64_t busy_answers = refused();
+    BOOST_REQUIRE_MESSAGE( busy_answers > 0, "nothing refused after " << requests << " requests" );
+    // each counts GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its item_id, beside the replies queued to their budget
+    BOOST_REQUIRE_LT( busy_answers * ( GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + sizeof( item_id ) ),
+                      uint64_t( GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES - GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES ) );
     fc::usleep( quiet_period );
     BOOST_REQUIRE( !reader->closed() );
     reads = true;
@@ -4364,7 +4470,8 @@ BOOST_AUTO_TEST_CASE( busy_answered_to_a_reader_that_stops_test )
       return reader->count( trx_message_type ) + reader->count( item_busy_message_type ) >= answers;
     }, fc::seconds( 60 ) ), reader->count( trx_message_type ) << " transactions and " << reader->count( item_busy_message_type )
                             << " busy answers of " << answers );
-    BOOST_CHECK_GT( reader->count( item_busy_message_type ), 0u );
+    BOOST_CHECK_EQUAL( reader->count( item_busy_message_type ), busy_answers );
+    BOOST_CHECK_EQUAL( reader->count( trx_message_type ), answers - busy_answers );
     BOOST_CHECK_GE( reader->count( trx_message_type ), size_t( GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER ) );
     BOOST_CHECK_EQUAL( reader->count( item_not_available_message_type ), 0u );
     require_kept( *reader );
