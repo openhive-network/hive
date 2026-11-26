@@ -855,6 +855,7 @@ namespace graphene { namespace net {
       peer_connection_ptr get_peer_by_node_id(const node_id_t& id);
 
       bool is_already_connected_to_id(const node_id_t& node_id);
+      bool claims_node_id_of_another_key(const peer_connection* originating_peer);
       /// remote addresses of the active and handshaking connections; with @p accepted_only, of those whose hello we accepted
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
       bool is_exempt_from_host_limit(const peer_connection* peer);
@@ -889,6 +890,7 @@ namespace graphene { namespace net {
 
       bool refuse_hello_before_decoding( peer_connection* originating_peer, const message& received_hello );
       void disconnect_after_unexpected_hello( peer_connection* originating_peer );
+      void request_addresses( peer_connection* peer );
       void on_hello_message( peer_connection* originating_peer,
                              const hello_message& hello_message_received );
 
@@ -2802,7 +2804,7 @@ namespace graphene { namespace net {
       {
         try
         {
-          active_peer->send_message(address_request_message());
+          request_addresses(active_peer.get());
         }
         catch ( const fc::canceled_exception& )
         {
@@ -3125,6 +3127,23 @@ namespace graphene { namespace net {
           return true;
         }
       return false;
+    }
+
+    // Whether the hello of @p originating_peer names our node id or the id of another connected node with a key that
+    // node did not send. A node draws its id at each launch and sends it with the same key, the one in its
+    // node_config.json, on every connection it opens; the hello's signature covers the key but not the id
+    bool node_impl::claims_node_id_of_another_key(const peer_connection* originating_peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      const node_id_t& node_id = originating_peer->node_id;
+      if (node_id == _node_id)
+        return originating_peer->node_public_key != _node_public_key;
+      const auto other_key = [&](const peer_connection_ptr& peer)
+      {
+        return peer.get() != originating_peer && peer->node_id == node_id && peer->node_public_key != originating_peer->node_public_key;
+      };
+      return std::any_of(_active_connections.begin(), _active_connections.end(), other_key) ||
+             std::any_of(_handshaking_connections.begin(), _handshaking_connections.end(), other_key);
     }
 
     std::vector<fc::ip::address> node_impl::get_connection_addresses(bool accepted_only, const peer_connection* excluded)
@@ -3827,6 +3846,13 @@ namespace graphene { namespace net {
       disconnect_from_peer(originating_peer, "Received a unexpected hello_message", true, detailed_error);
     }
 
+    void node_impl::request_addresses( peer_connection* peer )
+    {
+      VERIFY_CORRECT_THREAD();
+      peer->addresses_requested = true;
+      peer->send_message(address_request_message());
+    }
+
     void node_impl::on_hello_message( peer_connection* originating_peer, const hello_message& hello_message_received )
     {
       VERIFY_CORRECT_THREAD();
@@ -3918,6 +3944,19 @@ namespace graphene { namespace net {
                                            "Your hello names the zero node id");
           fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Your hello names the zero node id"));
           disconnect_from_peer(originating_peer, "Your hello names the zero node id", true, detailed_error);
+          return;
+        }
+        if (claims_node_id_of_another_key(originating_peer))
+        {
+          wlog("Hello message from peer ${peer} names node id ${id}, which a connected node or this node holds with another key",
+               ("peer", originating_peer->get_remote_endpoint())("id", originating_peer->node_id));
+          originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+          send_connection_rejected_message(originating_peer,
+                                           originating_peer->get_socket().remote_endpoint(),
+                                           rejection_reason_code::invalid_hello_message,
+                                           "Your hello names a node id held with another key");
+          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Your hello names a node id held with another key"));
+          disconnect_from_peer(originating_peer, "Your hello names a node id held with another key", true, detailed_error);
           return;
         }
         if (hello_message_received.core_protocol_version < GRAPHENE_NET_MINIMUM_PROTOCOL_VERSION)
@@ -4077,6 +4116,8 @@ namespace graphene { namespace net {
                                            rejection_reason_code::blocked,
                                            "you are not in my allowed_peers list");
           wlog( "Received a hello_message from peer ${peer} who isn't in my allowed_peers list, rejection", ("peer", originating_peer->get_remote_endpoint() ) );
+          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "you are not in my allowed_peers list"));
+          disconnect_from_peer(originating_peer, "you are not in my allowed_peers list", true, detailed_error);
         }
 #endif // ENABLE_P2P_DEBUGGING_API
         else
@@ -4189,7 +4230,7 @@ namespace graphene { namespace net {
       dlog("Received a connection_accepted in response to my \"hello\" from ${peer}", ("peer", originating_peer->get_remote_endpoint()));
       originating_peer->negotiation_status = peer_connection::connection_negotiation_status::peer_connection_accepted;
       originating_peer->our_state = peer_connection::our_connection_state::connection_accepted;
-      originating_peer->send_message(address_request_message());
+      request_addresses(originating_peer);
       fc::time_point now = fc::time_point::now();
       if (_is_firewalled == firewalled_state::unknown && !originating_peer->firewall_check_state &&
           _last_firewall_check_message_sent < now - fc::minutes(GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES) &&
@@ -4273,7 +4314,7 @@ namespace graphene { namespace net {
 
         originating_peer->negotiation_status = peer_connection::connection_negotiation_status::peer_connection_rejected;
         originating_peer->our_state = peer_connection::our_connection_state::connection_rejected;
-        originating_peer->send_message(address_request_message());
+        request_addresses(originating_peer);
       }
       else
         FC_THROW( "unexpected connection_rejected_message from peer" );
@@ -4334,14 +4375,19 @@ namespace graphene { namespace net {
       const fc::optional<fc::ip::endpoint> relayed_from = originating_peer->get_remote_endpoint();
       // a connection that skipped its hello, or sent one we found invalid (those we disconnect at once), is no peer we
       // trust to tell us whom to dial.  One whose valid hello we turned down for reasons of our own (we are full, already
-      // connected to it, ...) is: exchanging addresses is what such a rejection leaves the connection open for, and two
-      // full nodes rejecting each other is how a node learns of peers beyond its own connections
+      // connected to it, ...) is, but only in its answer to our address request: exchanging addresses is what such a
+      // rejection leaves the connection open for, and two full nodes rejecting each other is how a node learns of peers
+      // beyond its own connections
+      const bool answers_our_request = originating_peer->addresses_requested;
+      originating_peer->addresses_requested = false;
       const bool sent_valid_hello =
         originating_peer->their_state == peer_connection::their_connection_state::connection_accepted ||
         (originating_peer->their_state == peer_connection::their_connection_state::connection_rejected &&
          !originating_peer->we_have_requested_close);
       if (!sent_valid_hello)
         dlog("not storing the addresses from ${peer}: it has sent no hello we found valid", ("peer", relayed_from));
+      else if (originating_peer->their_state != peer_connection::their_connection_state::connection_accepted && !answers_our_request)
+        dlog("not storing the addresses from ${peer}: we rejected its hello and did not ask it for addresses", ("peer", relayed_from));
       else
       {
         // what is over the caps is ignored, the connection kept: released nodes send up to GRAPHENE_NET_MAX_PEERDB_SIZE

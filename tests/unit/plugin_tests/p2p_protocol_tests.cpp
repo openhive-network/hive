@@ -502,6 +502,15 @@ private:
 
 std::vector< char > garbage( size_t size, char value = '\xff' ) { return std::vector< char >( size, value ); }
 
+/// An address message naming @p endpoint only
+address_message address_offer( const fc::ip::endpoint& endpoint )
+{
+  address_message offer;
+  offer.addresses.emplace_back( endpoint, fc::time_point::now(), fc::microseconds( 0 ), node_id_t(),
+                                peer_connection_direction::inbound, firewalled_state::not_firewalled );
+  return offer;
+}
+
 /// A current_time_request as a raw_connection writes it, which the node answers before a hello
 std::vector< char > time_request_frame()
 {
@@ -1047,8 +1056,10 @@ BOOST_AUTO_TEST_CASE( different_chain_test )
   } );
 }
 
-/// A7: a hello carrying the node's own node id is rejected as connected_to_self
-BOOST_AUTO_TEST_CASE( connected_to_self_test )
+/// A7: a hello carrying the node's own node id with a key other than the node's is rejected as invalid and closed, and
+/// the addresses its peer offers in reply to the node's address request are not stored. A dial that reaches the node
+/// itself, which carries its key, ends in connected_to_self (see the next case)
+BOOST_AUTO_TEST_CASE( own_node_id_with_another_key_test )
 {
   start_node();
   run( [&]()
@@ -1057,10 +1068,16 @@ BOOST_AUTO_TEST_CASE( connected_to_self_test )
     connect_active( *probe );
     const node_id_t node_id = probe->node_hello()->user_data[ "node_id" ].as< node_id_t >();
 
+    auto offered = make_peer( "peer whose address the mirror offers" );
+    const address_message offer = address_offer( offered->listen() );
     auto mirror = make_peer( "mirror" );
     mirror->hello().node_id = node_id;
+    mirror->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
     mirror->connect( node_endpoint() );
-    require_rejected( *mirror, rejection_reason_code::connected_to_self );
+    require_rejected( *mirror, rejection_reason_code::invalid_hello_message );
+    require_closed_with( *mirror, "node id held with another key" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !offered->connected() );
     require_kept( *probe );
   } );
 }
@@ -1116,9 +1133,9 @@ BOOST_AUTO_TEST_CASE( completed_handshake_clears_failure_time_test )
   } );
 }
 
-/// A8: a second connection from a node id that is already connected is rejected as already_connected, and
-/// the first connection survives. Of two connections between the same ids, the node with the lower id keeps
-/// the choice: the peer's id here orders after the node's, so the node rejects (#932).
+/// A8: a second connection from a node id that is already connected, with that node's key, is rejected as
+/// already_connected, and the first connection survives. Of two connections between the same ids, the node with the
+/// lower id keeps the choice: the peer's id here orders after the node's, so the node rejects (#932).
 BOOST_AUTO_TEST_CASE( already_connected_test )
 {
   start_node();
@@ -1143,12 +1160,93 @@ BOOST_AUTO_TEST_CASE( already_connected_test )
     connect_active( *first );
     auto second = make_peer( "second connection" );
     second->hello().node_id = duplicate_id;
+    second->hello().key = first->key();
     second->connect( node_endpoint() );
     require_rejected( *second, rejection_reason_code::already_connected );
 
     require_kept( *first );
     BOOST_CHECK( node_lists( *first ) );
     BOOST_CHECK_EQUAL( number_of_connections(), 1u );
+  } );
+}
+
+/// A8a: a hello carrying the node id of a connected peer with a key other than that peer's is rejected as invalid and
+/// closed, whether that id orders before or after the node's, and the addresses its peer offers in reply to the node's
+/// address request are not stored; the connected peer stays. The connected peer's key with a fresh id, as that node
+/// sends after it restarts, is accepted
+BOOST_AUTO_TEST_CASE( connected_node_id_with_another_key_test )
+{
+  start_node();
+  run( [&]()
+  {
+    node_id_t node_id;
+    {
+      auto probe = make_peer( "probe" );
+      connect_active( *probe );
+      node_id = probe->node_hello()->user_data[ "node_id" ].as< node_id_t >();
+    }
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+    // ids compare bytewise: the next and the previous number order after and before the node's id
+    node_id_t higher = node_id;
+    for( size_t i = sizeof( higher.data ); i-- > 0 && ++reinterpret_cast< unsigned char& >( higher.data[ i ] ) == 0; )
+      ;
+    node_id_t lower = node_id;
+    for( size_t i = sizeof( lower.data ); i-- > 0 && reinterpret_cast< unsigned char& >( lower.data[ i ] )-- == 0; )
+      ;
+    BOOST_REQUIRE( lower < node_id && node_id < higher );
+
+    std::vector< std::unique_ptr< test_peer > > kept;
+    for( const node_id_t& id : { lower, higher } )
+      BOOST_TEST_CONTEXT( ( id < node_id ? "lower" : "higher" ) << " id than the node's" )
+      {
+        auto connected = make_peer( "connected peer" );
+        connected->hello().node_id = id;
+        connect_active( *connected );
+
+        auto offered = make_peer( "peer whose address the forging peer offers" );
+        const address_message offer = address_offer( offered->listen() );
+        auto forging = make_peer( "peer naming the connected peer's id" );
+        forging->hello().node_id = id;
+        forging->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
+        forging->connect( node_endpoint() );
+        require_rejected( *forging, rejection_reason_code::invalid_hello_message );
+        require_closed_with( *forging, "node id held with another key" );
+        fc::usleep( quiet_period );
+        BOOST_CHECK( !offered->connected() );
+        require_kept( *connected );
+        BOOST_CHECK( node_lists( *connected ) );
+
+        auto restarted = make_peer( "connected peer after a restart" );
+        restarted->hello().key = connected->key();
+        connect_active( *restarted );
+        require_kept( *restarted );
+        kept.push_back( std::move( connected ) );
+        kept.push_back( std::move( restarted ) );
+      }
+  } );
+}
+
+/// A8b: a hello from a node id outside a non-empty allowed_peers list is rejected as blocked and closed, and the
+/// addresses its peer offers in reply to the node's address request are not stored
+BOOST_AUTO_TEST_CASE( blocked_node_id_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto allowed = make_peer( "allowed peer" );
+    p2p().set_allowed_peers( { allowed->node_id() } );
+    connect_active( *allowed );
+
+    auto offered = make_peer( "peer whose address the blocked peer offers" );
+    const address_message offer = address_offer( offered->listen() );
+    auto blocked = make_peer( "blocked peer" );
+    blocked->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
+    blocked->connect( node_endpoint() );
+    require_rejected( *blocked, rejection_reason_code::blocked );
+    require_closed_with( *blocked, "allowed_peers" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !offered->connected() );
+    require_kept( *allowed );
   } );
 }
 
@@ -1742,25 +1840,18 @@ BOOST_AUTO_TEST_CASE( addresses_before_hello_test )
   } );
 }
 
-/// A18: addresses from a peer whose valid hello the node rejected for a reason of its own, here a second connection
-/// from a node id it is connected to, are stored and dialed: that exchange is what such a rejection keeps the
-/// connection open for. Those from a peer whose hello it rejected as invalid are not, whether sent right behind the
-/// hello or in reply to the node's address request.
+/// A18: addresses a peer whose valid hello the node rejected for a reason of its own, here a second connection of a
+/// node it is connected to, sends in reply to the node's address request are stored and dialed: that exchange is what
+/// such a rejection keeps the connection open for. Those such a peer sends unasked, here after the rejection while
+/// it leaves the node's hello unanswered so the node asks for none, are not, and neither are those from a peer whose
+/// hello it rejected as invalid, whether sent right behind the hello or in reply to the node's address request.
 BOOST_AUTO_TEST_CASE( addresses_after_rejected_hello_test )
 {
   start_node();
   run( [&]()
   {
-    const auto offer_of = []( const fc::ip::endpoint& endpoint )
-    {
-      address_message offer;
-      offer.addresses.emplace_back( endpoint, fc::time_point::now(), fc::microseconds( 0 ), node_id_t(),
-                                    peer_connection_direction::inbound, firewalled_state::not_firewalled );
-      return offer;
-    };
-
     auto offered_by_forger = make_peer( "peer whose address a forging peer offers" );
-    const address_message forged_offer = offer_of( offered_by_forger->listen() );
+    const address_message forged_offer = address_offer( offered_by_forger->listen() );
     auto forging = make_peer( "forging peer offering addresses" );
     forging->hello().signing_key = fc::ecc::private_key::generate();
     forging->on( address_request_message_type, [forged_offer]( test_peer& self, const message& ) { self.send( forged_offer ); } );
@@ -1787,10 +1878,25 @@ BOOST_AUTO_TEST_CASE( addresses_after_rejected_hello_test )
     first->hello().node_id = duplicate_id;
     connect_active( *first );
 
+    auto offered_unasked = make_peer( "peer whose address a rejected peer offers unasked" );
+    const address_message unasked_offer = address_offer( offered_unasked->listen() );
+    auto unasked = make_peer( "second connection, offering addresses unasked" );
+    unasked->hello().node_id = duplicate_id;
+    unasked->hello().key = first->key();
+    unasked->ignore( hello_message_type );
+    unasked->on( connection_rejected_message_type, [unasked_offer]( test_peer& self, const message& ) { self.send( unasked_offer ); } );
+    unasked->connect( node_endpoint() );
+    require_rejected( *unasked, rejection_reason_code::already_connected );
+    require_closed_with( *unasked, "I rejected your connection request" );
+    BOOST_CHECK_EQUAL( unasked->count( address_request_message_type ), 0u );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !offered_unasked->connected() );
+
     auto offered = make_peer( "peer whose address a rejected peer offers" );
-    const address_message offer = offer_of( offered->listen() );
+    const address_message offer = address_offer( offered->listen() );
     auto second = make_peer( "second connection, offering addresses" );
     second->hello().node_id = duplicate_id;
+    second->hello().key = first->key();
     second->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
     second->connect( node_endpoint() );
     require_rejected( *second, rejection_reason_code::already_connected );
@@ -1798,6 +1904,7 @@ BOOST_AUTO_TEST_CASE( addresses_after_rejected_hello_test )
                          "the node did not dial the address a peer it rejected offered" );
     BOOST_CHECK( node_lists( *offered ) );
     BOOST_CHECK( !offered_by_forger->connected() );
+    BOOST_CHECK( !offered_unasked->connected() );
   } );
 }
 
@@ -7275,6 +7382,7 @@ BOOST_AUTO_TEST_CASE( crossed_duplicate_connections_test )
         dialed->hello().node_id = id;
         auto dialing = make_peer( "dialing identity" );
         dialing->hello().node_id = id;
+        dialing->hello().key = dialed->key();
         // both peers live on the peer thread, so the node's hellos reach them one at a time
         auto hellos_accepted = std::make_shared< int >( 0 );
         const bool peer_chooses = id < node_id;
@@ -8483,6 +8591,7 @@ BOOST_AUTO_TEST_CASE( peer_expansion_finds_a_serving_peer_test )
 
     auto back = make_peer( "closed peer dialing again" );
     back->hello().node_id = closed_peer.node_id();
+    back->hello().key = closed_peer.key();
     connect_active( *back );
     require_kept( *back );
   } );
@@ -8669,6 +8778,7 @@ BOOST_AUTO_TEST_CASE( peer_expansion_spares_configured_syncing_and_advertising_p
 
     auto back = make_peer( "closed peer dialing again" );
     back->hello().node_id = dialed->node_id();
+    back->hello().key = dialed->key();
     connect_active( *back );
     require_kept( *back );
   } );
@@ -8997,10 +9107,12 @@ BOOST_AUTO_TEST_CASE( connected_node_address_not_redialed_test )
       BOOST_TEST_CONTEXT( ( id < node_id ? "lower" : "higher" ) << " id than the node's" )
       {
         const bool peer_rejects = id < node_id;
+        const fc::ecc::private_key node_x_key = fc::ecc::private_key::generate();
         const auto other_address = [&]( const std::string& name, bool rejects )
         {
           auto peer = make_peer( name );
           peer->hello().node_id = id;
+          peer->hello().key = node_x_key;
           if( rejects )
             peer->on( hello_message_type, []( test_peer& self, const message& )
             {
@@ -9012,6 +9124,7 @@ BOOST_AUTO_TEST_CASE( connected_node_address_not_redialed_test )
         };
         auto connected = make_peer( "node X" );
         connected->hello().node_id = id;
+        connected->hello().key = node_x_key;
         connect_active( *connected );
 
         auto alias = other_address( "node X at its other address", peer_rejects );
