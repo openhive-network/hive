@@ -428,14 +428,19 @@ namespace chain {
         * in the state with the pending transactions differ from the one of the head block
         */
       bool is_witness_updated_by_pending_transactions( const account_name_type& owner ) const;
-      using transaction_release_callback = std::function< void( const std::shared_ptr<full_transaction_type>& ) >;
-      /// Sets what release_held_transactions() hands each released transaction to, oldest first, on the writer thread;
+      /// Called with each transaction that leaves _held_tx: @p released for one release_held_transactions() released,
+      /// not for one that left pending unreleased (report_unreleased_held_transactions(), clear_pending())
+      using transaction_release_callback = std::function< void( const std::shared_ptr<full_transaction_type>&, bool released ) >;
+      /// Sets what each transaction that leaves _held_tx is handed to, in the order they leave it, on the writer thread;
       /// it must not block.  Without one, released transactions are only counted as relayed.  Thread safe
       void set_transaction_release_callback( transaction_release_callback release );
       /// Releases held transactions from the first @p releasable of _held_tx while the relayed pending ahead of each
       /// holds no more than get_relay_limit(), and the ones released since the head block became the highest one
       /// seen hold less than held_release_pace() of _held_release_pace_percent; returns how many it released
       size_t release_held_transactions( size_t releasable );
+      /// Hands the transactions of @p previously_held that _held_tx no longer has to the release callback as not
+      /// released, oldest first: _held_tx must keep the rest of them in their order, as a reapply of pending leaves it
+      void report_unreleased_held_transactions( const std::deque<std::shared_ptr<full_transaction_type>>& previously_held );
       void _push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction );
 
       void pop_block();
@@ -849,7 +854,7 @@ namespace chain {
 
     private:
       struct irreversible_block_data_type *last_irreversible_object = nullptr;
-      // set by set_transaction_release_callback() on any thread, called by release_held_transactions() on the writer thread
+      // set by set_transaction_release_callback() on any thread, called on the writer thread as transactions leave _held_tx
       std::mutex                                               _transaction_release_mutex;
       transaction_release_callback                             _transaction_release;
       // read without the state lock, e.g. by p2p and block_api through single_block_storage::head_block()

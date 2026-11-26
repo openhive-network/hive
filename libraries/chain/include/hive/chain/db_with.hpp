@@ -243,6 +243,7 @@ struct pending_transactions_restorer
         ( "x", _held_transactions.end() - next_held )( "n", _held_transactions.size() )( "tx", ( *next_held )->get_transaction_id() ) );
       assert( false && "held transactions out of their order in pending" );
     }
+    _db.report_unreleased_held_transactions( _held_transactions );
     const size_t released_txs = _db.release_held_transactions( validated_held_txs );
 
     _block_ctrl.on_end_of_processing( expired_txs, failed_txs, applied_txs, postponed_txs, dropped_txs, _db._pending_tx_size, _db.get_last_irreversible_block_num() );

@@ -1862,9 +1862,10 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
       ("rc-flood-relay-percent", bpo::value<uint16_t>()->default_value( 75 ), "Percentage of the RC flood level (rc-flood-level + 1 full blocks of pending) beyond which the pending this node relayed "
-       "keeps a transaction received from a p2p peer in pending without relaying it to other peers yet, unless it is a privileged witness transaction. Such held transactions are relayed, "
-       "oldest first, as blocks bring the relayed pending back under that level, unless they leave pending first. 1-65535. Default 75; from 100 up a transaction not relayed has paid the "
-       "flood surcharge.")
+       "keeps a transaction received from a p2p peer in pending without relaying it to other peers yet, unless it is a privileged witness transaction; while any are held, every newer "
+       "transaction from a p2p peer that is not privileged is held behind them. Held transactions are relayed oldest first, each time a block makes pending reapply, while the relayed "
+       "pending is within that level and up to half a maximum block size of them for each new head block, unless they leave pending first. 1-65535. Default 75; from 100 up a transaction "
+       "not relayed has paid the flood surcharge.")
       ("rc-flood-surcharge", bpo::value<uint16_t>()->default_value( HIVE_100_PERCENT ), "Multiplication factor for temporary extra RC cost charged for each block above flood level before transaction is allowed to enter and remain in pending. 0-10000. Default 10000 (100%).")
 #ifdef USE_ALTERNATE_CHAIN_ID
       ("comment-archive", bpo::value<string>()->default_value("ROCKSDB"), "Type of comment archive to use: NONE means comments won't be archived, MEMORY keeps archived comments in memory, ROCKSDB stores them in RocksDB. Default: ROCKSDB")

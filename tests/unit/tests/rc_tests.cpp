@@ -1925,7 +1925,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_as_relayed_pending_drains )
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     db->_flood_relay_percent = 50;
     std::vector< full_transaction_ptr > released_since;
-    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx ) { released_since.push_back( tx ); } );
+    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released ) { if( released ) released_since.push_back( tx ); } );
     const auto take_released = [&]() { return std::exchange( released_since, {} ); };
     BOOST_SCOPE_EXIT( this_, flood_relay_percent )
     {
@@ -2042,7 +2042,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
 {
   try
   {
-    BOOST_TEST_MESSAGE( "Testing that held transactions a reapply postpones or drops are not released, and the ones it validates are" );
+    BOOST_TEST_MESSAGE( "Testing that held transactions a reapply postpones are not released, the ones it drops are reported unreleased, and the ones it validates are released" );
 
     // a witness's transactions are privileged only once a schedule update elected it
     for( uint32_t i = 0; i < 2 * HIVE_MAX_WITNESSES && db->get_witness( HIVE_INIT_MINER_NAME ).schedule != witness_object::elected; ++i )
@@ -2060,7 +2060,12 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     // held_transactions_released_at_the_pace_oldest_first
     db->_held_release_pace_percent = 10'000;
     std::vector< full_transaction_ptr > released_since;
-    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx ) { released_since.push_back( tx ); } );
+    std::vector< full_transaction_ptr > dropped_since;
+    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released )
+    {
+      ( released ? released_since : dropped_since ).push_back( tx );
+    } );
+    const auto take_dropped = [&]() { return std::exchange( dropped_since, {} ); };
     const auto take_released = [&]() { return std::exchange( released_since, {} ); };
     BOOST_SCOPE_EXIT( this_, flood_relay_percent, max_mempool_size, execution_limit, held_release_pace_percent )
     {
@@ -2162,6 +2167,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     BOOST_CHECK_EQUAL( db->_pending_tx_relayed_size, relayed_size );
     check_relayed_pending();
     BOOST_CHECK( take_released().empty() );
+    BOOST_CHECK( take_dropped().empty() );
 
     BOOST_TEST_MESSAGE( "--- this node produces a block, and the reapply after it postpones everything: nothing is released, however high the limit" );
     db->_pending_tx_execution_limit = fc::microseconds( 0 );
@@ -2174,16 +2180,20 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     BOOST_CHECK( take_released().empty() );
     // kept unchecked, the ones in the block and the expired one too
     BOOST_CHECK( held_now() == held );
+    BOOST_CHECK( take_dropped().empty() );
     BOOST_CHECK( in_pending( privileged ) || in_block( privileged ) );
     check_relayed_pending();
 
-    BOOST_TEST_MESSAGE( "--- a reapply that validates them drops the held ones in the block and the expired one, and releases the rest, oldest first" );
+    BOOST_TEST_MESSAGE( "--- a reapply that validates them drops the held ones in the block and the expired one, reporting them unreleased, and releases the rest, oldest first" );
     db->_pending_tx_execution_limit = execution_limit;
     reapply();
-    std::vector< full_transaction_ptr > still_held;
+    std::vector< full_transaction_ptr > still_held, left_unreleased;
     std::copy_if( held.begin(), held.end(), std::back_inserter( still_held ), [&]( const full_transaction_ptr& tx ) { return !in_block( tx ) && tx != expiring; } );
+    std::copy_if( held.begin(), held.end(), std::back_inserter( left_unreleased ), [&]( const full_transaction_ptr& tx ) { return in_block( tx ) || tx == expiring; } );
     BOOST_REQUIRE( !still_held.empty() );
+    BOOST_REQUIRE_GT( left_unreleased.size(), 1u );
     BOOST_CHECK( take_released() == still_held );
+    BOOST_CHECK( take_dropped() == left_unreleased );
     BOOST_CHECK( db->_held_tx.empty() );
     BOOST_CHECK( !in_pending( expiring ) );
     BOOST_CHECK( in_block( privileged ) || db->_pending_tx.front() == privileged );
@@ -2204,6 +2214,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     BOOST_CHECK( !in_pending( held_again[ 3 ] ) );
     check_relayed_pending();
     BOOST_CHECK( take_released().empty() );
+    BOOST_CHECK( take_dropped() == std::vector< full_transaction_ptr >( held_again.begin() + 2, held_again.end() ) );
 
     BOOST_TEST_MESSAGE( "--- once validated, the held ones left are released" );
     db->_pending_tx_execution_limit = execution_limit;
@@ -2213,6 +2224,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     BOOST_CHECK( take_released() == std::vector< full_transaction_ptr >( held_again.begin(), held_again.begin() + 2 ) );
     BOOST_CHECK( db->_held_tx.empty() );
     check_relayed_pending();
+    BOOST_CHECK( take_dropped().empty() );
   }
   FC_LOG_AND_RETHROW()
 }
@@ -2233,7 +2245,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_at_the_pace_oldest_first )
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     db->_flood_relay_percent = 100;
     std::vector< full_transaction_ptr > released_since;
-    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx ) { released_since.push_back( tx ); } );
+    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released ) { if( released ) released_since.push_back( tx ); } );
     const auto take_released = [&]() { return std::exchange( released_since, {} ); };
     BOOST_SCOPE_EXIT( this_, flood_relay_percent )
     {

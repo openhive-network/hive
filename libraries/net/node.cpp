@@ -608,8 +608,13 @@ namespace graphene { namespace net {
       };
       /// filled by the delegate's validation callbacks on the chain's writer thread, applied on our thread
       std::shared_ptr<completion_queue<transaction_completion>> _transaction_completions;
-      /// filled through the delegate's transaction_release_callback, advertised on our thread
-      std::shared_ptr<completion_queue<std::shared_ptr<full_transaction_type>>> _released_transactions;
+      struct held_transaction_outcome
+      {
+        std::shared_ptr<full_transaction_type> full_transaction;
+        bool released = false;
+      };
+      /// filled through the delegate's transaction_release_callback, advertised (or their holds ended) on our thread
+      std::shared_ptr<completion_queue<held_transaction_outcome>> _released_transactions;
       using handed_over_item = std::variant<std::shared_ptr<full_block_type>, std::shared_ptr<full_transaction_type>>;
       /// filled by node::broadcast_without_waiting() on the client's threads, broadcast on our thread in the order handed over
       std::shared_ptr<completion_queue<handed_over_item>> _handed_over_items;
@@ -1152,7 +1157,7 @@ namespace graphene { namespace net {
             apply_transaction_completions();
         }, "apply_transaction_completions");
       });
-      _released_transactions = std::make_shared<completion_queue<std::shared_ptr<full_transaction_type>>>([this]() {
+      _released_transactions = std::make_shared<completion_queue<held_transaction_outcome>>([this]() {
         _thread->async([this, released = _released_transactions]() {
           if (!released->is_closed())
             advertise_released_transactions();
@@ -5154,7 +5159,13 @@ namespace graphene { namespace net {
         if (item_ids_inventory_message_received.item_type == graphene::net::trx_message_type)
         {
           if (_transaction_message_cache.contains_item(item_hash))
+          {
+            // one we hold is advertised only once released, however much later: by then this peer must count as
+            // having it, as the ones that advertised it before we validated it do (transaction_inventory::mark_received())
+            if (originating_peer->transaction_inventory_slot)
+              _transaction_inventory.mark_peer_has(*originating_peer->transaction_inventory_slot, item_hash);
             continue;
+          }
         }
         else if (item_ids_inventory_message_received.item_type == graphene::net::block_message_type)
         {
@@ -7349,9 +7360,10 @@ namespace graphene { namespace net {
       {
         // the client keeps it but it is not to spread any further: cached, so no other advertiser is asked for it
         // again, but not added to the inventory we advertise.  Its record is held, so that when the client releases
-        // it, however much later, it still says who advertised it to us
+        // it, however much later, it still says who advertised it to us; until then, or until the client reports it
+        // dropped (advertise_released_transactions())
         _transaction_message_cache.cache_message(completion.full_transaction, propagation_data);
-        _transaction_inventory.hold(completion.message_hash, completion.full_transaction->get_runtime_expiration());
+        _transaction_inventory.hold(completion.message_hash, completion.full_transaction->get_runtime_expiration(), fc::time_point::now());
         _statistics.record_not_relayed();
         return;
       }
@@ -8392,8 +8404,8 @@ namespace graphene { namespace net {
       if (del)
       {
         _delegate.reset(new statistics_gathering_node_delegate_wrapper(del));
-        _delegate->set_transaction_release_callback([released = _released_transactions](const std::shared_ptr<full_transaction_type>& full_transaction) {
-          released->push(full_transaction);
+        _delegate->set_transaction_release_callback([outcomes = _released_transactions](const std::shared_ptr<full_transaction_type>& full_transaction, bool released) {
+          outcomes->push(held_transaction_outcome{full_transaction, released});
         });
       }
     }
@@ -8905,7 +8917,7 @@ namespace graphene { namespace net {
             ("block_size", _new_block_inventory.size() )("transaction_size", _new_transaction_inventory.size() ) );
       ilog( "node._block_message_cache size: ${size}", ("size", _block_message_cache.size() ) );
       ilog( "node._transaction_message_cache size: ${size}", ("size", _transaction_message_cache.size() ) );
-      ilog( "node._transaction_inventory size: ${size}", ("size", _transaction_inventory.size() ) );
+      ilog( "node._transaction_inventory size: ${size}, ${held} held", ("size", _transaction_inventory.size() )("held", _transaction_inventory.held_count() ) );
       for( const peer_connection_ptr& peer : _active_connections )
       {
         ilog( "  peer ${endpoint}", ("endpoint", peer->get_remote_endpoint() ) );
@@ -9262,24 +9274,33 @@ namespace graphene { namespace net {
     // queue the transactions the client held when they were validated (apply_transaction_completion()) and has released
     // since for advertisement, as broadcast() does.  They were cached then, so peers that advertised them are not asked
     // for them again; the cache is refreshed so it still has them when peers ask us for them.  Their inventory records
-    // were held since then, and are kept a window from now, so they are not advertised back to those peers
+    // were held since then, and are kept a window from now, so they are not advertised back to those peers.  The holds
+    // of the ones the client dropped instead end without keeping their records any longer
     void node_impl::advertise_released_transactions()
     {
       VERIFY_CORRECT_THREAD();
-      const std::deque<std::shared_ptr<full_transaction_type>> released = _released_transactions->take_all();
-      if (released.empty())
-        return;
+      const std::deque<held_transaction_outcome> outcomes = _released_transactions->take_all();
       const fc::time_point now = fc::time_point::now();
       const message_propagation_data propagation_data{now, now, _node_id};
-      for (const std::shared_ptr<full_transaction_type>& full_transaction : released)
+      size_t released = 0;
+      for (const held_transaction_outcome& outcome : outcomes)
       {
+        const std::shared_ptr<full_transaction_type>& full_transaction = outcome.full_transaction;
+        if (!outcome.released)
+        {
+          _transaction_inventory.cancel_hold(full_transaction->get_legacy_transaction_message_hash());
+          continue;
+        }
+        ++released;
         _transaction_inventory.end_hold(full_transaction->get_legacy_transaction_message_hash(), now);
         if (!can_be_relayed(*full_transaction))
           continue;
         _transaction_message_cache.refresh_message(full_transaction, propagation_data);
         _new_transaction_inventory.push_back(full_transaction);
       }
-      _statistics.record_released(released.size());
+      if (released == 0)
+        return;
+      _statistics.record_released(released);
       trigger_advertise_inventory_loop();
     }
 
@@ -10417,19 +10438,44 @@ namespace graphene { namespace net {
       }
   }
 
-  void transaction_inventory::hold(const item_hash_t& item, fc::time_point_sec until)
+  void transaction_inventory::hold(const item_hash_t& item, fc::time_point_sec expiration, fc::time_point_sec now)
   {
-    if (const record* item_record = find(item))
-      item_record->held_until = std::max(item_record->held_until, until);
+    const record* item_record = find(item);
+    if (!item_record)
+      return;
+    const fc::time_point_sec until = std::min(expiration, now + GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC);
+    if (item_record->held_until == fc::time_point_sec() && until != fc::time_point_sec())
+      ++_held_count;
+    item_record->held_until = std::max(item_record->held_until, until);
   }
 
   void transaction_inventory::end_hold(const item_hash_t& item, fc::time_point_sec now)
   {
     if (const record* item_record = find(item))
     {
-      item_record->held_until = fc::time_point_sec();
+      cancel_hold(*item_record);
       record_time(*item_record, now);
     }
+  }
+
+  void transaction_inventory::cancel_hold(const item_hash_t& item)
+  {
+    if (const record* item_record = find(item))
+      cancel_hold(*item_record);
+  }
+
+  void transaction_inventory::cancel_hold(const record& item_record)
+  {
+    if (item_record.held_until != fc::time_point_sec())
+      --_held_count;
+    item_record.held_until = fc::time_point_sec();
+  }
+
+  void transaction_inventory::mark_peer_has(slot_type slot, const item_hash_t& item)
+  {
+    if (const record* item_record = find(item))
+      if (!item_record->advertised_to_us(slot))
+        set_bit(*item_record, slot, record::advertised_to_peer_kind);
   }
 
   void transaction_inventory::expire(fc::time_point_sec oldest_to_keep)
@@ -10449,6 +10495,7 @@ namespace graphene { namespace net {
       for (size_t word = 0; word < expiring.bits.size(); ++word)
         for (uint64_t remaining = expiring.bits[word]; remaining != 0; remaining &= remaining - 1)
           --_slots[64 * (word / record::kinds) + boost::core::countr_zero(remaining)].counts[word % record::kinds];
+      cancel_hold(expiring);
       by_time.pop_front();
     }
   }

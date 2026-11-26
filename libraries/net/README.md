@@ -220,8 +220,14 @@ from it still gets blocks filled to half, and once the inflow stops a backlog of
 it has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
 of the reapply) are never released, and neither is one the reapply postponed (out of sync, or past the pending
 execution limit) until a later reapply validates it. While a transaction is held, the node keeps its inventory record
-past the inventory window (`transaction_inventory::hold()`, until the transaction expires at the latest), so on
-release it is not advertised back to the peers that advertised it to us.
+past the inventory window (`transaction_inventory::hold()`), so on release it is not advertised back to the peers that
+advertised it to us, before or after it was validated (a peer advertising one we already have is marked as having it,
+`transaction_inventory::mark_peer_has()`). The client also hands the node each held transaction that left pending
+unreleased (`transaction_release_callback` with `released` false, after the reapply that dropped it), and the node
+ends its hold (`transaction_inventory::cancel_hold()`): its record then expires with the inventory window, so the held
+records follow the held transactions rather than the intake. A hold ends at the latest when the transaction expires or
+`GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC` (600) after it began, whichever is earlier; one released later than that may be
+advertised back to the peers that advertised it to us.
 
 The fetch gate is an optional backstop behind that, off by default (`p2p-transaction-fetch-gate-threshold` unset or
 0; the statistics report then gives `transaction_fetch_gate.threshold_bytes` and `gated_us` 0). With it off, what
