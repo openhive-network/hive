@@ -82,6 +82,7 @@
 #include <hive/plugins/account_history_rocksdb/account_history_rocksdb_objects_multiindex.hpp>
 #include <hive/plugins/witness/block_producer.hpp>
 
+#include <hive/utilities/signal.hpp>
 #include <hive/utilities/tempdir.hpp>
 #include <hive/utilities/database_configuration.hpp>
 
@@ -1442,7 +1443,7 @@ BOOST_AUTO_TEST_CASE( failed_approved_fork_switch_from_last_irreversible_block_r
 }
 
 /// A longer branch that leaves the chain below the last irreversible block is not switched to: nothing is popped,
-/// the branch is removed from the fork database and the block that completed it is reported as ignored, not as
+/// the branch is removed from the fork database and the block that completed it is reported as refused, not as
 /// an error.
 BOOST_AUTO_TEST_CASE( fork_switch_below_last_irreversible_block_is_refused )
 {
@@ -1462,6 +1463,7 @@ BOOST_AUTO_TEST_CASE( fork_switch_below_last_irreversible_block_is_refused )
       BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl, 0 ) );
       BOOST_CHECK( !switched );
       BOOST_CHECK( block_ctrl.ignored() );
+      BOOST_CHECK( block_ctrl.refused() );
       BOOST_CHECK( !block_ctrl.forked() );
 
       before.check_same( db1, fixture1.get_block_reader() );
@@ -1571,6 +1573,538 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_keeps_block_made_irreversible_during_sw
     BOOST_CHECK_EQUAL( fixture2.get_block_reader().head_block_id(), good_block->get_block_id() );
     BOOST_CHECK( !fixture2.get_block_reader().is_known_block( bad_block->get_block_id() ) );
     fixture2.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+namespace
+{
+  /// A copy of @p block, the same but for its producer signature
+  std::shared_ptr<full_block_type> with_signature( const std::shared_ptr<full_block_type>& block, const signature_type& signature )
+  {
+    signed_block copy = block->get_block();
+    copy.witness_signature = signature;
+    return full_block_type::create_from_signed_block( copy );
+  }
+
+  /// A copy of @p block signed with a key no witness has
+  std::shared_ptr<full_block_type> with_foreign_signature( const std::shared_ptr<full_block_type>& block )
+  {
+    return with_signature( block, fc::ecc::private_key::generate().sign_compact( fc::sha256::hash( std::string( "another block" ) ) ) );
+  }
+
+  /// An empty block on @p previous by @p witness at @p timestamp, signed with @p key
+  std::shared_ptr<full_block_type> signed_block_on( const block_id_type& previous, const std::string& witness,
+                                                    fc::time_point_sec timestamp, const fc::ecc::private_key& key )
+  {
+    block_header header;
+    header.previous = previous;
+    header.witness = witness;
+    header.timestamp = timestamp;
+    return full_block_type::create_from_block_header_and_transactions( header, {}, &key );
+  }
+
+  /// A block control that records whether the pending transactions were applied again after its block
+  template< typename BASE >
+  class recording_block_flow_control final : public BASE
+  {
+  public:
+    using BASE::BASE;
+
+    virtual void on_end_of_processing( uint32_t _exp_txs, uint32_t _fail_txs, uint32_t _ok_txs, uint32_t _post_txs,
+                                       uint32_t _drop_txs, size_t _mempool_size, uint32_t _lib ) const override
+    {
+      pending_reapplied = true;
+      BASE::on_end_of_processing( _exp_txs, _fail_txs, _ok_txs, _post_txs, _drop_txs, _mempool_size, _lib );
+    }
+
+    mutable bool pending_reapplied = false;
+  };
+  using recording_p2p_block_flow_control = recording_block_flow_control< p2p_block_flow_control >;
+
+  /// Counts the blocks whose push the database announced as finished (what the witness plugin fast-confirms)
+  class finished_pushes
+  {
+  public:
+    finished_pushes( database& db, hive::plugins::chain::chain_plugin& chain )
+    {
+      _connection = db.add_finish_push_block_handler( [this]( const block_notification& ) { ++count; }, chain, 0 );
+    }
+    ~finished_pushes() { hive::utilities::disconnect_signal( _connection ); }
+
+    uint32_t count = 0;
+
+  private:
+    database::signal_connection_ptr _connection;
+  };
+
+  /// Pushes to @p chain the blocks of @p from up to block @p last
+  void copy_chain( hived_fixture& from, hive::plugins::chain::chain_plugin& chain, database& db, uint32_t last )
+  {
+    for( uint32_t block_num = db.head_block_num() + 1; block_num <= last; ++block_num )
+    {
+      PUSH_BLOCK( chain, from.get_block_reader().get_block_by_number( block_num ) );
+      // the fixture applies the hardforks after block 1, the copy gets them there too
+      if( block_num == 1 )
+        db.set_hardfork( 26 );
+    }
+    BOOST_REQUIRE_EQUAL( db.head_block_num(), last );
+  }
+
+  /// The blocks a chain plugin released after their producer signature was checked
+  struct released_blocks
+  {
+    released_blocks( hive::plugins::chain::chain_plugin& chain ) : _chain( chain )
+    {
+      _chain.set_block_release_callback( [this]( const std::shared_ptr<full_block_type>& block ) { ids.push_back( block->get_block_id() ); } );
+    }
+    ~released_blocks() { _chain.set_block_release_callback( {} ); }
+
+    std::vector< block_id_type > ids;
+
+  private:
+    hive::plugins::chain::chain_plugin& _chain;
+  };
+}
+
+/// A block from p2p on the head whose producer signature doesn't match the key the witness it names has (signed with
+/// another key, by a name no witness has, or not at all) is refused without an exception: not stored, no
+/// notification of a finished push, the pending transactions not applied again. In sync mode such a block fails as
+/// any invalid block. The genuine block of that height then applies. Without the signature check
+/// (skip_witness_signature) nothing is refused.
+BOOST_AUTO_TEST_CASE( block_on_head_with_mismatched_signature_is_refused )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    fixture1.generate_blocks( 7 );
+    const uint32_t genuine_num = db1.head_block_num() - 1;
+    const auto genuine = fixture1.get_block_reader().get_block_by_number( genuine_num );
+    const auto next = fixture1.get_block_reader().get_block_by_number( genuine_num + 1 );
+
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, genuine_num - 1 );
+    const chain_position before( db2, fixture2.get_block_reader() );
+    // a pending transaction, which a push that changes the state takes out and applies again
+    fixture2.account_create( "alice", fixture2.init_account_pub_key );
+    finished_pushes finished( db2, chain_plugin2 );
+
+    signed_block unknown_producer = genuine->get_block();
+    unknown_producer.witness = "nobody";
+    const std::vector< std::shared_ptr<full_block_type> > mismatched = {
+      with_foreign_signature( genuine ),
+      full_block_type::create_from_block_header_and_transactions( unknown_producer, {}, &fixture2.init_account_priv_key ),
+      with_signature( genuine, signature_type() ) };
+    for( const auto& block : mismatched )
+    {
+      BOOST_REQUIRE( block->get_block_id() != genuine->get_block_id() );
+      recording_p2p_block_flow_control block_ctrl( block, database::skip_nothing );
+      bool switched = true;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin2.push_block( block_ctrl ) );
+      BOOST_CHECK( !switched );
+      BOOST_CHECK( block_ctrl.refused() );
+      BOOST_CHECK( !block_ctrl.kept_unchecked() );
+      BOOST_CHECK( !block_ctrl.pending_reapplied );
+      BOOST_CHECK( !fixture2.get_block_reader().is_known_block( block->get_block_id() ) );
+      before.check_same( db2, fixture2.get_block_reader() );
+    }
+    BOOST_CHECK_EQUAL( finished.count, 0u );
+
+    {
+      recording_block_flow_control< sync_block_flow_control > block_ctrl( mismatched.front(), database::skip_nothing );
+      BOOST_CHECK_THROW( chain_plugin2.push_block( block_ctrl ), fc::exception );
+      BOOST_CHECK( !block_ctrl.refused() );
+      BOOST_CHECK( !fixture2.get_block_reader().is_known_block( mismatched.front()->get_block_id() ) );
+      before.check_same( db2, fixture2.get_block_reader() );
+    }
+
+    {
+      recording_p2p_block_flow_control block_ctrl( genuine, database::skip_nothing );
+      BOOST_CHECK_NO_THROW( chain_plugin2.push_block( block_ctrl ) );
+      BOOST_CHECK( !block_ctrl.refused() );
+      BOOST_CHECK( block_ctrl.pending_reapplied );
+      BOOST_CHECK( db2.head_block_id() == genuine->get_block_id() );
+      BOOST_CHECK_EQUAL( finished.count, 1u );
+    }
+
+    {
+      const auto foreign_next = with_foreign_signature( next );
+      p2p_block_flow_control block_ctrl( foreign_next, database::skip_nothing );
+      BOOST_CHECK_NO_THROW( chain_plugin2.push_block( block_ctrl, database::skip_witness_signature ) );
+      BOOST_CHECK( !block_ctrl.refused() );
+      BOOST_CHECK( db2.head_block_id() == foreign_next->get_block_id() );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A block that didn't link when it came, linked by the block pushed after it, is checked against the state once
+/// its parent is applied: one whose producer signature doesn't match is removed with the blocks built on it, without
+/// an exception, and the pushed block applies as any other.
+BOOST_AUTO_TEST_CASE( linked_block_with_mismatched_signature_is_removed )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    fixture1.generate_blocks( 7 );
+    const uint32_t common_num = db1.head_block_num() - 2;
+    const auto parent = fixture1.get_block_reader().get_block_by_number( common_num + 1 );
+    const auto genuine_child = fixture1.get_block_reader().get_block_by_number( common_num + 2 );
+
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, common_num );
+
+    const auto bad_child = with_foreign_signature( genuine_child );
+    const auto grandchild = signed_block_on( bad_child->get_block_id(), genuine_child->get_block_header().witness,
+      genuine_child->get_block_header().timestamp + HIVE_BLOCK_INTERVAL, fixture2.init_account_priv_key );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, grandchild ), unlinkable_block_exception );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, bad_child ), unlinkable_block_exception );
+    BOOST_REQUIRE( fixture2.get_block_reader().is_known_block( bad_child->get_block_id() ) );
+
+    recording_p2p_block_flow_control block_ctrl( parent, database::skip_nothing );
+    BOOST_CHECK_NO_THROW( chain_plugin2.push_block( block_ctrl ) );
+    BOOST_CHECK( !block_ctrl.refused() );
+    BOOST_CHECK( !block_ctrl.ignored() );
+    BOOST_CHECK( db2.head_block_id() == parent->get_block_id() );
+    BOOST_CHECK( fixture2.get_block_reader().head_block_id() == parent->get_block_id() );
+    BOOST_CHECK( !fixture2.get_block_reader().is_known_block( bad_child->get_block_id() ) );
+    BOOST_CHECK( !fixture2.get_block_reader().is_known_block( grandchild->get_block_id() ) );
+    fixture2.validate_database();
+
+    PUSH_BLOCK( chain_plugin2, genuine_child );
+    BOOST_CHECK( db2.head_block_id() == genuine_child->get_block_id() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A block on another branch counts and is relayed as before when signed with the key a witness of the schedule has
+/// now; otherwise (a witness out of the schedule with its own key, another key, a name no witness has) it is kept
+/// unchecked: stored and served, without a notification of a finished push or the pending transactions applied
+/// again. At most MAX_UNCHECKED_BLOCKS_PER_HEIGHT of them are kept at one height, among the blocks that link and the
+/// ones that don't alike; the others are dropped without an exception, and may come again.
+BOOST_AUTO_TEST_CASE( fork_blocks_kept_unchecked_unless_signed_by_scheduled_witness )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const fc::ecc::private_key alice_key = fixture1.generate_private_key( "alice" );
+    fixture1.generate_blocks( 63 );
+    fixture1.account_create( "alice", alice_key.get_public_key() );
+    fixture1.witness_create( "alice", alice_key, "url", alice_key.get_public_key(), HIVE_MIN_PRODUCER_REWARD );
+    fixture1.generate_block();
+    fixture1.generate_block();
+    BOOST_REQUIRE( db1.find_witness( "alice" ) != nullptr );
+
+    const auto head = fixture1.get_block_reader().head_block();
+    const block_id_type fork_parent = head->get_block_header().previous;
+    const fc::time_point_sec fork_time = head->get_block_header().timestamp;
+    const witness_schedule_object& wso = db1.get_witness_schedule_object();
+    const std::string scheduled = wso.current_shuffled_witnesses[ 0 ];
+    for( const witness_schedule_object* schedule : { &wso, &db1.get_future_witness_schedule_object() } )
+      for( uint32_t i = 0; i < schedule->num_scheduled_witnesses; ++i )
+        BOOST_REQUIRE( schedule->current_shuffled_witnesses[ i ] != "alice" );
+
+    // a pending transaction, which a push that changes the state takes out and applies again
+    fixture1.account_create( "bob", fixture1.init_account_pub_key );
+    finished_pushes finished( db1, chain_plugin1 );
+
+    const auto checked = signed_block_on( fork_parent, scheduled, fork_time, fixture1.init_account_priv_key );
+    {
+      existing_block_flow_control block_ctrl( checked );
+      BOOST_CHECK( !chain_plugin1.push_block( block_ctrl ) );
+      BOOST_CHECK( block_ctrl.ignored() );
+      BOOST_CHECK( !block_ctrl.kept_unchecked() );
+      BOOST_CHECK( fixture1.get_block_reader().is_known_block( checked->get_block_id() ) );
+      BOOST_CHECK( !chain_plugin1.is_unchecked_block( checked->get_block_id() ) );
+    }
+    BOOST_CHECK_EQUAL( finished.count, 1u );
+
+    const std::vector< std::shared_ptr<full_block_type> > unchecked = {
+      signed_block_on( fork_parent, "alice", fork_time, alice_key ),
+      signed_block_on( fork_parent, scheduled, fork_time, alice_key ),
+      signed_block_on( fork_parent, "nobody", fork_time, fixture1.init_account_priv_key ) };
+    for( const auto& block : unchecked )
+    {
+      recording_block_flow_control< existing_block_flow_control > block_ctrl( block );
+      BOOST_CHECK_NO_THROW( BOOST_CHECK( !chain_plugin1.push_block( block_ctrl ) ) );
+      BOOST_CHECK( block_ctrl.kept_unchecked() );
+      BOOST_CHECK( !block_ctrl.refused() );
+      BOOST_CHECK( !block_ctrl.pending_reapplied );
+      BOOST_CHECK( chain_plugin1.is_unchecked_block( block->get_block_id() ) );
+      const auto served = fixture1.get_block_reader().fetch_block_by_id( block->get_block_id() );
+      BOOST_CHECK( served && served->get_block_id() == block->get_block_id() );
+    }
+    BOOST_CHECK_EQUAL( finished.count, 1u );
+    BOOST_CHECK( db1.head_block_id() == head->get_block_id() );
+
+    // one more is kept at that height, linked, and none after it; and as many on a parent that isn't stored
+    const block_id_type missing_parent = signed_block_on( head->get_block_id(), scheduled, fork_time + HIVE_BLOCK_INTERVAL,
+                                                          alice_key )->get_block_id();
+    for( const block_id_type& parent : { fork_parent, missing_parent } )
+    {
+      uint32_t kept = parent == fork_parent ? unchecked.size() : 0;
+      std::vector< block_id_type > dropped;
+      for( uint32_t i = 0; i < 100; ++i )
+      {
+        const auto copy = signed_block_on( parent, "nobody", fork_time + i, alice_key );
+        recording_block_flow_control< existing_block_flow_control > block_ctrl( copy );
+        try
+        {
+          chain_plugin1.push_block( block_ctrl );
+        }
+        catch( const unlinkable_block_exception& )
+        {
+          BOOST_CHECK( parent == missing_parent );
+        }
+        BOOST_CHECK( !block_ctrl.pending_reapplied );
+        if( fixture1.get_block_reader().is_known_block( copy->get_block_id() ) )
+          ++kept;
+        else
+        {
+          BOOST_CHECK( block_ctrl.kept_unchecked() );
+          dropped.push_back( copy->get_block_id() );
+        }
+      }
+      BOOST_CHECK_EQUAL( kept, fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT );
+      BOOST_CHECK( !dropped.empty() );
+    }
+    BOOST_CHECK_EQUAL( finished.count, 1u );
+    BOOST_CHECK( db1.head_block_id() == head->get_block_id() );
+    fixture1.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Unchecked blocks are no votes: a branch of six of them on top of a block, naming six witnesses of the schedule,
+/// doesn't make the block irreversible, while the same branch signed with those witnesses' keys does.
+BOOST_FIXTURE_TEST_CASE( unchecked_blocks_are_no_votes, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const witness_schedule_object& wso = db->get_witness_schedule_object();
+    BOOST_REQUIRE_GE( wso.num_scheduled_witnesses, 8u );
+    std::vector< const witness_object* > scheduled_witnesses;
+    for( uint32_t i = 0; i < 8; ++i )
+      scheduled_witnesses.push_back( &db->get_witness( wso.current_shuffled_witnesses[ i ] ) );
+    const unsigned witnesses_required = 8;
+    // two of the eight approve the block, the branch on it would make it eight
+    const auto root = signed_block_on( block_id_type(), HIVE_INIT_MINER_NAME, fc::time_point_sec( 3 ), init_account_priv_key );
+    const auto voted = signed_block_on( root->get_block_id(), "nobody", fc::time_point_sec( 6 ), init_account_priv_key );
+    const std::map< account_name_type, block_id_type > fast_confirmations = {
+      { scheduled_witnesses[ 6 ]->owner, voted->get_block_id() }, { scheduled_witnesses[ 7 ]->owner, voted->get_block_id() } };
+
+    auto block_storage = block_storage_i::create_storage( LEGACY_SINGLE_FILE_BLOCK_LOG, theApp, *thread_pool );
+    for( const bool signed_by_witnesses : { false, true } )
+    {
+      const fc::ecc::private_key key = signed_by_witnesses ? init_account_priv_key : fc::ecc::private_key::generate();
+      sync_block_writer writer( *block_storage, *db, theApp );
+      std::vector< std::shared_ptr< full_block_type > > blocks = { root, voted };
+      for( uint32_t i = 0; i < 6; ++i )
+        blocks.push_back( signed_block_on( blocks.back()->get_block_id(), scheduled_witnesses[ i ]->owner,
+                                           fc::time_point_sec( 9 + 3 * i ), key ) );
+      for( const auto& block : blocks )
+      {
+        // a state head above every block keeps them all in the fork database without applying any
+        existing_block_flow_control block_ctrl( block );
+        writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), block_id_type(),
+                           database::skip_merkle_check, nullptr, nullptr );
+        BOOST_REQUIRE( block_ctrl.ignored() );
+        if( block->get_block_num() > 2 )
+          BOOST_CHECK_EQUAL( writer.is_unchecked_block( block->get_block_id() ), !signed_by_witnesses );
+      }
+
+      const auto result = writer.find_new_last_irreversible_block( scheduled_witnesses, fast_confirmations, witnesses_required, 1 );
+      if( signed_by_witnesses )
+      {
+        BOOST_REQUIRE( result );
+        BOOST_CHECK_EQUAL( result->new_last_irreversible_block_num, 2u );
+      }
+      else
+        BOOST_CHECK( !result );
+    }
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// A switch to a branch whose lower blocks are no longer in the fork database (it leaves the chain two or three
+/// blocks below the last irreversible block) is refused as one below the last irreversible block: no exception, the
+/// head, its state and the fork database head stay, what is left of the branch is removed, and the block that
+/// completed it is reported as refused. The same for a switch started by approvals. The next block applies.
+BOOST_AUTO_TEST_CASE( fork_switch_to_branch_with_removed_blocks_is_refused )
+{
+  try
+  {
+    for( const uint32_t depth : { 2u, 3u } )
+      for( const bool by_approval : { false, true } )
+        BOOST_TEST_CONTEXT( "depth " << depth << ( by_approval ? ", by approval" : ", by a block" ) )
+        {
+          SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+          hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+          const auto init_account_priv_key = fixture1.init_account_priv_key;
+          fixture1.generate_blocks( 63 );
+          BOOST_REQUIRE_EQUAL( db1.head_block_num(), 65u );
+          BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), 65u - depth );
+
+          // a branch up to the head's height, from the block @p depth below the block made irreversible next
+          std::vector< std::shared_ptr<full_block_type> > branch{
+            fixture1.get_block_reader().get_block_by_number( 65 - depth ) };
+          while( branch.back()->get_block_num() < 65 )
+          {
+            branch.push_back( empty_block_on( branch.back()->get_block_id(), "nobody" ) );
+            BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, branch.back() ) );
+          }
+          branch.erase( branch.begin() );
+          approve_block( fixture1, db1, fixture1.get_block_reader().get_block_by_number( 65 ), init_account_priv_key );
+          BOOST_REQUIRE_EQUAL( db1.get_last_irreversible_block_num(), 65u );
+          // the fork database starts at the last irreversible block now
+          BOOST_REQUIRE( !fixture1.get_block_reader().is_known_block( branch.front()->get_block_id() ) );
+          BOOST_REQUIRE( fixture1.get_block_reader().is_known_block( branch.back()->get_block_id() ) );
+
+          if( by_approval )
+          {
+            fixture1.generate_block();
+            branch.push_back( empty_block_on( branch.back()->get_block_id(), "nobody" ) );
+            BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, branch.back() ) );
+            const chain_position before( db1, fixture1.get_block_reader() );
+            BOOST_CHECK_NO_THROW( approve_block( fixture1, db1, branch.back(), init_account_priv_key ) );
+            before.check_same( db1, fixture1.get_block_reader() );
+          }
+          else
+          {
+            const chain_position before( db1, fixture1.get_block_reader() );
+            branch.push_back( empty_block_on( branch.back()->get_block_id(), "nobody" ) );
+            existing_block_flow_control block_ctrl( branch.back() );
+            bool switched = true;
+            BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl ) );
+            BOOST_CHECK( !switched );
+            BOOST_CHECK( block_ctrl.refused() );
+            BOOST_CHECK( !block_ctrl.forked() );
+            before.check_same( db1, fixture1.get_block_reader() );
+          }
+          for( const auto& block : branch )
+            BOOST_CHECK( !fixture1.get_block_reader().is_known_block( block->get_block_id() ) );
+          fixture1.validate_database();
+
+          const uint32_t head = db1.head_block_num();
+          fixture1.generate_block();
+          BOOST_CHECK_EQUAL( db1.head_block_num(), head + 1 );
+        }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Two branches, a witness changing its signing key on one only and producing a block with the new key there: a
+/// node on either branch keeps the other one's block of that witness unchecked (on the branch without the change, the
+/// block signed with the new key; on the one with it, the block signed with the old key), and the other blocks as
+/// before. When the other branch gets longer, the node switches to it; the unchecked block is checked as it is
+/// applied, and handed over to be relayed (the pushed block is relayed by whoever pushed it). The node ends on the
+/// longer branch. When the switch fails after the unchecked block was applied and the node goes back to its branch,
+/// the block is not handed over.
+BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
+{
+  try
+  {
+    enum class outcome { branch_with_change_wins, branch_without_change_wins, switch_fails };
+    for( const outcome expected : { outcome::branch_with_change_wins, outcome::branch_without_change_wins, outcome::switch_fails } )
+      BOOST_TEST_CONTEXT( "outcome " << static_cast< int >( expected ) )
+      {
+        SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+        auto common_logging_config = fixture1.get_logging_config();
+        hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+        const auto init_key = fixture1.init_account_priv_key;
+        fixture1.generate_blocks( 63 );
+        fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+        SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+        copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+        released_blocks released1( chain_plugin1 );
+        released_blocks released2( chain_plugin2 );
+
+        // the witness of the third slot from now changes its key on db2's branch, in the block of the second slot
+        const account_name_type changing = db2.get_scheduled_witness( 3 );
+        BOOST_REQUIRE( changing != db2.get_scheduled_witness( 2 ) );
+        const fc::ecc::private_key new_key = fixture2.generate_private_key( "new signing key" );
+        witness_update_operation key_change;
+        key_change.owner = changing;
+        key_change.url = "url";
+        key_change.block_signing_key = new_key.get_public_key();
+        key_change.fee = asset( 0, HIVE_SYMBOL );
+        fixture2.push_transaction( key_change, init_key );
+
+        const uint32_t without_change_length = expected == outcome::branch_without_change_wins ? 4 : 3;
+        const uint32_t with_change_length = expected == outcome::branch_with_change_wins ? 4 : expected == outcome::switch_fails ? 2 : 3;
+        // db1's branch: a block every slot, the third by the changing witness with its old key
+        std::vector< std::shared_ptr<full_block_type> > without_change;
+        for( uint32_t i = 0; i < without_change_length; ++i )
+        {
+          fixture1.generate_block();
+          without_change.push_back( fixture1.get_block_reader().head_block() );
+        }
+        BOOST_REQUIRE( without_change[ 2 ]->get_block_header().witness == changing );
+        // db2's branch: the slot before the first missed, then the changing witness with its new key
+        witness::block_producer block_producer2( chain_plugin2 );
+        std::vector< std::shared_ptr<full_block_type> > with_change;
+        for( uint32_t i = 0; i < with_change_length; ++i )
+        {
+          const uint32_t slot = i == 0 ? 2 : 1;
+          const account_name_type witness = db2.get_scheduled_witness( slot );
+          with_change.push_back( GENERATE_BLOCK( block_producer2, db2.get_slot_time( slot ), witness,
+                                                 witness == changing ? new_key : init_key, database::skip_nothing ) );
+        }
+        BOOST_REQUIRE( with_change[ 1 ]->get_block_header().witness == changing );
+        BOOST_REQUIRE( db2.get_witness( changing ).signing_key == public_key_type( new_key.get_public_key() ) );
+
+        const auto deliver = [&]( hive::plugins::chain::chain_plugin& chain, const std::vector< std::shared_ptr<full_block_type> >& blocks,
+                                  const std::shared_ptr<full_block_type>& expected_unchecked )
+        {
+          for( const auto& block : blocks )
+          {
+            existing_block_flow_control block_ctrl( block );
+            BOOST_CHECK_NO_THROW( chain.push_block( block_ctrl ) );
+            if( block_ctrl.forked() )
+              break;
+            BOOST_CHECK_EQUAL( block_ctrl.kept_unchecked(), block == expected_unchecked );
+            BOOST_CHECK_EQUAL( chain.is_unchecked_block( block->get_block_id() ), block == expected_unchecked );
+          }
+        };
+        deliver( chain_plugin1, with_change, with_change[ 1 ] );
+
+        if( expected == outcome::switch_fails )
+        {
+          // the empty blocks have no timestamp, so the first one fails its header check
+          const auto bad_block = empty_block_on( with_change.back()->get_block_id(), "nobody" );
+          const auto branch_tip = empty_block_on( bad_block->get_block_id(), "nobody" );
+          BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, bad_block ) );
+          BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, branch_tip ), fc::exception );
+          BOOST_CHECK( db1.head_block_id() == without_change.back()->get_block_id() );
+          BOOST_CHECK( released1.ids.empty() );
+          fixture1.validate_database();
+        }
+        else
+        {
+          deliver( chain_plugin2, without_change, without_change[ 2 ] );
+
+          const bool changed_branch_longer = expected == outcome::branch_with_change_wins;
+          hive::plugins::chain::chain_plugin& switched = changed_branch_longer ? chain_plugin1 : chain_plugin2;
+          database& switched_db = changed_branch_longer ? db1 : db2;
+          const auto& longer = changed_branch_longer ? with_change : without_change;
+          const auto& unchecked_block = changed_branch_longer ? with_change[ 1 ] : without_change[ 2 ];
+          BOOST_CHECK( switched_db.head_block_id() == longer.back()->get_block_id() );
+          BOOST_CHECK( !switched.is_unchecked_block( unchecked_block->get_block_id() ) );
+          const released_blocks& released = changed_branch_longer ? released1 : released2;
+          const released_blocks& not_switched = changed_branch_longer ? released2 : released1;
+          BOOST_CHECK( released.ids == std::vector< block_id_type >{ unchecked_block->get_block_id() } );
+          BOOST_CHECK( not_switched.ids.empty() );
+          database& other_db = changed_branch_longer ? db2 : db1;
+          BOOST_CHECK( other_db.head_block_id() == longer.back()->get_block_id() );
+        }
+      }
   }
   FC_LOG_AND_RETHROW()
 }

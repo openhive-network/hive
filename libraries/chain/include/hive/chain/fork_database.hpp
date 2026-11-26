@@ -11,6 +11,8 @@
 
 #include <chainbase/chainbase.hpp>
 
+#include <optional>
+
 namespace hive { namespace chain {
 
   using hive::protocol::account_name_type;
@@ -27,6 +29,11 @@ namespace hive { namespace chain {
         * building on top of it.
         */
       bool                  invalid = false;
+      /**
+        * Its producer signature was not checked against the state of the block it builds on: it is no vote of the
+        * witness it names, and it is not relayed. Changed only by the fork_database, which indexes it.
+        */
+      bool                  unchecked = false;
       std::shared_ptr<full_block_type> full_block;
 
     private:
@@ -39,6 +46,8 @@ namespace hive { namespace chain {
       const block_id_type& previous_id() { return get_block_header().previous; }
       const block_id_type& get_block_id() { return full_block->get_block_id(); }
       uint32_t get_block_num() { return full_block->get_block_num(); }
+      /// the block number of an unchecked block, 0 for any other
+      uint32_t get_unchecked_block_num() { return unchecked ? get_block_num() : 0; }
   };
   typedef shared_ptr<fork_item> item_ptr;
 
@@ -66,6 +75,13 @@ namespace hive { namespace chain {
       typedef vector<item_ptr> branch_type;
       /// The maximum number of blocks that may be skipped in an out-of-order push
       const static int MAX_BLOCK_REORDERING = 1024;
+      /// Unchecked blocks (see fork_item::unchecked) kept at one height at most, among the linked blocks and among the
+      /// blocks that don't link yet alike
+      constexpr static uint32_t MAX_UNCHECKED_BLOCKS_PER_HEIGHT = 4;
+      /// Unchecked blocks kept in all at most, among the linked and among the unlinked blocks alike
+      constexpr static uint32_t MAX_UNCHECKED_BLOCKS = 128;
+      /// How far above the head an unchecked block may be to be kept
+      constexpr static uint32_t MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD = 32;
 
       fork_database();
       void reset();
@@ -78,6 +94,12 @@ namespace hive { namespace chain {
       void                             set_head(item_ptr h);
       const item_ptr                   get_head() const;
       bool                             is_known_block(const block_id_type& id)const;
+      /// whether the block @p id is stored, linked or not, and unchecked
+      bool                             is_unchecked_block(const block_id_type& id)const;
+      /// clears the mark of the linked block @p id; true if it was unchecked
+      bool                             mark_checked(const block_id_type& id);
+      /// whether a block that doesn't link yet builds on the block @p id
+      bool                             has_unlinked_child(const block_id_type& id)const;
       item_ptr                         fetch_block_unlocked(const block_id_type& id, bool search_linked_blocks_only = false)const;
       item_ptr                         fetch_block(const block_id_type& id, bool search_linked_blocks_only = false) const;
       vector<item_ptr>                 fetch_block_by_number_unlocked(uint32_t num) const;
@@ -85,6 +107,7 @@ namespace hive { namespace chain {
       /// blocks no stored block builds on, ordered by block number, then block id
       vector<item_ptr>                 fetch_heads() const;
       uint32_t                         get_last_irreversible_block_num() const;
+      /// the highest block of each witness, unchecked blocks left out
       std::map<account_name_type, block_id_type> get_last_block_generated_by_each_witness() const;
 
       // These functions are similar to the corresponding versions in `database`,
@@ -100,9 +123,13 @@ namespace hive { namespace chain {
       block_id_type    head_block_id(fc::microseconds wait_for_microseconds = fc::microseconds())const;
 
       /**
-        *  @return the new head block ( the longest fork )
+        *  Stores @p full_block, marked unchecked if @p unchecked (see fork_item::unchecked). An unchecked block over the
+        *  bounds (MAX_UNCHECKED_BLOCKS_PER_HEIGHT, MAX_UNCHECKED_BLOCKS, MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD) of the
+        *  blocks it would be stored with is dropped, without an exception; so is a block linked by it that is over them.
+        *  @return the new head block ( the longest fork ), or nothing if the block was dropped
+        *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
         */
-      item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block);
+      item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked = false);
       item_ptr            head()const;
       item_ptr            head_unlocked()const;
       uint32_t                         get_oldest_block_num_unlocked()const;
@@ -110,9 +137,10 @@ namespace hive { namespace chain {
 
       /**
         *  Given two head blocks, return two branches of the fork graph that
-        *  end with a common ancestor (same prior block)
+        *  end with a common ancestor (same prior block); nothing if one of them can't be followed down to it, as its
+        *  lower blocks are no longer stored
         */
-      pair<branch_type, branch_type>   fetch_branch_from(block_id_type first, block_id_type second)const;
+      std::optional<pair<branch_type, branch_type>> fetch_branch_from(block_id_type first, block_id_type second)const;
       item_ptr                         walk_main_branch_to_num_unlocked( uint32_t block_num )const;
       item_ptr                         walk_main_branch_to_num( uint32_t block_num )const;
       item_ptr                         fetch_block_on_main_branch_by_number( uint32_t block_num, fc::microseconds wait_for_microseconds = fc::microseconds() )const;
@@ -139,12 +167,14 @@ namespace hive { namespace chain {
       struct block_id;
       struct block_num;
       struct by_previous;
+      struct by_unchecked_block_num;
       typedef boost::multi_index_container<
         item_ptr,
         boost::multi_index::indexed_by<
           boost::multi_index::hashed_unique<boost::multi_index::tag<block_id>, boost::multi_index::mem_fun<fork_item, const block_id_type&, &fork_item::get_block_id>, block_id_hash>,
           boost::multi_index::hashed_non_unique<boost::multi_index::tag<by_previous>, boost::multi_index::mem_fun<fork_item, const block_id_type&, &fork_item::previous_id>, block_id_hash>,
-          boost::multi_index::ordered_non_unique<boost::multi_index::tag<block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_block_num>>
+          boost::multi_index::ordered_non_unique<boost::multi_index::tag<block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_block_num>>,
+          boost::multi_index::ordered_non_unique<boost::multi_index::tag<by_unchecked_block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_unchecked_block_num>>
         >
       > fork_multi_index_type;
 
@@ -221,9 +251,11 @@ namespace hive { namespace chain {
       mutable std::atomic<int32_t> _write_lock_count = {0};
 
     private:
-      /** @return a pointer to the newly pushed item */
-      void _push_block(const item_ptr& b );
+      /** @return false if the item is unchecked and was dropped, being over the bounds of the unchecked blocks */
+      bool _push_block(const item_ptr& b );
       void _push_next(const item_ptr& newly_inserted);
+      /// whether @p index has room for one more unchecked block @p item (see push_block())
+      bool has_room_for_unchecked_block(const fork_multi_index_type& index, const item_ptr& item) const;
 
       uint32_t                 _max_size = 1024;
 

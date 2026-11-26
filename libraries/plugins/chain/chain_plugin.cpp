@@ -1281,15 +1281,32 @@ bool chain_plugin_impl::push_block( const block_flow_control& block_ctrl, uint32
     db.set_revision( db.head_block_num() );
   }
 
-  bool result;
+  bool result = false;
   hive::chain::detail::with_skip_flags( db, skip, [&]()
   {
+    // a block that changes nothing in the state needs no pending transactions taken out and applied again
+    bool handled = false;
+    try
+    {
+      handled = default_block_writer->push_block_without_state_change( full_block, block_ctrl, db.head_block_num(),
+                                                                       db.head_block_id(), db.get_node_skip_flags() );
+    }
+    catch( unlinkable_block_exception& er )
+    {
+      FC_RETHROW_EXCEPTION( er, warn, "", FC_FORMAT_ARG_PARAMS( (new_block_header) ) );
+    }
+    FC_CAPTURE_AND_RETHROW( (block_num)(block_id) )
+    if( handled )
+      return;
+
     hive::chain::detail::without_pending_transactions( db, block_ctrl, [&]()
     {
       try
       {
         result = _push_block( block_ctrl );
-        db.notify_finish_push_block( full_block );
+        // nothing was applied: no witness is to confirm it
+        if( !block_ctrl.refused() && !block_ctrl.kept_unchecked() )
+          db.notify_finish_push_block( full_block );
         block_ctrl.on_end_of_apply_block();
       }
       catch( unlinkable_block_exception& er )
@@ -2467,6 +2484,16 @@ bool chain_plugin::push_transaction( const std::shared_ptr<full_transaction_type
   *
   * @return true if we switched forks as a result of this push.
   */
+void chain_plugin::set_block_release_callback( std::function< void( const std::shared_ptr< full_block_type >& ) > release )
+{
+  my->default_block_writer->set_block_release_callback( std::move( release ) );
+}
+
+bool chain_plugin::is_unchecked_block( const block_id_type& id ) const
+{
+  return my->default_block_writer->is_unchecked_block( id );
+}
+
 bool chain_plugin::push_block( const block_flow_control& block_ctrl, uint32_t skip )
 {
   return my->push_block( block_ctrl, skip );

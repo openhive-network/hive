@@ -156,6 +156,11 @@ public:
   virtual void on_fork_apply() const;
   // when block is from inactive fork - end of work for block under verification
   virtual void on_fork_ignore() const;
+  // as on_fork_ignore(), when block was not stored: its producer signature didn't match on the head, or it completed
+  // a branch that is not switched to
+  void on_fork_refuse() const;
+  // as on_fork_ignore(), when block was kept without its producer signature checked, or dropped
+  void on_fork_unchecked() const;
   // when block was continuation of active fork (only overridden in tests)
   virtual void on_fork_normal() const;
   // when transactions of the block were executed, but before any further block processing - end of work for block under verification
@@ -181,6 +186,10 @@ public:
   bool finished() const { return current_phase == phase::END; }
   bool forked() const { return was_fork; }
   bool ignored() const { return was_ignored; }
+  bool refused() const { return was_refused; }
+  bool kept_unchecked() const { return was_kept_unchecked; }
+  /// whether a block from p2p whose producer signature doesn't match on the head is refused without an exception
+  virtual bool refuses_mismatched_signature_quietly() const { return false; }
   const fc::exception_ptr& get_exception() const { return except; }
   void rethrow_if_exception() const { if( except ) except->dynamic_rethrow_exception(); }
 
@@ -196,6 +205,8 @@ protected:
   mutable phase current_phase = phase::REQUEST; //tracks flow of work with block
   mutable bool was_fork = false; //fork was switched
   mutable bool was_ignored = false; //block was not applied because it was on shorter fork
+  mutable bool was_refused = false; //block was not stored (also ignored)
+  mutable bool was_kept_unchecked = false; //block was kept with its producer signature unchecked, or dropped (also ignored)
 
   mutable fc::exception_ptr except; //filled in case of failure
 
@@ -256,6 +267,9 @@ public:
 
   uint32_t get_skip_flags() const { return skip; }
 
+  // honest peers relay such blocks without checking them
+  virtual bool refuses_mismatched_signature_quietly() const override { return true; }
+
   virtual void on_fork_ignore() const override;
   virtual void on_end_of_transactions() const override;
   virtual void on_failure( const fc::exception& e ) const override;
@@ -281,6 +295,9 @@ public:
   virtual ~sync_block_flow_control() = default;
 
   virtual void on_worker_done( appbase::application& app ) const override;
+
+  // the peer listed the block as part of its chain, so that chain is invalid there
+  virtual bool refuses_mismatched_signature_quietly() const override { return false; }
 
 private:
   virtual const char* buffer_type() const override final { return "sync"; }

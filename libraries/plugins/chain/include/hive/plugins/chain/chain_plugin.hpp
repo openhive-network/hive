@@ -81,6 +81,11 @@ public:
   bool push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip = database::skip_nothing,
                          bool hold_unrelayed = false );
   bool push_block( const block_flow_control& block_ctrl, uint32_t skip = database::skip_nothing );
+  /// see hive::chain::sync_block_writer::set_block_release_callback()
+  void set_block_release_callback( std::function< void( const std::shared_ptr< full_block_type >& ) > release );
+  /// Whether the block @p id is stored without its producer signature checked (hive::chain::fork_item::unchecked);
+  /// takes no lock of the state
+  bool is_unchecked_block( const block_id_type& id ) const;
   void push_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );
   // nonblocking version of push_generate_block_request used by queen_plugin
   void queue_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );

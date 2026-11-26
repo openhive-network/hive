@@ -66,6 +66,157 @@ void sync_block_writer::pop_block()
   _fork_db.pop_block();
 }
 
+void sync_block_writer::set_block_release_callback( block_release_t release )
+{
+  std::lock_guard<std::mutex> guard( _block_release_mutex );
+  _block_release = std::move( release );
+}
+
+void sync_block_writer::release_blocks( const std::vector< std::shared_ptr< full_block_type > >& full_blocks )
+{
+  if( full_blocks.empty() )
+    return;
+  std::lock_guard<std::mutex> guard( _block_release_mutex );
+  if( _block_release )
+    for( const auto& full_block : full_blocks )
+      _block_release( full_block );
+}
+
+void sync_block_writer::check_merkle_root( const full_block_type& full_block, uint32_t skip ) const
+{
+  // The block id covers only the header, so a copy with a genuine id can still carry a wrong body.  Reject it
+  // before it enters fork_db: once stored, the id counts as known and the genuine copy would never be fetched.
+  // For blocks from p2p the root was already computed by the worker thread pool, so this only reads it.
+  if( !( skip & database::skip_merkle_check ) )
+  {
+    const checksum_type& header_merkle_root = full_block.get_block_header().transaction_merkle_root;
+    const checksum_type& merkle_root = full_block.get_merkle_root();
+    HIVE_ASSERT( is_acceptable_merkle_root( full_block.get_block_num(), header_merkle_root, merkle_root ),
+      block_body_mismatch_exception, "Block body does not match the transaction_merkle_root of its header",
+      ( "block_num", full_block.get_block_num() )( "id", full_block.get_block_id() )( header_merkle_root )( merkle_root ) );
+  }
+}
+
+bool sync_block_writer::is_signed_by_named_witness( const full_block_type& full_block ) const
+{
+  const std::string& witness_name = full_block.get_block_header().witness;
+  // no account has a longer name (and the conversion would throw)
+  if( witness_name.size() > HIVE_MAX_ACCOUNT_NAME_LENGTH )
+    return false;
+  const witness_object* witness = _db.find_witness( witness_name );
+  if( witness == nullptr )
+    return false;
+  try
+  {
+    return witness->signing_key == full_block.get_signing_key();
+  }
+  catch( const fc::exception& )
+  {
+    return false; // no key can be recovered from the signature
+  }
+}
+
+bool sync_block_writer::is_signed_by_scheduled_witness( const full_block_type& full_block ) const
+{
+  if( !is_signed_by_named_witness( full_block ) )
+    return false;
+  const account_name_type witness_name = full_block.get_block_header().witness;
+  const auto is_in = [&]( const witness_schedule_object& wso )
+  {
+    const auto scheduled_begin = wso.current_shuffled_witnesses.begin();
+    const auto scheduled_end = scheduled_begin + wso.num_scheduled_witnesses;
+    return std::find( scheduled_begin, scheduled_end, witness_name ) != scheduled_end;
+  };
+  return is_in( _db.get_witness_schedule_object() ) ||
+         ( _db.has_hardfork( HIVE_HARDFORK_1_26_FUTURE_WITNESS_SCHEDULE ) && is_in( _db.get_future_witness_schedule_object() ) );
+}
+
+void sync_block_writer::log_refused_block( const full_block_type& full_block )
+{
+  const uint32_t block_num = full_block.get_block_num();
+  if( block_num != _last_refused_block_num )
+  {
+    _last_refused_block_num = block_num;
+    ilog( "Not applying block ${block_id} (#${block_num}): its producer signature does not match the signing key of "
+          "the witness it names", ( "block_id", full_block.get_block_id() )( block_num ) );
+  }
+}
+
+item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_type>& full_block,
+  const block_flow_control& block_ctrl, bool unchecked )
+{
+  const item_ptr new_head = _fork_db.push_block( full_block, unchecked );
+  if( !new_head )
+    return new_head;
+  block_ctrl.on_fork_db_insert();
+  // Inlined here former _maybe_warn_multiple_production( new_head->get_block_num() );
+  {
+    // logged once per height, with a bounded list: any number of blocks may share a height
+    const uint32_t height = new_head->get_block_num();
+    if( height != _last_collision_block_num )
+    {
+      const auto blocks = _fork_db.fetch_block_by_number( height );
+      if( blocks.size() > 1 )
+      {
+        _last_collision_block_num = height;
+        const size_t max_logged = 8;
+        // the names are logged as stored, without a conversion that could throw here
+        vector<std::pair<std::string, fc::time_point_sec>> witness_time_pairs;
+        witness_time_pairs.reserve( std::min( blocks.size(), max_logged ) );
+        for( const auto& b : blocks )
+        {
+          if( witness_time_pairs.size() == max_logged )
+            break;
+          witness_time_pairs.push_back( std::make_pair( b->get_block_header().witness, b->get_block_header().timestamp ) );
+        }
+
+        ilog( "Encountered block num collision at block ${height} due to a fork, ${count} blocks, witnesses are: ${witness_time_pairs}",
+              (height)("count", blocks.size())(witness_time_pairs) );
+      }
+    }
+  }
+  return new_head;
+}
+
+bool sync_block_writer::mark_checked( const item_ptr& item, uint32_t skip )
+{
+  return !( skip & database::skip_witness_signature ) && _fork_db.mark_checked( item->get_block_id() );
+}
+
+bool sync_block_writer::push_block_without_state_change( const std::shared_ptr<full_block_type>& full_block,
+  const block_flow_control& block_ctrl, uint32_t state_head_block_num, const block_id_type& state_head_block_id,
+  uint32_t skip )
+{
+  if( skip & database::skip_witness_signature )
+    return false;
+  const bool on_head = full_block->get_block_header().previous == state_head_block_id;
+  if( on_head && !block_ctrl.refuses_mismatched_signature_quietly() )
+    return false;
+  // a block that links to stored blocks may change the state when it is above the head, or links blocks stored before it
+  if( !on_head && _fork_db.fetch_block( full_block->get_block_header().previous, true ) &&
+      ( full_block->get_block_num() > state_head_block_num || _fork_db.has_unlinked_child( full_block->get_block_id() ) ) )
+    return false;
+  if( on_head ? is_signed_by_named_witness( *full_block ) : is_signed_by_scheduled_witness( *full_block ) )
+    return false;
+  // which the pending transactions may have changed in the state; push_block() decides then
+  const std::string& witness_name = full_block->get_block_header().witness;
+  if( witness_name.size() <= HIVE_MAX_ACCOUNT_NAME_LENGTH && _db.is_witness_updated_by_pending_transactions( witness_name ) )
+    return false;
+
+  check_merkle_root( *full_block, skip );
+  if( on_head )
+  {
+    log_refused_block( *full_block );
+    block_ctrl.on_fork_refuse();
+  }
+  else
+  {
+    store_in_fork_db( full_block, block_ctrl, true );
+    block_ctrl.on_fork_unchecked();
+  }
+  return true;
+}
+
 bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_block, 
   const block_flow_control& block_ctrl,
   uint32_t state_head_block_num,
@@ -74,45 +225,41 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
   apply_block_t apply_block_extended,
   pop_block_t pop_block_extended )
 {
-  // The block id covers only the header, so a copy with a genuine id can still carry a wrong body.  Reject it
-  // before it enters fork_db: once stored, the id counts as known and the genuine copy would never be fetched.
-  // For blocks from p2p the root was already computed by the worker thread pool, so this only reads it.
-  if( !( skip & database::skip_merkle_check ) )
+  check_merkle_root( *full_block, skip );
+
+  const bool check_signatures = !( skip & database::skip_witness_signature );
+  const bool on_head = full_block->get_block_header().previous == state_head_block_id;
+  // the state is that of the block it builds on, so the check is the one applying the block makes
+  if( check_signatures && on_head && block_ctrl.refuses_mismatched_signature_quietly() &&
+      !is_signed_by_named_witness( *full_block ) )
   {
-    const checksum_type& header_merkle_root = full_block->get_block_header().transaction_merkle_root;
-    const checksum_type& merkle_root = full_block->get_merkle_root();
-    HIVE_ASSERT( is_acceptable_merkle_root( full_block->get_block_num(), header_merkle_root, merkle_root ),
-      block_body_mismatch_exception, "Block body does not match the transaction_merkle_root of its header",
-      ( "block_num", full_block->get_block_num() )( "id", full_block->get_block_id() )( header_merkle_root )( merkle_root ) );
+    log_refused_block( *full_block );
+    block_ctrl.on_fork_refuse();
+    return false;
   }
+  // the key a block on another branch is checked against is in the state of that branch: here only one the witness
+  // has now, of a witness that produces now or next, lets it count
+  const bool unchecked = check_signatures && !on_head && !is_signed_by_scheduled_witness( *full_block );
 
   std::vector<std::shared_ptr<full_block_type>> blocks;
 
   if (true) //if fork checking enabled
   {
-    const item_ptr new_head = _fork_db.push_block(full_block);
-    block_ctrl.on_fork_db_insert();
-    // Inlined here former _maybe_warn_multiple_production( new_head->get_block_num() );
+    const item_ptr new_head = store_in_fork_db( full_block, block_ctrl, unchecked );
+    if( !new_head )
     {
-      uint32_t height = new_head->get_block_num();
-      const auto blocks = _fork_db.fetch_block_by_number(height);
-      if (blocks.size() > 1)
-      {
-        // the names are logged as stored, without a conversion that could throw here
-        vector<std::pair<std::string, fc::time_point_sec>> witness_time_pairs;
-        witness_time_pairs.reserve(blocks.size());
-        for (const auto& b : blocks)
-          witness_time_pairs.push_back(std::make_pair(b->get_block_header().witness, b->get_block_header().timestamp));
-
-        ilog("Encountered block num collision at block ${height} due to a fork, witnesses are: ${witness_time_pairs}", (height)(witness_time_pairs));
-      }
+      block_ctrl.on_fork_unchecked();
+      return false;
     }
 
     // If the new head block is actually older one, the new block is on a shorter fork
     // (or duplicate), so don't validate it.
     if (new_head->get_block_num() <= state_head_block_num)
     {
-      block_ctrl.on_fork_ignore();
+      if( unchecked )
+        block_ctrl.on_fork_unchecked();
+      else
+        block_ctrl.on_fork_ignore();
       return false;
     }
 
@@ -135,7 +282,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
                          apply_block_extended, pop_block_extended ) )
       {
         // the peer may only have relayed the branch, so it is not treated as having sent an invalid block
-        block_ctrl.on_fork_ignore();
+        block_ctrl.on_fork_refuse();
         return false;
       }
       _app.notify_fork( new_head->get_block_num(), new_head->get_block_id().str());
@@ -153,11 +300,21 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
   block_ctrl.on_fork_normal();
   for (auto iter = blocks.crbegin(); iter != blocks.crend(); ++iter)
   {
+    const bool is_pushed_block = (*iter)->get_block_id() == block_ctrl.get_full_block()->get_block_id();
+    // a linked block wasn't checked against the head when it came: its parent wasn't applied yet.  Not matching, it
+    // is no failure of the pushed block
+    if( check_signatures && !is_pushed_block && !is_signed_by_named_witness( **iter ) )
+    {
+      log_refused_block( **iter );
+      // its parent was applied last
+      _fork_db.discard_branch( (*iter)->get_block_id(), _fork_db.fetch_block( (*iter)->get_block_header().previous, true ) );
+      break;
+    }
     try
     {
-      bool is_pushed_block = (*iter)->get_block_id() == block_ctrl.get_full_block()->get_block_id();
+      item_ptr item = _fork_db.fetch_block((*iter)->get_block_id(), true);
       if( blocks.size() > 1 )
-        _fork_db.set_head( _fork_db.fetch_block((*iter)->get_block_id(), true) );
+        _fork_db.set_head( item );
       apply_block_extended( 
         // if we've linked in a chain of multiple blocks, we need to keep the fork_db's head block in sync
         // with what we're applying.  If we're only appending a single block, the forkdb's head block
@@ -165,6 +322,9 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
         *iter,
         skip,
         is_pushed_block ? &block_ctrl : nullptr);
+      // the pushed block is relayed by whoever pushed it
+      if( mark_checked( item, skip ) && !is_pushed_block )
+        release_blocks( { *iter } );
     }
     catch (const fc::exception& e)
     {
@@ -183,12 +343,38 @@ uint32_t sync_block_writer::get_last_irreversible_block_num() const
   return std::max( _fork_db.get_last_irreversible_block_num(), _db.get_last_irreversible_block_num() );
 }
 
+bool sync_block_writer::refuse_switch( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
+  const block_id_type& first_block_id, const block_id_type& original_head_block_id, const std::string& reason )
+{
+  if( new_head_block_num != _last_refused_switch_head_num )
+  {
+    _last_refused_switch_head_num = new_head_block_num;
+    ilog( "Not switching to fork ${new_head_block_id} (#${new_head_block_num}): ${reason}; removing its blocks",
+          (new_head_block_id)(new_head_block_num)(reason) );
+  }
+  // fork_database::push_block() may already have made the new branch's tip the head
+  _fork_db.discard_branch( first_block_id, _fork_db.fetch_block( original_head_block_id, true ) );
+  return false;
+}
+
 bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
   uint32_t skip, const block_flow_control* pushed_block_ctrl,
   const block_id_type original_head_block_id, const uint32_t original_head_block_number,
   apply_block_t apply_block_extended, pop_block_t pop_block_extended )
 {
-  const auto [new_branch, old_branch] = _fork_db.fetch_branch_from(new_head_block_id, original_head_block_id);
+  const auto branches = _fork_db.fetch_branch_from(new_head_block_id, original_head_block_id);
+  if( !branches )
+  {
+    // the lower blocks of the new branch are gone (set_max_size()), so it branches off below the oldest block kept,
+    // the last irreversible one; the original branch reaches down to that block, so what is left of the new one
+    // is a branch of its own
+    item_ptr first_block = _fork_db.fetch_block( new_head_block_id, true );
+    for( item_ptr prev = first_block->prev.lock(); prev; prev = prev->prev.lock() )
+      first_block = prev;
+    return refuse_switch( new_head_block_id, new_head_block_num, first_block->get_block_id(), original_head_block_id,
+                          "it branches off below the blocks kept, below the last irreversible block" );
+  }
+  const auto& [new_branch, old_branch] = *branches;
   const block_id_type common_block_id = new_branch.back()->previous_id();
   const uint32_t common_block_number = new_branch.back()->get_block_num() - 1;
 
@@ -197,16 +383,9 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
   const uint32_t last_irreversible_block_num = get_last_irreversible_block_num();
   if( common_block_number < last_irreversible_block_num )
   {
-    if( new_head_block_num != _last_refused_switch_head_num )
-    {
-      _last_refused_switch_head_num = new_head_block_num;
-      ilog( "Not switching to fork ${new_head_block_id} (#${new_head_block_num}): it branches off at #${common_block_number}, "
-            "below the last irreversible block #${last_irreversible_block_num}; removing its blocks",
-            (new_head_block_id)(new_head_block_num)(common_block_number)(last_irreversible_block_num) );
-    }
-    // fork_database::push_block() may already have made the new branch's tip the head
-    _fork_db.discard_branch( new_branch.back()->get_block_id(), _fork_db.fetch_block( original_head_block_id, true ) );
-    return false;
+    return refuse_switch( new_head_block_id, new_head_block_num, new_branch.back()->get_block_id(), original_head_block_id,
+                          "it branches off at #" + std::to_string( common_block_number ) + ", below the last irreversible block #" +
+                          std::to_string( last_irreversible_block_num ) );
   }
 
   if( pushed_block_ctrl != nullptr )
@@ -238,6 +417,8 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
 
   _db.notify_switch_fork( current_head_block_num );
 
+  // the blocks of the new branch that were kept unchecked and are checked now, released once they stay applied
+  std::vector< std::shared_ptr< full_block_type > > checked_blocks;
   // push all blocks on the new fork
   for (auto ritr = new_branch.crbegin(); ritr != new_branch.crend(); ++ritr)
   {
@@ -254,6 +435,9 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       apply_block_extended( ( *ritr )->full_block,
                             skip,
                             is_pushed_block ? pushed_block_ctrl : nullptr );
+      // the pushed block is relayed by whoever pushed it
+      if( mark_checked( *ritr, skip ) && !is_pushed_block )
+        checked_blocks.push_back( ( *ritr )->full_block );
     }
     catch (const fc::exception& e)
     {
@@ -299,11 +483,15 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
           }
           ilog("done restoring blocks from original fork");
         }
+        // none of them stayed applied
+        checked_blocks.clear();
       }
+      release_blocks( checked_blocks );
       delayed_exception_to_avoid_yield_in_catch->dynamic_rethrow_exception();
     }
   }
   ilog("done pushing blocks from new fork");
+  release_blocks( checked_blocks );
   return true;
 } // switch_forks
 
@@ -380,8 +568,12 @@ sync_block_writer::find_new_last_irreversible_block(
       {
         // dlog("Block ${num} can be made irreversible, ${number_of_witnesses_approving_this_block} witnesses approve it",
         //      ("num", this_block->get_block_num())(number_of_witnesses_approving_this_block));
+        // of heads of equal height, the first one (by block id, which whoever produced the block chose) wins,
+        // unless it is unchecked and this one isn't: switching to it can fail at its very block
         if (!new_last_irreversible_block ||
-            possible_head->get_block_num() > new_head_block->get_block_num())
+            possible_head->get_block_num() > new_head_block->get_block_num() ||
+            (possible_head->get_block_num() == new_head_block->get_block_num() &&
+             new_head_block->unchecked && !possible_head->unchecked))
         {
           new_head_block = possible_head;
           new_last_irreversible_block = this_block;

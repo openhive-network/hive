@@ -96,7 +96,13 @@ namespace graphene { namespace net {
   {
     applied,        ///< the block extended our current chain
     switched_forks, ///< the block made us switch to the fork it is on
-    ignored         ///< the block was stored on a shorter fork without being validated
+    ignored,        ///< the block was stored on a shorter fork without being validated
+    /// the block was stored on another branch without its producer signature checked, or dropped: it is not relayed,
+    /// and it says nothing about the peer
+    kept_unchecked,
+    /// the block was not stored, and is not to be fetched again: its producer signature didn't match on our head, or it
+    /// completed a branch we don't switch to.  It is not relayed, and it says nothing about the peer
+    refused
   };
 
   /**
@@ -325,6 +331,12 @@ namespace graphene { namespace net {
           *  for any other item type the delegate may answer false.
           */
          virtual bool has_item( const net::item_id& id ) = 0;
+
+         /**
+          *  Whether the delegate has the block @p block_id, but without its producer signature checked
+          *  (block_handling_result::kept_unchecked), so it is not advertised.  Answered as has_item() is.
+          */
+         virtual bool is_unchecked_block( const item_hash_t& block_id ) = 0;
 
          /**
           *  @brief Called when a new block comes in from the network

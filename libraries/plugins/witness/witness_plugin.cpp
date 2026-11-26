@@ -73,6 +73,8 @@ class witness_plugin_impl
 
     void on_pre_apply_operation( const chain::operation_notification& note );
     void on_finish_push_block( const chain::block_notification& note );
+    /// whether the block of @p note was applied: it is on the main branch
+    bool is_on_main_branch( const chain::block_notification& note ) const;
     void update_produce_block_data( fc::time_point_sec time );
 
     void schedule_production_loop();
@@ -217,16 +219,32 @@ class witness_plugin_impl
     }
   }
 
+  bool witness_plugin_impl::is_on_main_branch( const block_notification& note ) const
+  {
+    if( note.block_num > _db.head_block_num() )
+      return false;
+    try
+    {
+      return _block_reader.find_block_id_for_num( note.block_num ) == note.block_id;
+    }
+    catch( const fc::key_not_found_exception& )
+    {
+      return false;
+    }
+  }
+
   void witness_plugin_impl::on_finish_push_block( const block_notification& note )
   {
     // Broadcast a transaction to let the other witnesses know we've accepted this block for fast 
     // confirmation.
     // I think it's called multiple times during a fork switch, which isn't what we want, so
-    // only generate this transaction if our head block number has increased
+    // only generate this transaction if our head block number has increased, and only for a block that was applied:
+    // one only stored on another branch was not validated
     if( _db.has_hardfork(HIVE_HARDFORK_1_26_FAST_CONFIRMATION) &&
         note.block_num > _last_fast_confirmation_block_number &&
         _production_enabled && _is_p2p_enabled &&
-        fc::time_point::now() - note.get_block_timestamp() < HIVE_UP_TO_DATE_MARGIN__FAST_CONFIRM )
+        fc::time_point::now() - note.get_block_timestamp() < HIVE_UP_TO_DATE_MARGIN__FAST_CONFIRM &&
+        is_on_main_branch( note ) )
     {
       //collect future schedule witnesses that are represented locally by witness plugin
       std::set<account_name_type> local_scheduled_witnesses;

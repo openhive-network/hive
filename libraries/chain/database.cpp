@@ -704,6 +704,28 @@ bool database::is_worth_relaying( const full_transaction_type& full_transaction 
   return relayed_ahead <= get_relay_limit();
 }
 
+bool database::is_witness_updated_by_pending_transactions( const account_name_type& owner ) const
+{
+  for( const std::shared_ptr<full_transaction_type>& full_transaction : _pending_tx )
+    for( const operation& op : full_transaction->get_transaction().operations )
+    {
+      if( op.which() == operation::tag<witness_update_operation>::value )
+      {
+        if( op.get<witness_update_operation>().owner == owner )
+          return true;
+      }
+      else if( op.which() == operation::tag<witness_set_properties_operation>::value )
+      {
+        if( op.get<witness_set_properties_operation>().owner == owner )
+          return true;
+      }
+      // mining, valid only before hardfork 17, sets the signing key of the miner, which takes some decoding to tell
+      else if( op.which() == operation::tag<pow_operation>::value || op.which() == operation::tag<pow2_operation>::value )
+        return true;
+    }
+  return false;
+}
+
 bool database::relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction )
 {
   // one _push_transaction() put in front of pending (full_transaction_type::check_privilege()) is relayed as privileged,

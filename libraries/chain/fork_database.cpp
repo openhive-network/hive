@@ -42,7 +42,7 @@ void fork_database::start_block(const std::shared_ptr<full_block_type>& full_blo
 /**
   * Pushes the block into the fork database and caches it if it doesn't link
   */
-shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block)
+shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked)
 {
   // A block whose producer name is longer than any account name can never be applied.  Refuse it before it is
   // stored, linked or not: the walks over stored blocks (get_last_block_generated_by_each_witness() and the
@@ -53,10 +53,12 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
               (witness_name_length)("block_num", full_block->get_block_num())("block_id", full_block->get_block_id()));
 
   auto item = std::make_shared<fork_item>(full_block);
+  item->unchecked = unchecked;
   return with_write_lock([&]() {
     try 
     {
-      _push_block(item);
+      if (!_push_block(item))
+        return item_ptr();
     }
     catch (const unlinkable_block_exception&)
     {
@@ -81,7 +83,19 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
   });
 }
 
-void fork_database::_push_block(const item_ptr& item)
+bool fork_database::has_room_for_unchecked_block(const fork_multi_index_type& index, const item_ptr& item) const
+{
+  const uint32_t block_num = item->get_block_num();
+  if (_head && block_num > _head->get_block_num() + MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD)
+    return false;
+  const auto& unchecked_idx = index.get<by_unchecked_block_num>();
+  if (unchecked_idx.count(block_num) >= MAX_UNCHECKED_BLOCKS_PER_HEIGHT)
+    return false;
+  // checked blocks are at 0, so this walks the unchecked blocks only
+  return static_cast<uint32_t>(std::distance(unchecked_idx.upper_bound(0), unchecked_idx.end())) < MAX_UNCHECKED_BLOCKS;
+}
+
+bool fork_database::_push_block(const item_ptr& item)
 {
   if (_head) // make sure the block is within the range that we are caching
   {
@@ -103,10 +117,14 @@ void fork_database::_push_block(const item_ptr& item)
   {
     auto& index = _index.get<block_id>();
     auto itr = index.find(item->previous_id());
+    if (itr == index.end() && item->unchecked && !has_room_for_unchecked_block(_unlinked_index, item))
+      return false;
     HIVE_ASSERT(itr != index.end(), unlinkable_block_exception, "block does not link to known chain");
     FC_ASSERT(!(*itr)->invalid);
     item->prev = *itr;
   }
+  if (item->unchecked && !has_room_for_unchecked_block(_index, item))
+    return false;
   
   _index.insert(item);
   // if we don't have a head block or this is the next block or on a longer fork than our head block
@@ -115,6 +133,7 @@ void fork_database::_push_block(const item_ptr& item)
     _head = item;
 
   _push_next(item); // check for any unlinked blocks that can now be linked to our fork
+  return true;
 }
 
 shared_ptr<fork_item> fork_database::head()const 
@@ -209,6 +228,34 @@ bool fork_database::is_known_block(const block_id_type& id)const
   });
 }
 
+bool fork_database::is_unchecked_block(const block_id_type& id)const
+{
+  return with_read_lock( [&]() {
+    const item_ptr item = fetch_block_unlocked(id);
+    return item && item->unchecked;
+  });
+}
+
+bool fork_database::mark_checked(const block_id_type& id)
+{
+  return with_write_lock( [&]() {
+    auto& index = _index.get<block_id>();
+    auto itr = index.find(id);
+    if (itr == index.end() || !(*itr)->unchecked)
+      return false;
+    index.modify(itr, [](item_ptr& item) { item->unchecked = false; });
+    return true;
+  });
+}
+
+bool fork_database::has_unlinked_child(const block_id_type& id)const
+{
+  return with_read_lock( [&]() {
+    const auto& prev_idx = _unlinked_index.get<by_previous>();
+    return prev_idx.find(id) != prev_idx.end();
+  });
+}
+
 item_ptr fork_database::fetch_block_unlocked(const block_id_type& id, bool search_linked_blocks_only)const
 {
   auto& index = _index.get<block_id>();
@@ -287,6 +334,9 @@ std::map<account_name_type, block_id_type> fork_database::get_last_block_generat
     const auto& block_num_idx = _index.get<block_num>();
     for (const item_ptr& fork_item : block_num_idx)
     {
+      // an unchecked block may name a witness that didn't produce it
+      if (fork_item->unchecked)
+        continue;
       // push_block() refuses longer names; skip one rather than throw on stored data, since this walk is part of
       // every irreversibility computation
       const std::string& witness = fork_item->get_block_header().witness;
@@ -320,9 +370,9 @@ block_id_type fork_database::head_block_id(fc::microseconds wait_for_microsecond
 } FC_RETHROW_EXCEPTIONS(warn, "") }
 
 
-pair<fork_database::branch_type,fork_database::branch_type> fork_database::fetch_branch_from(block_id_type first, block_id_type second)const
+std::optional<pair<fork_database::branch_type,fork_database::branch_type>> fork_database::fetch_branch_from(block_id_type first, block_id_type second)const
 { try {
-  return with_read_lock( [&]() {
+  return with_read_lock( [&]() -> std::optional<pair<branch_type,branch_type>> {
     // This function gets a branch (i.e. vector<fork_item>) leading
     // back to the most recent common ancestor.
     pair<branch_type,branch_type> result;
@@ -334,27 +384,29 @@ pair<fork_database::branch_type,fork_database::branch_type> fork_database::fetch
     FC_ASSERT(second_branch_itr != _index.get<block_id>().end());
     auto second_branch = *second_branch_itr;
   
-  
+    // a block whose parent set_max_size() already removed ends its branch
     while( first_branch->get_block_num() > second_branch->get_block_num() )
     {
       result.first.push_back(first_branch);
       first_branch = first_branch->prev.lock();
-      FC_ASSERT(first_branch && "Can't lock");
+      if (!first_branch)
+        return {};
     }
     while( second_branch->get_block_num() > first_branch->get_block_num() )
     {
       result.second.push_back( second_branch );
       second_branch = second_branch->prev.lock();
-      FC_ASSERT(second_branch && "Can't lock");
+      if (!second_branch)
+        return {};
     }
     while( first_branch->previous_id() != second_branch->previous_id() )
     {
       result.first.push_back(first_branch);
       result.second.push_back(second_branch);
       first_branch = first_branch->prev.lock();
-      FC_ASSERT(first_branch);
       second_branch = second_branch->prev.lock();
-      FC_ASSERT(second_branch);
+      if (!first_branch || !second_branch)
+        return {};
     }
     if (first_branch && second_branch &&
         first_branch->get_block_id() != second_branch->get_block_id())
