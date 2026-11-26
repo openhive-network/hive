@@ -65,6 +65,8 @@ class resource_credits
 
     // sets parameters that can temporarily increase RC cost for new transactions during flood
     static void set_flood_limiters( uint16_t flood_level, uint16_t flood_surcharge_factor );
+    static uint16_t get_flood_level() { return flood_level; }
+    static uint16_t get_flood_surcharge() { return flood_surcharge; }
     // the smallest pending size at which new transactions pay the flood surcharge (and privileged ones go to the
     // front of pending): more than flood level full blocks of given size
     static uint64_t flood_pending_size( uint32_t maximum_block_size );

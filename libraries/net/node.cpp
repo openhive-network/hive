@@ -7180,8 +7180,10 @@ namespace graphene { namespace net {
       if (!completion.relay)
       {
         // the client keeps it but it is not to spread any further: cached, so no other advertiser is asked for it
-        // again, but not added to the inventory we advertise
+        // again, but not added to the inventory we advertise.  Its record is held, so that when the client releases
+        // it, however much later, it still says who advertised it to us
         _transaction_message_cache.cache_message(completion.full_transaction, propagation_data);
+        _transaction_inventory.hold(completion.message_hash, completion.full_transaction->get_runtime_expiration());
         _statistics.record_not_relayed();
         return;
       }
@@ -9086,16 +9088,19 @@ namespace graphene { namespace net {
 
     // queue the transactions the client held when they were validated (apply_transaction_completion()) and has released
     // since for advertisement, as broadcast() does.  They were cached then, so peers that advertised them are not asked
-    // for them again; the cache is refreshed so it still has them when peers ask us for them
+    // for them again; the cache is refreshed so it still has them when peers ask us for them.  Their inventory records
+    // were held since then, and are kept a window from now, so they are not advertised back to those peers
     void node_impl::advertise_released_transactions()
     {
       VERIFY_CORRECT_THREAD();
       const std::deque<std::shared_ptr<full_transaction_type>> released = _released_transactions->take_all();
       if (released.empty())
         return;
-      const message_propagation_data propagation_data{fc::time_point::now(), fc::time_point::now(), _node_id};
+      const fc::time_point now = fc::time_point::now();
+      const message_propagation_data propagation_data{now, now, _node_id};
       for (const std::shared_ptr<full_transaction_type>& full_transaction : released)
       {
+        _transaction_inventory.end_hold(full_transaction->get_legacy_transaction_message_hash(), now);
         if (!can_be_relayed(*full_transaction))
           continue;
         _transaction_message_cache.refresh_message(full_transaction, propagation_data);
@@ -10238,12 +10243,35 @@ namespace graphene { namespace net {
       }
   }
 
+  void transaction_inventory::hold(const item_hash_t& item, fc::time_point_sec until)
+  {
+    if (const record* item_record = find(item))
+      item_record->held_until = std::max(item_record->held_until, until);
+  }
+
+  void transaction_inventory::end_hold(const item_hash_t& item, fc::time_point_sec now)
+  {
+    if (const record* item_record = find(item))
+    {
+      item_record->held_until = fc::time_point_sec();
+      record_time(*item_record, now);
+    }
+  }
+
   void transaction_inventory::expire(fc::time_point_sec oldest_to_keep)
   {
     auto& by_time = _records.get<by_last_recorded>();
     while (!by_time.empty() && by_time.front().last_recorded < oldest_to_keep)
     {
       const record& expiring = by_time.front();
+      if (expiring.held_until >= oldest_to_keep)
+      {
+        // a held record goes behind all others, stamped no later than the newest of them so the order stays sorted:
+        // it is looked at again once they have expired, or at the next second's pass when none is in the window
+        expiring.last_recorded = std::max(by_time.back().last_recorded, oldest_to_keep);
+        by_time.relocate(by_time.end(), by_time.begin());
+        continue;
+      }
       for (size_t word = 0; word < expiring.bits.size(); ++word)
         for (uint64_t remaining = expiring.bits[word]; remaining != 0; remaining &= remaining - 1)
           --_slots[64 * (word / record::kinds) + boost::core::countr_zero(remaining)].counts[word % record::kinds];

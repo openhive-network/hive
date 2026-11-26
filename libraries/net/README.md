@@ -185,8 +185,11 @@ block makes it reapply pending, it releases held transactions, oldest first, whi
 relay limit, handing each to the node (`transaction_release_callback`), which advertises them (`handoff.released`)
 and refreshes them in its message cache so peers can still fetch them. A flooded node so forwards
 its backlog about as fast as blocks include what it relayed, and never stops relaying because of transactions only it
-has. Held transactions that leave pending first (included, expired, or dropped by the `max-mempool-size` trim of the
-reapply) are never released.
+has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
+of the reapply) are never released, and neither is one the reapply postponed (out of sync, or past the pending
+execution limit) until a later reapply validates it. While a transaction is held, the node keeps its inventory record
+past the inventory window (`transaction_inventory::hold()`, until the transaction expires at the latest), so on
+release it is not advertised back to the peers that advertised it to us.
 
 The fetch gate is the backstop behind that. By default (`default_transaction_fetch_gate_threshold()`) it closes above
 `GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT` (200%) of the relay limit, capped at `max-mempool-size` (each

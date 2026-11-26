@@ -1222,7 +1222,9 @@ namespace graphene { namespace net {
    *
    * A record expires once the inventory window has passed since a peer was last recorded in it (a peer's
    * knowledge outlives its own advertisement by however much later the last other peer was recorded).
-   * Records are kept in that order, so expire() looks only at the expired ones.  All calls from one thread.
+   * Records are kept in that order, so expire() looks only at the expired ones.  A record on hold() does not
+   * expire until its hold ends, so a transaction the client holds for longer than the window is still not
+   * advertised back to the peers that advertised it to us when it is released.  All calls from one thread.
    */
   class transaction_inventory
   {
@@ -1254,6 +1256,8 @@ namespace graphene { namespace net {
       // Word kinds * w + kind holds the bits of slots 64 * w to 64 * w + 63
       mutable boost::container::small_vector<uint64_t, kinds> bits;
       mutable fc::time_point_sec last_recorded;
+      // see hold(); fc::time_point_sec() when not held
+      mutable fc::time_point_sec held_until;
     };
 
     slot_type acquire_slot();
@@ -1278,6 +1282,13 @@ namespace graphene { namespace net {
     /// advertised it instead, so it no longer counts against the peer's limit of advertisements to us
     /// but we still don't advertise it back
     void mark_received(const item_hash_t& item);
+    /// Keeps the record of @p item, if there is one, from expiring until end_hold() or, at the latest, until the
+    /// window has passed since @p until (when the transaction expires, so the record of one that is never released
+    /// goes too)
+    void hold(const item_hash_t& item, fc::time_point_sec until);
+    /// Ends the hold on the record of @p item, if there is one, keeping it as if a peer had been recorded in it at
+    /// @p now, so it still says who advertised it to us when its transaction is advertised
+    void end_hold(const item_hash_t& item, fc::time_point_sec now);
 
     /// Forgets the records nobody was recorded in since before @p oldest_to_keep
     void expire(fc::time_point_sec oldest_to_keep);
