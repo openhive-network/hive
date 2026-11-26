@@ -5,6 +5,7 @@ disconnects peers, and which options an operator can set. It describes limits an
 of the attacks some of them answer. Each limit is defined in `include/graphene/net/config.hpp`, grouped by the
 subsystem that owns it, and each `node_configuration` option in `include/graphene/net/node_configuration.hpp`.
 Keep this document, `config.hpp` and the code in step: a new limit or option gets a row in the tables below.
+`check_readme_constants.sh` lists each define of `config.hpp` without a row in the tables, and each row naming none.
 
 ## Files
 
@@ -68,7 +69,10 @@ arriving slower holds nothing. A copy that completes past its request's deadline
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
 replies), and only once another peer delivered that item and it passed validation within
 `UNAVAILABLE_ANSWER_LIFETIME_SEC` of the answer (`record_item_shown_available()`); until then, and for an item nobody
-delivers, the answer only demotes the peer. An honest peer answers so for an item that left its cache, as would every
+delivers, the answer only demotes the peer. For a transaction the answer is a strike only from a peer whose hello says
+its transaction cache keeps items for a fixed time (`HELLO_KEEPS_TRANSACTIONS_BY_TIME`); a node whose cache expires by
+block count can lose a transaction within seconds of advertising it, so its answer only demotes it. Blocks are judged
+alike from every peer. An honest peer answers so for an item that left its cache, as would every
 other peer it reached. A peer that advertises ids nobody has is so not disconnected for it: the demotion leaves it one
 request window of transactions per `UNAVAILABLE_ITEM_DEMOTION_SEC`, and blocks only when no other peer has them; its
 advertisements stay within `MAX_TRANSACTION_INVENTORY_PER_PEER`, a request it never answers ends its connection at the
@@ -546,6 +550,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MINIMUM_PROTOCOL_VERSION` | `106` | - | oldest peer version accepted | n/a |
 | `GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES` | `"defers_transaction_replies"` | hello key | peer queues replies as its queue drains; enables our byte window | n/a |
 | `GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY` | `"understands_item_busy"` | hello key | peer understands item_busy_message | n/a |
+| `GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME` | `"keeps_transactions_by_time"` | hello key | peer's transaction cache keeps items for a fixed time; only such a peer is struck for transactions | n/a |
 | `ENABLE_P2P_DEBUGGING_API` | `1` | flag | debugging code for tests | n/a |
 | `MAX_MESSAGE_SIZE` | `(1024*1024*2 + 20)` | bytes | largest message read | inherited/reasoned |
 
@@ -656,6 +661,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_PREFETCH` | `(100* MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME)` | blocks | sync blocks prefetched | inherited/reasoned |
 | `GRAPHENE_NET_FUTURE_SYNC_BLOCKS_GRACE_PERIOD_SEC` | `(60 * 60)` | s | clock skew allowed in sync | inherited/reasoned |
 | `GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS` | `20` | blocks | advertised ids past our head | inherited/reasoned |
+| `GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED` | `64` | blocks | refused blocks remembered (by id and legacy hash) so they are not fetched again | reasoned |
 | `GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS` | `1000` | ms | first block request deadline (doubles) | reasoned |
 | `GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK` | `3` | requests | concurrent requests for one block | reasoned |
 | `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block waits this long for a proven advertiser | reasoned |

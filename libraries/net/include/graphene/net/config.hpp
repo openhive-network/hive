@@ -65,6 +65,15 @@
 #define GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY             "understands_item_busy"
 
 /**
+ * The key of the hello's user_data by which a node says its transaction message cache keeps a transaction for a fixed
+ * time (GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC), however many blocks pass.  Only such a peer is struck for
+ * answering item_not_available for a transaction it advertised that another peer then delivers: a node without the
+ * key expires its cache by block count, so a transaction it advertised can leave its cache within seconds, and its
+ * answer only demotes it.  Blocks are judged alike from every peer.  Older nodes ignore keys they don't know.
+ */
+#define GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME        "keeps_transactions_by_time"
+
+/**
  * Define this to enable debugging code in the p2p network interface.
  * This is code that would never be executed in normal operation, but is
  * used for automated testing (creating artificial net splits,
@@ -781,7 +790,9 @@
 // elsewhere: another peer delivers it and the chain accepts it (a transaction it validated, or a block pushed onto the
 // chain we follow) within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC of the answer.  An honest peer answers so for an
 // item that left its cache, and so would every other peer it had reached, so an item nobody delivers costs the peers
-// that answered for it only the demotion.  A peer that advertises ids nobody has is not disconnected for it: the
+// that answered for it only the demotion.  For a transaction, it is a strike only from a peer that says its
+// transaction cache keeps items for a fixed time (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME); from any other it is
+// only the demotion.  A peer that advertises ids nobody has is not disconnected for it: the
 // demotion leaves it one request window of transactions per GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, and blocks
 // only when no other peer has them; its advertisements stay within GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_PER_PEER; a
 // request it never answers ends its connection at the request timeout; and while our head is behind, the peer

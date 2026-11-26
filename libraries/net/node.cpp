@@ -3604,6 +3604,7 @@ namespace graphene { namespace net {
       user_data["last_available_zstd_compression_dictionary_number"] = hive::chain::get_last_available_zstd_compression_dictionary_number();
       user_data[GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES] = true;
       user_data[GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY] = true;
+      user_data[GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME] = true;
 
       return user_data;
     }
@@ -3636,6 +3637,7 @@ namespace graphene { namespace net {
       const auto says = [&](const char* key) { return user_data.contains(key) && user_data[key].as_bool(); };
       originating_peer->received_transaction_size.set_peer_defers_replies(says(GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES));
       originating_peer->understands_item_busy = says(GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY);
+      originating_peer->keeps_transactions_by_time = says(GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME);
     }
 
     // Returns whether @p received_hello, a hello or legacy hello, was refused undecoded: a hello after the peer's
@@ -5689,7 +5691,8 @@ namespace graphene { namespace net {
     // @p item, delivered by @p delivering_peer, passed validation: a transaction the chain accepted, or a block pushed
     // onto the chain we follow.  Each other peer that answered item_not_available for it within
     // GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC, and delivered nothing we asked for since, withheld an item that was
-    // available, and is struck (record_withholding_strike())
+    // available, and is struck (record_withholding_strike()).  Answers for transactions are kept only from peers whose
+    // transaction cache keeps items for a fixed time (record_unavailable_advertised_item())
     void node_impl::record_item_shown_available(const item_id& item, const node_id_t& delivering_peer)
     {
       VERIFY_CORRECT_THREAD();
@@ -5883,8 +5886,11 @@ namespace graphene { namespace net {
     // it for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC); a peer that is only busy says so instead
     // (on_item_busy_message()).  The answer is a strike only if another peer then delivers the item and it passes
     // validation (record_item_shown_available()): an honest peer answers so for an item that left its cache since it
-    // advertised it, as would every other peer it reached.  The demotion alone keeps a peer that advertises items
-    // nobody has from holding our requests, and the fetch gate's headroom, for more than one window per demotion
+    // advertised it, as would every other peer it reached.  For a transaction, only from a peer whose transaction cache
+    // keeps items for a fixed time (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME): one that expires its cache by block
+    // count can lose a transaction within seconds of advertising it, so its answer is not kept and only demotes it.
+    // The demotion alone keeps a peer that advertises items nobody has from holding our requests, and the fetch gate's
+    // headroom, for more than one window per demotion
     void node_impl::record_unavailable_advertised_item(peer_connection* peer, const item_id& item)
     {
       VERIFY_CORRECT_THREAD();
@@ -5894,7 +5900,11 @@ namespace graphene { namespace net {
       if (item.item_type == block_message_type)
         peer->deprioritize_block_fetching();
       else
+      {
         peer->transaction_fetching_inhibited_until = std::max(peer->transaction_fetching_inhibited_until, now + demotion);
+        if (!peer->keeps_transactions_by_time)
+          return;
+      }
       _unavailable_answers.record(item, peer->node_id, now);
     }
 
