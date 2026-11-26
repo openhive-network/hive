@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 using graphene::net::item_id;
 using graphene::net::message_in_progress;
@@ -395,6 +396,35 @@ BOOST_AUTO_TEST_CASE( block_requests_sent_when_written )
   BOOST_CHECK( requested.block_request_sent( second ) == at( 2 ) );
   requested.erase( requested.find( first ) );
   BOOST_CHECK( !requested.block_request_sent( first ) );
+}
+
+/// The block a block message arriving from the peer answers is the first one requested among those whose request was
+/// written: the first of one request for several, as they were inserted (whatever their hashes), never one still
+/// queued, and the next one once it is erased
+BOOST_AUTO_TEST_CASE( oldest_written_block_request_is_the_one_answered )
+{
+  const fc::time_point start = fc::time_point::now();
+  std::vector< item_id > blocks;
+  for( const char* name : { "c", "a", "d", "b" } )
+    blocks.emplace_back( graphene::net::block_message_type, fc::ripemd160::hash( std::string( name ) ) );
+  const item_id transaction( graphene::net::trx_message_type, fc::ripemd160::hash( std::string( "t" ) ) );
+
+  requested_items requested;
+  BOOST_CHECK( !requested.oldest_written_block_request() );
+  requested.insert( transaction, start );
+  for( size_t i = 0; i < 3; ++i )
+    requested.insert( blocks[ i ], start, fc::seconds( 1 ) );
+  BOOST_CHECK( !requested.oldest_written_block_request() ); // still queued
+  requested.record_block_requests_written( start, start + fc::milliseconds( 10 ) );
+  requested.insert( blocks[ 3 ], start + fc::seconds( 1 ), fc::seconds( 1 ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 0 ] );
+  requested.erase( requested.find( blocks[ 0 ] ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 1 ] );
+  requested.erase( requested.find( blocks[ 1 ] ) );
+  requested.erase( requested.find( blocks[ 2 ] ) );
+  BOOST_CHECK( !requested.oldest_written_block_request() ); // the last one is still queued
+  requested.record_block_requests_written( start + fc::seconds( 1 ), start + fc::seconds( 2 ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 3 ] );
 }
 
 /// The requested items count their transactions, which is what the window is judged on, and the blocks apart.

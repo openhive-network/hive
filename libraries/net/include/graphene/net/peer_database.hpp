@@ -115,7 +115,8 @@ namespace graphene { namespace net {
 
     void erase(const fc::ip::endpoint& endpointToErase);
 
-    /// Stores @p updatedRecord, its last_error cut by bounded_peer_error().  A new endpoint past
+    /// Stores @p updatedRecord, its last_error cut by bounded_peer_error() and its last_seen_time no later than now (as
+    /// open() loads the records).  A new endpoint past
     /// GRAPHENE_NET_MAX_PEERDB_SIZE records takes the place of one the eviction guard doesn't keep, seen least recently,
     /// one that never answered our dial first; one that never answered itself takes only such a place.  With no place
     /// it is stored only if the guard keeps it, else dropped.

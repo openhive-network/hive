@@ -2217,7 +2217,9 @@ namespace graphene { namespace net {
     // (requested_items::timed_out()): it takes no place among the outstanding ones, doesn't count towards the next
     // request's deadline and doesn't keep the block from being overdue.
     // While a copy from a peer with an outstanding request is arriving at a rate that completes it within the request
-    // timeout of the block's first request, the block is not asked of another advertiser before then: a large block on
+    // timeout of the block's first request, the block is not asked of another advertiser before then (a block message
+    // arriving is taken for a copy of the peer's first written block request, requested_items::
+    // oldest_written_block_request(), not of the blocks requested after it): a large block on
     // a link of ours slower than it takes to arrive within a deadline is not fetched several times at once.  A copy that
     // slows down so that it would complete later releases the block at once, and nothing holds it past that bound
     void node_impl::rerequest_overdue_blocks(fc::time_point now, fc::time_point& next_check)
@@ -2238,7 +2240,10 @@ namespace graphene { namespace net {
       for (const peer_connection_ptr& peer : _active_connections)
         if (peer->items_requested_from_peer.blocks() != 0)
         {
+          // the block arriving answers the first written request, whichever block arrives
           const message_in_progress* download = peer->get_block_message_in_progress();
+          const std::optional<item_id> downloading = download ? peer->items_requested_from_peer.oldest_written_block_request()
+                                                              : std::nullopt;
           for (const auto& [item, requested] : peer->items_requested_from_peer)
             if (item.item_type == block_message_type)
             {
@@ -2250,7 +2255,7 @@ namespace graphene { namespace net {
               requests.first_leaves_outstanding = std::min(requests.first_leaves_outstanding, requested + request_timeout);
               const std::optional<fc::time_point> sent = peer->items_requested_from_peer.block_request_sent(item);
               requests.all_overdue = std::max(requests.all_overdue, sent.value_or(now) + peer->items_requested_from_peer.block_deadline(item));
-              if (sent && download)
+              if (downloading == item)
                 requests.copy_expected = std::min(requests.copy_expected, expected_arrival(*download, now).value_or(fc::time_point::maximum()));
             }
         }
@@ -3034,11 +3039,13 @@ namespace graphene { namespace net {
         for (const handshaking_inbound_connection& connection : held)
           held_addresses.push_back(connection.address);
         // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
-        // let past it there (accept_hello_over_host_limit())
+        // let past it there (accept_hello_over_host_limit()); otherwise an IPv6 /64, not the host's /48, is limited,
+        // so nodes of one provider /48 redialing us at once are taken on
         const bool host_at_hard_limit =
           exceeds_connections_per_host(address, get_connection_addresses(true), _node_configuration.maximum_connections_per_host);
-        if (exceeds_connections_per_host(address, held_addresses,
-                                         host_at_hard_limit ? 1 : GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
+        if (host_at_hard_limit ? exceeds_connections_per_host(address, held_addresses, 1)
+                               : exceeds_handshaking_connections_per_host(address, held_addresses,
+                                                                          GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
           return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
                                     : "too many connections from its host are handshaking";
       }
@@ -3214,25 +3221,41 @@ namespace graphene { namespace net {
     }
 
     // Whether a hello from a peer dialing us from @p address, or its connection at accept, is past its network group's
-    // share of the connections whose hello we accepted (GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT); those outside the
-    // group limits and @p excluded don't count.  The caller exempts the operator-configured peers
+    // share of the inbound connections whose hello we accepted (GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT); those
+    // outside the group limits, the operator-configured ones and @p excluded don't count, and neither do those we
+    // dialed: on a network of few groups our dials would leave peers dialing us no room.  While the per-host limit
+    // may be relaxed, the share gives way when the connections held and the peer database's candidates span too few
+    // groups to fill the slots under it (get_relaxed_connections_per_group()).  The caller exempts the
+    // operator-configured peers
     bool node_impl::exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded)
     {
       VERIFY_CORRECT_THREAD();
       if (is_outside_group_limits(address))
         return false;
-      std::vector<fc::ip::address> counted;
+      std::vector<fc::ip::address> inbound;
       for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
         for (const peer_connection_ptr& peer : *connections)
         {
           const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
-          if (peer.get() == excluded || !remote_endpoint ||
+          if (peer.get() == excluded || !remote_endpoint || peer->direction != peer_connection_direction::inbound ||
               peer->their_state != peer_connection::their_connection_state::connection_accepted ||
               is_outside_group_limits(remote_endpoint->get_address()) || is_operator_configured_peer(peer.get()))
             continue;
-          counted.push_back(remote_endpoint->get_address());
+          inbound.push_back(remote_endpoint->get_address());
         }
-      return exceeds_connections_per_group(address, counted, get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections));
+      const uint32_t maximum_connections = _node_configuration.maximum_number_of_connections;
+      if (!exceeds_connections_per_group(address, inbound, get_maximum_connections_per_group(maximum_connections)))
+        return false;
+      if (!_node_configuration.relax_per_host_limit)
+        return true;
+      std::vector<fc::ip::address> reachable{address};
+      for (const fc::ip::address& held : get_connection_addresses(false, excluded))
+        if (!is_outside_group_limits(held))
+          reachable.push_back(held);
+      for (const potential_peer_record& record : _potential_peer_db)
+        if (!is_outside_group_limits(record.endpoint.get_address()))
+          reachable.push_back(record.endpoint.get_address());
+      return exceeds_connections_per_group(address, inbound, get_relaxed_connections_per_group(reachable, maximum_connections));
     }
 
     // A relaxed per-host limit (relax_per_host_limit) spreads connections over hosts while other hosts can fill the slots, and gives way
@@ -3372,20 +3395,23 @@ namespace graphene { namespace net {
            ("host", connection_host_of(refused_address))("limit", _node_configuration.maximum_connections_per_host));
     }
 
-    // merge addresses received from a peer into our database
+    // merge addresses received from a peer into our database; a time they were seen that lies ahead is taken as now,
+    // as the database stores it
     bool node_impl::merge_address_info_with_potential_peer_database(const std::vector<address_info> addresses)
     {
       VERIFY_CORRECT_THREAD();
       bool new_information_received = false;
+      const fc::time_point_sec now(fc::time_point::now());
       for (const address_info& address : addresses)
       {
         if (address.firewalled == graphene::net::firewalled_state::not_firewalled &&
             !_potential_peer_db.is_own_endpoint(address.remote_endpoint))
         {
           potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(address.remote_endpoint);
-          if (address.last_seen_time > updated_peer_record.last_seen_time)
+          const fc::time_point_sec last_seen_time = std::min(address.last_seen_time, now);
+          if (last_seen_time > updated_peer_record.last_seen_time)
             new_information_received = true;
-          updated_peer_record.last_seen_time = std::max(address.last_seen_time, updated_peer_record.last_seen_time);
+          updated_peer_record.last_seen_time = std::max(last_seen_time, updated_peer_record.last_seen_time);
           _potential_peer_db.update_entry(updated_peer_record);
         }
       }
@@ -10547,7 +10573,7 @@ namespace graphene { namespace net {
     if (item.item_type == trx_message_type)
       ++_transactions;
     else
-      _block_requests.emplace(item, block_request{block_deadline, fc::time_point()});
+      _block_requests.emplace(item, block_request{block_deadline, fc::time_point(), _next_block_request_sequence++});
   }
 
   void requested_items::clear()
@@ -10585,6 +10611,19 @@ namespace graphene { namespace net {
     if (iter != _block_requests.end() && iter->second.written != fc::time_point())
       return iter->second.written;
     return std::nullopt;
+  }
+
+  std::optional<item_id> requested_items::oldest_written_block_request() const
+  {
+    std::optional<item_id> oldest;
+    uint64_t oldest_sequence = 0;
+    for (const auto& [item, request] : _block_requests)
+      if (request.written != fc::time_point() && (!oldest || request.sequence < oldest_sequence))
+      {
+        oldest = item;
+        oldest_sequence = request.sequence;
+      }
+    return oldest;
   }
 
   std::optional<item_id> requested_items::timed_out(fc::time_point now, fc::microseconds timeout,
@@ -11129,7 +11168,8 @@ namespace graphene { namespace net {
     return false;
   }
 
-  fc::ip::address connection_host_of(const fc::ip::address& address)
+  // connection_host_of() with an IPv6 prefix of @p ipv6_prefix_bytes
+  static fc::ip::address host_of(const fc::ip::address& address, size_t ipv6_prefix_bytes)
   {
     if (address.is_ipv4())
       return address;
@@ -11140,12 +11180,17 @@ namespace graphene { namespace net {
     const fc::array<uint8_t, 16>& bytes = address.get_ipv6().addr;
     if (bytes.data[0] == 0xFE && (bytes.data[1] & 0xC0) == 0x80) // link-local: every machine has fe80::/64
       return address;
-    static_assert(GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH <= 128,
-                  "the IPv6 host prefix is whole bytes of an address");
     std::array<uint8_t, 16> prefix;
     std::copy(address.get_ipv6().addr.begin(), address.get_ipv6().addr.end(), prefix.begin());
-    std::fill(prefix.begin() + GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH / 8, prefix.end(), uint8_t(0));
+    std::fill(prefix.begin() + ipv6_prefix_bytes, prefix.end(), uint8_t(0));
     return fc::ip::address(fc::ip::ipv6_address(prefix));
+  }
+
+  fc::ip::address connection_host_of(const fc::ip::address& address)
+  {
+    static_assert(GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH <= 128,
+                  "the IPv6 host prefix is whole bytes of an address");
+    return host_of(address, GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH / 8);
   }
 
   // 0.0.0.0/8 (dialing 0.0.0.0 reaches this machine, as loopback does), 100.64.0.0/10 (shared by a carrier's
@@ -11225,6 +11270,18 @@ namespace graphene { namespace net {
     const size_t held_to_host = std::count_if(held_addresses.begin(), held_addresses.end(),
                                               [&host](const fc::ip::address& held) { return connection_host_of(held) == host; });
     return held_to_host >= maximum_connections_per_host;
+  }
+
+  bool exceeds_handshaking_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& handshaking_addresses,
+                                                uint32_t maximum_handshaking_connections_per_host)
+  {
+    static_assert(GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH <= 128,
+                  "the IPv6 handshaking host prefix is whole bytes of an address");
+    const size_t prefix_bytes = GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH / 8;
+    const fc::ip::address host = host_of(address, prefix_bytes);
+    const size_t handshaking_from_host = std::count_if(handshaking_addresses.begin(), handshaking_addresses.end(),
+                                                       [&](const fc::ip::address& held) { return host_of(held, prefix_bytes) == host; });
+    return handshaking_from_host >= maximum_handshaking_connections_per_host;
   }
 
   address_subnet address_subnet::from_string(const std::string& text)
@@ -11521,6 +11578,26 @@ namespace graphene { namespace net {
   uint32_t get_maximum_connections_per_group(uint32_t maximum_connections)
   {
     return static_cast<uint32_t>((uint64_t(maximum_connections) * GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT + 99) / 100);
+  }
+
+  uint32_t get_relaxed_connections_per_group(const std::vector<fc::ip::address>& addresses, uint32_t maximum_connections)
+  {
+    const uint32_t share = get_maximum_connections_per_group(maximum_connections);
+    if (share == 0)
+      return share;
+    const size_t groups_to_fill = (maximum_connections + share - 1) / share;
+    std::vector<fc::ip::address> groups;
+    for (const fc::ip::address& address : addresses)
+    {
+      const fc::ip::address group = connection_network_group_of(address);
+      if (std::find(groups.begin(), groups.end(), group) != groups.end())
+        continue;
+      groups.push_back(group);
+      if (groups.size() >= groups_to_fill)
+        return share;
+    }
+    const uint32_t spanned = std::max<uint32_t>(static_cast<uint32_t>(groups.size()), 1);
+    return std::max(share, (maximum_connections + spanned - 1) / spanned);
   }
 
   bool exceeds_connections_per_group(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,

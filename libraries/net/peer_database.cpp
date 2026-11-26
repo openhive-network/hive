@@ -112,6 +112,13 @@ namespace graphene { namespace net {
       return fc::log_context(fc::variant(fields));
     }
 
+    /// @p record seen no later than now: a time a peer gave us may lie ahead, and would keep the record from ever being
+    /// the least recently seen one (eviction_order)
+    void clamp_last_seen_time(potential_peer_record& record)
+    {
+      record.last_seen_time = std::min(record.last_seen_time, fc::time_point_sec(fc::time_point::now()));
+    }
+
     /// whether the endpoint of @p record answered a dial of ours at least once
     bool has_answered(const potential_peer_record& record)
     {
@@ -266,6 +273,7 @@ namespace graphene { namespace net {
               // older versions kept errors of any size
               if (record.last_error)
                 record.last_error = bounded_peer_error(*record.last_error);
+              clamp_last_seen_time(record);
               // older versions stored the node's own addresses, which it would then keep dialing
               if (is_own_endpoint(record.endpoint))
                 dlog("dropping own endpoint ${endpoint} from peer database", ("endpoint", record.endpoint));
@@ -370,6 +378,7 @@ namespace graphene { namespace net {
       potential_peer_record bounded_record = updatedRecord;
       if (bounded_record.last_error)
         bounded_record.last_error = bounded_peer_error(*bounded_record.last_error);
+      clamp_last_seen_time(bounded_record);
       auto& endpoint_idx = _potential_peer_set.get<endpoint_index>();
       auto iter = endpoint_idx.find(bounded_record.endpoint);
       if (iter != endpoint_idx.end())

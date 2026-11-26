@@ -16,8 +16,10 @@ using graphene::net::connection_network_group_of;
 using graphene::net::exceeds_connections_per_group;
 using graphene::net::connection_selection_limits;
 using graphene::net::exceeds_connections_per_host;
+using graphene::net::exceeds_handshaking_connections_per_host;
 using graphene::net::get_connection_spread;
 using graphene::net::get_maximum_connections_per_group;
+using graphene::net::get_relaxed_connections_per_group;
 using graphene::net::get_relaxed_connections_per_host;
 using graphene::net::handshaking_inbound_connection;
 using graphene::net::host_limited_connection;
@@ -380,6 +382,29 @@ BOOST_AUTO_TEST_CASE( ipv6_slash_64s_of_one_slash_48_are_one_host )
   BOOST_CHECK_EQUAL( count_on_host( selected, host ), 0u );
 }
 
+/// Handshaking inbound connections are bounded per /64, not per /48: three nodes in different /64s of one /48 dialing at
+/// once are all taken on, while a third from one /64 is past the bound; IPv4 addresses and IPv4-mapped ones stay one host
+BOOST_AUTO_TEST_CASE( handshaking_connections_bounded_per_slash_64 )
+{
+  const uint32_t bound = GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST;
+  BOOST_REQUIRE_EQUAL( bound, 2u );
+  std::vector< fc::ip::address > handshaking;
+  for( int i = 1; i <= 3; ++i )
+  {
+    const fc::ip::address node = address( "2a01:4f8:172:" + std::to_string( i ) + "::1" );
+    BOOST_CHECK_MESSAGE( !exceeds_handshaking_connections_per_host( node, handshaking, bound ), std::string( node ) << " was refused" );
+    handshaking.push_back( node );
+  }
+  BOOST_CHECK( !exceeds_handshaking_connections_per_host( address( "2a01:4f8:172:1::2" ), handshaking, bound ) );
+  handshaking.push_back( address( "2a01:4f8:172:1::2" ) );
+  BOOST_CHECK( exceeds_handshaking_connections_per_host( address( "2a01:4f8:172:1:ffff::3" ), handshaking, bound ) );
+  BOOST_CHECK( !exceeds_handshaking_connections_per_host( address( "2a01:4f8:172:4::1" ), handshaking, bound ) );
+
+  const std::vector< fc::ip::address > ipv4 = { address( "198.51.100.1" ), address( "::ffff:198.51.100.1" ) };
+  BOOST_CHECK( exceeds_handshaking_connections_per_host( address( "198.51.100.1" ), ipv4, bound ) );
+  BOOST_CHECK( !exceeds_handshaking_connections_per_host( address( "198.51.100.2" ), ipv4, bound ) );
+}
+
 /// 100 /48s of one /32 are 100 hosts of one network group: while candidates in 10 other groups are available, the
 /// group gets 2 of the 20 slots, and so does each other group once those run short; with that group alone, it gets them all
 BOOST_AUTO_TEST_CASE( outbound_connections_spread_over_network_groups )
@@ -484,6 +509,51 @@ BOOST_AUTO_TEST_CASE( inbound_network_group_share )
   BOOST_CHECK( !exceeds_connections_per_group( address( "2a01:4f9::1" ), accepted, share ) );
   BOOST_CHECK( !exceeds_connections_per_group( address( "198.51.100.1" ), accepted, share ) );
   BOOST_CHECK( !exceeds_connections_per_group( address( "2a01:4f8:ffff::1" ), accepted, 0 ) );
+}
+
+/// A node with p2p-max-connections=10 whose connections and candidates are all in one /16 (a private network) lets
+/// that group take inbound connections up to its maximum, not only its share of 3; with two groups each may take 5,
+/// and from four groups on, enough to fill the slots under it, the share of 3 holds
+BOOST_AUTO_TEST_CASE( inbound_network_group_share_gives_way_to_few_groups )
+{
+  const uint32_t maximum = 10;
+  const uint32_t share = get_maximum_connections_per_group( maximum );
+  BOOST_REQUIRE_EQUAL( share, 3u );
+
+  std::vector< fc::ip::address > private_network;
+  for( int i = 1; i <= 30; ++i )
+    private_network.push_back( address( "10.1.0." + std::to_string( i ) ) );
+  const uint32_t relaxed = get_relaxed_connections_per_group( private_network, maximum );
+  BOOST_CHECK_EQUAL( relaxed, maximum );
+  std::vector< fc::ip::address > inbound;
+  for( const fc::ip::address& peer : private_network )
+    if( !exceeds_connections_per_group( peer, inbound, relaxed ) )
+      inbound.push_back( peer );
+  BOOST_CHECK_EQUAL( inbound.size(), size_t( maximum ) );
+
+  std::vector< fc::ip::address > two_groups = private_network;
+  two_groups.push_back( address( "10.2.0.1" ) );
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( two_groups, maximum ), 5u );
+
+  std::vector< fc::ip::address > three_groups = two_groups;
+  three_groups.push_back( address( "192.168.0.1" ) );
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( three_groups, maximum ), 4u );
+
+  std::vector< fc::ip::address > four_groups = three_groups;
+  four_groups.push_back( address( "2a01:4f8::1" ) );
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( four_groups, maximum ), share );
+  inbound.clear();
+  for( const fc::ip::address& peer : private_network )
+    if( !exceeds_connections_per_group( peer, inbound, get_relaxed_connections_per_group( four_groups, maximum ) ) )
+      inbound.push_back( peer );
+  BOOST_CHECK_EQUAL( inbound.size(), size_t( share ) );
+
+  // at the default 200 connections a share of 50 takes four groups to fill
+  std::vector< fc::ip::address > default_groups = { address( "198.51.100.1" ), address( "198.52.100.1" ), address( "198.53.100.1" ) };
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( default_groups, 200 ), 67u );
+  default_groups.push_back( address( "198.54.100.1" ) );
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( default_groups, 200 ), 50u );
+  BOOST_CHECK_EQUAL( get_relaxed_connections_per_group( default_groups, 0 ), 0u );
 }
 
 /// Candidates on 2 hosts only, 10 on each: the default (relaxed) limit fills all 20 slots, 10 per host, while a hard

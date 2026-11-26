@@ -203,13 +203,22 @@
  */
 #define GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS 32
 /**
- * How many of those may come from one host (connection_host_of()) at once, unless its address is exempt from the
- * per-host limit or the limit is 0; one past it is closed at accept, before the node-wide limit closes anything for
- * it.  A host that already holds as many connections whose hello we accepted as a hard per-host limit allows
+ * How many of those may come from one address at once (an IPv4 address, or the
+ * GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH prefix of an IPv6 one, see
+ * exceeds_handshaking_connections_per_host()), unless it is exempt from the per-host limit or the limit is 0; one past
+ * it is closed at accept, before the node-wide limit closes anything for it.  A host (connection_host_of()) that
+ * already holds as many connections whose hello we accepted as a hard per-host limit allows
  * (node_configuration::relax_per_host_limit false) may have one, to be told so in the rejection of its hello.
  * Basis: unvalidated.
  */
 #define GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST 2
+/**
+ * The prefix length of the IPv6 block that counts as one address for GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST:
+ * the /64 one machine is given, not the /48 of the per-host limit, so that nodes of different customers of a provider
+ * /48 dialing us at once, after a restart say, are not closed at accept.  A multiple of 8.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH     64
 /**
  * How often, at most, a node closing inbound connections at accept, or handshaking ones to take on new ones (see above),
  * warns that it does, with their count
@@ -261,6 +270,15 @@
  * Basis: reasoned.
  */
 #define GRAPHENE_NET_CONNECTION_BUFFER_SIZE                  (64 * 1024)
+/**
+ * How long, at most, a connection's read loop waits for the task it posts when it lets the other tasks of the p2p
+ * thread run (every 256 messages handled in a row).  fc runs tasks in the order they were posted, whatever priority
+ * they ask for, so that task runs once the tasks ready before it did, and those posted after it don't hold the loop.
+ * The task asks for the lowest priority: should that be applied, it would run only once no other task is ready, and
+ * the wait ends after this long instead, the loop then going on in its turn.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS             10
 
 /**
  * The prefix length of the IPv6 block that counts as one host (connection_host_of()).  Providers give one customer a
@@ -296,13 +314,16 @@
  */
 #define GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP  2
 /**
- * The share, in percent of maximum_number_of_connections (rounded up), of the connections whose hello we accepted,
- * inbound and outbound, that one network group may hold for a hello from a peer dialing us to be accepted; past it the
- * hello is rejected with too_many_connections_from_host, and an inbound connection from a group at it is closed at
- * accept.  With the default 200 connections that is 50 per group: a node then needs peers from at least four groups to
- * fill its slots, and the honest peers of one hosting provider block only reach it on a node that accepts over 50 of
- * them, more than the connections most nodes hold altogether (20 dialed plus those dialing in).  The same exemptions
- * as above.
+ * The share, in percent of maximum_number_of_connections (rounded up), of the inbound connections whose hello we
+ * accepted that one network group may hold for a hello from a peer dialing us to be accepted; past it the hello is
+ * rejected with too_many_connections_from_host, and an inbound connection from a group at it is closed at accept.  The
+ * connections we dialed don't count against it.  With the default 200 connections that is 50 per group: a node then
+ * needs peers from at least four groups to fill its slots, and the honest peers of one hosting provider block only
+ * reach it on a node that accepts over 50 of them, more than the connections most nodes hold altogether (20 dialed
+ * plus those dialing in).  While node_configuration::relax_per_host_limit is set, the share gives way when the
+ * connections held and the peer database's candidates span fewer groups than it takes to fill the slots under it (a
+ * testnet or private network in one /16): a group may then hold maximum_number_of_connections divided by the groups
+ * there are, rounded up (get_relaxed_connections_per_group()).  The same exemptions as above.
  * Basis: reasoned.
  */
 #define GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT             25

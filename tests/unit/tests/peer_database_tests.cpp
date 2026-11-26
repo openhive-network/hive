@@ -9,6 +9,7 @@
 #include <fc/io/json.hpp>
 #include <fc/log/appender.hpp>
 #include <fc/log/logger.hpp>
+#include <fc/thread/thread.hpp>
 
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -493,6 +494,45 @@ BOOST_AUTO_TEST_CASE( refused_endpoints_dropped_on_load )
   BOOST_CHECK( endpoints_in( db ) == expected );
   for( const std::string& text : refused )
     BOOST_CHECK_MESSAGE( !db.lookup_entry_for_endpoint( endpoint::from_string( text ) ).valid(), text );
+}
+
+/// A time a record was seen that lies ahead, as a peer's address message may give it, is stored as now, by update_entry()
+/// as by open(). Such records are then the least recently seen ones once time passes, and a full database evicts them
+/// for endpoints heard of later, as the eviction order says, instead of each newcomer taking the place of the last
+BOOST_AUTO_TEST_CASE( last_seen_time_ahead_is_stored_as_now )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  const uint32_t ahead = fc::time_point_sec( fc::time_point::now() + fc::days( 365 ) ).sec_since_epoch();
+  peer_database db;
+  db.open( peers_file );
+  for( uint32_t i = 0; i < bound; ++i )
+    db.update_entry( heard_of( ipv4_endpoint( 0x0a000000 + i, 2001 ), ahead ) );
+  BOOST_REQUIRE_EQUAL( db.size(), size_t( bound ) );
+  fc::time_point_sec latest_stored;
+  for( auto iter = db.begin(); iter != db.end(); ++iter )
+    latest_stored = std::max( latest_stored, iter->last_seen_time );
+  BOOST_CHECK_LE( latest_stored.sec_since_epoch(), fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() );
+
+  // endpoints heard of a second later are newer than all of those
+  while( fc::time_point_sec( fc::time_point::now() ) <= latest_stored )
+    fc::usleep( fc::milliseconds( 50 ) );
+  const endpoint first_newcomer = ipv4_endpoint( 0x0b000000, 2001 );
+  const endpoint second_newcomer = ipv4_endpoint( 0x0b000001, 2001 );
+  db.update_entry( heard_of( first_newcomer, fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() ) );
+  db.update_entry( heard_of( second_newcomer, fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() ) );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  BOOST_CHECK_MESSAGE( db.lookup_entry_for_endpoint( first_newcomer ).valid(), "the first newcomer was evicted for the second" );
+  BOOST_CHECK( db.lookup_entry_for_endpoint( second_newcomer ).valid() );
+  db.close();
+
+  fc::json::save_to_file( std::vector<potential_peer_record>{ heard_of( ipv4_endpoint( 0x0c000000, 2001 ), ahead ) }, peers_file );
+  peer_database loaded;
+  loaded.open( peers_file );
+  const fc::optional<potential_peer_record> record = loaded.lookup_entry_for_endpoint( ipv4_endpoint( 0x0c000000, 2001 ) );
+  BOOST_REQUIRE( record.valid() );
+  BOOST_CHECK_LE( record->last_seen_time.sec_since_epoch(), fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() );
 }
 
 BOOST_AUTO_TEST_SUITE_END()
