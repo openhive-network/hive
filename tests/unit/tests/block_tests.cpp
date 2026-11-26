@@ -446,6 +446,107 @@ BOOST_AUTO_TEST_CASE( fork_database_heads_ordered_by_number_then_id )
   }
 }
 
+/// A block whose parent was removed alone has a parent link that expired, which ends its branch: no walk over the
+/// stored blocks follows it further. Nothing is found on the main branch below it, no range of blocks or synopsis is
+/// made of it, no pair of branches leads from it to another block, and the head isn't popped onto the missing block.
+BOOST_AUTO_TEST_CASE( fork_database_walks_end_at_removed_parent )
+{
+  try {
+    const auto root = empty_block_on( block_id_type(), HIVE_INIT_MINER_NAME );
+    const auto a2 = empty_block_on( root->get_block_id(), "producera" );
+    const auto a3 = empty_block_on( a2->get_block_id(), "producera" );
+    const auto a4 = empty_block_on( a3->get_block_id(), "producera" );
+    const auto b2 = empty_block_on( root->get_block_id(), "producerb" );
+    fork_database fork_db;
+    fork_db.start_block( root );
+    for( const auto& block : { a2, a3, a4, b2 } )
+      fork_db.push_block( block );
+    BOOST_REQUIRE( fork_db.head()->get_block_id() == a4->get_block_id() );
+    fork_db.remove( a3->get_block_id() );
+    BOOST_REQUIRE( fork_db.fetch_block( a4->get_block_id() )->prev.expired() );
+
+    BOOST_CHECK( !fork_db.walk_main_branch_to_num( 2 ) );
+    // two blocks at that height, so the main branch is walked to find it
+    BOOST_CHECK( !fork_db.fetch_block_on_main_branch_by_number( 2 ) );
+    BOOST_CHECK( fork_db.fetch_block_range_on_main_branch_by_number( 1, 4 ).empty() );
+    fc::optional< uint32_t > needed_from_block_log;
+    BOOST_CHECK_THROW( fork_db.get_blockchain_synopsis( block_id_type(), 0, needed_from_block_log ), fc::exception );
+    BOOST_CHECK( !fork_db.fetch_branch_from( a4->get_block_id(), b2->get_block_id() ) );
+    BOOST_CHECK_THROW( fork_db.pop_block(), fc::exception );
+    BOOST_CHECK( fork_db.head()->get_block_id() == a4->get_block_id() );
+    BOOST_CHECK( fork_db.fetch_block_on_main_branch_by_number( 4 )->get_block_id() == a4->get_block_id() );
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// With the unchecked blocks at their bound in all (MAX_UNCHECKED_BLOCKS), a new unchecked block and then its child
+/// are stored: each takes the place of the oldest unchecked block no stored block builds on. A block something builds
+/// on stays while it does, and the parent of the new block stays. With the unchecked blocks of a height at their bound
+/// (MAX_UNCHECKED_BLOCKS_PER_HEIGHT), a new one there takes the place of the oldest of them.
+BOOST_AUTO_TEST_CASE( fork_database_makes_room_for_unchecked_blocks )
+{
+  try {
+    const auto root = empty_block_on( block_id_type(), HIVE_INIT_MINER_NAME );
+    std::vector< std::shared_ptr<full_block_type> > main_branch{ root };
+    fork_database fork_db;
+    fork_db.start_block( root );
+    while( main_branch.size() < 41 )
+    {
+      main_branch.push_back( empty_block_on( main_branch.back()->get_block_id(), HIVE_INIT_MINER_NAME ) );
+      fork_db.push_block( main_branch.back() );
+    }
+    const auto at = [&]( uint32_t block_num ) { return main_branch[ block_num - 1 ]->get_block_id(); };
+    const auto known = [&]( const std::shared_ptr<full_block_type>& block ) { return fork_db.is_known_block( block->get_block_id() ); };
+    const auto push_unchecked = [&]( const std::shared_ptr<full_block_type>& block )
+    {
+      BOOST_REQUIRE( fork_db.push_block( block, true ) );
+      BOOST_REQUIRE( fork_db.is_unchecked_block( block->get_block_id() ) );
+    };
+
+    // the oldest two unchecked blocks, the second built on the first
+    const auto built_on = empty_block_on( at( 2 ), "builton" );
+    const auto oldest_leaf = empty_block_on( built_on->get_block_id(), "oldestleaf" );
+    push_unchecked( built_on );
+    push_unchecked( oldest_leaf );
+    // the others at heights 10 and up, at their bound there
+    std::vector< std::shared_ptr<full_block_type> > filler;
+    for( uint32_t block_num = 10; filler.size() < fork_database::MAX_UNCHECKED_BLOCKS - 2; ++block_num )
+      for( uint32_t i = 0; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT && filler.size() < fork_database::MAX_UNCHECKED_BLOCKS - 2; ++i )
+      {
+        filler.push_back( empty_block_on( at( block_num - 1 ), "filler" + std::to_string( i ) ) );
+        push_unchecked( filler.back() );
+      }
+
+    const auto needed = empty_block_on( at( 6 ), "needed" );
+    push_unchecked( needed );
+    BOOST_CHECK( !known( oldest_leaf ) );
+    BOOST_CHECK( known( built_on ) );
+    BOOST_CHECK( known( filler.front() ) );
+
+    const auto child = empty_block_on( needed->get_block_id(), "child" );
+    push_unchecked( child );
+    BOOST_CHECK( known( needed ) );
+    BOOST_CHECK( !known( built_on ) );
+    BOOST_CHECK( known( filler.front() ) );
+
+    // the first MAX_UNCHECKED_BLOCKS_PER_HEIGHT filler blocks are at height 10
+    const auto at_full_height = empty_block_on( at( 9 ), "newcomer" );
+    push_unchecked( at_full_height );
+    BOOST_CHECK( !known( filler[ 0 ] ) );
+    for( uint32_t i = 1; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
+      BOOST_CHECK( known( filler[ i ] ) );
+    for( const auto& block : { needed, child } )
+      BOOST_CHECK( known( block ) );
+    for( size_t i = fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; i < filler.size(); ++i )
+      BOOST_CHECK( known( filler[ i ] ) );
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
 /// Two heads of equal height that both reach the irreversibility threshold, at different block numbers: the head
 /// and last irreversible block chosen don't depend on which of them arrived first.
 BOOST_FIXTURE_TEST_CASE( last_irreversible_block_independent_of_arrival_order, clean_database_fixture )
@@ -1571,7 +1672,8 @@ namespace
 }
 
 /// A switch whose first new block fails, starting from the last irreversible block itself, goes back to the
-/// original chain: the head, its state and the fork database head are those from before the switch.
+/// original chain: the head, its state and the fork database head are those from before the switch. The failed
+/// block was kept unchecked, so the block that completed the branch is refused, without an exception.
 BOOST_AUTO_TEST_CASE( failed_fork_switch_from_last_irreversible_block_restores_original_chain )
 {
   try
@@ -1592,7 +1694,14 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_from_last_irreversible_block_restores_o
     const auto bad_block = empty_block_on( fixture1.get_block_reader().get_block_by_number( 65 )->get_block_id(), HIVE_INIT_MINER_NAME );
     const auto branch_tip = empty_block_on( bad_block->get_block_id(), HIVE_INIT_MINER_NAME );
     BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, bad_block ) );
-    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, branch_tip ), fc::exception );
+    BOOST_REQUIRE( chain_plugin1.is_unchecked_block( bad_block->get_block_id() ) );
+    {
+      existing_block_flow_control block_ctrl( branch_tip );
+      bool switched = true;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl ) );
+      BOOST_CHECK( !switched );
+      BOOST_CHECK( block_ctrl.refused() );
+    }
 
     before.check_same( db1, fixture1.get_block_reader() );
     BOOST_CHECK( db1.find_account( "alice" ) != nullptr );
@@ -1711,7 +1820,8 @@ BOOST_AUTO_TEST_CASE( approved_fork_switch_below_last_irreversible_block_is_refu
 }
 
 /// A switch that fails after one of the new blocks became irreversible stays on the new branch, even though it
-/// is shorter than the original one.
+/// is shorter than the original one. The failed block was kept unchecked and is above the pushed block, which
+/// stays applied: the push succeeds, without an exception.
 BOOST_AUTO_TEST_CASE( failed_fork_switch_keeps_block_made_irreversible_during_switch )
 {
   try
@@ -1758,7 +1868,14 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_keeps_block_made_irreversible_during_sw
     // the last block arrives first, so the branch links, and the switch starts, only when its first block arrives
     BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, branch_tip ), unlinkable_block_exception );
     BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin2, bad_block ), unlinkable_block_exception );
-    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin2, good_block ), fc::exception );
+    BOOST_REQUIRE( chain_plugin2.is_unchecked_block( bad_block->get_block_id() ) );
+    {
+      existing_block_flow_control block_ctrl( good_block );
+      bool switched = false;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin2.push_block( block_ctrl ) );
+      BOOST_CHECK( switched );
+      BOOST_CHECK( !block_ctrl.refused() );
+    }
 
     BOOST_CHECK_EQUAL( db2.head_block_id(), good_block->get_block_id() );
     BOOST_CHECK_EQUAL( db2.get_last_irreversible_block_num(), 66u );
@@ -1973,11 +2090,58 @@ BOOST_AUTO_TEST_CASE( linked_block_with_mismatched_signature_is_removed )
   FC_LOG_AND_RETHROW()
 }
 
+/// A switch that fails at its first block removes that block with every block built on it, of the branch switched to
+/// or of another: two blocks at the next height built on it, stored before it, are removed both. A block that comes
+/// later on one of them is refused without an exception and not stored, and the head stays.
+BOOST_AUTO_TEST_CASE( failed_fork_switch_removes_every_block_built_on_failed_block )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    fixture1.generate_blocks( 63 );
+    const auto head = fixture1.get_block_reader().head_block();
+    const block_id_type head_id = head->get_block_id();
+    const fc::time_point_sec head_time = head->get_block_header().timestamp;
+    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), head->get_block_num() - 1 );
+
+    // signed with a key its witness doesn't have, so applying it fails
+    const auto failing = signed_block_on( head->get_block_header().previous, head->get_block_header().witness, head_time,
+                                          fc::ecc::private_key::generate() );
+    const auto child = signed_block_on( failing->get_block_id(), "nobody", head_time + HIVE_BLOCK_INTERVAL,
+                                        fixture1.init_account_priv_key );
+    const auto sibling = signed_block_on( failing->get_block_id(), "nobody", head_time + 2 * HIVE_BLOCK_INTERVAL,
+                                          fixture1.init_account_priv_key );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin1, child ), unlinkable_block_exception );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin1, sibling ), unlinkable_block_exception );
+    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, failing ), fc::exception );
+    BOOST_CHECK( db1.head_block_id() == head_id );
+    BOOST_CHECK( fixture1.get_block_reader().head_block_id() == head_id );
+
+    const auto later = signed_block_on( sibling->get_block_id(), "nobody", head_time + 3 * HIVE_BLOCK_INTERVAL,
+                                        fixture1.init_account_priv_key );
+    existing_block_flow_control block_ctrl( later );
+    bool switched = true;
+    BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl ) );
+    BOOST_CHECK( !switched );
+    BOOST_CHECK( block_ctrl.refused() );
+    BOOST_CHECK( db1.head_block_id() == head_id );
+    BOOST_CHECK( fixture1.get_block_reader().head_block_id() == head_id );
+    for( const auto& block : { failing, child, sibling, later } )
+      BOOST_CHECK( !fixture1.get_block_reader().is_known_block( block->get_block_id() ) );
+    fixture1.validate_database();
+
+    fixture1.generate_block();
+    BOOST_CHECK( db1.head_block_num() == head->get_block_num() + 1 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 /// A block on another branch counts and is relayed as before when signed with the key a witness of the schedule has
 /// now; otherwise (a witness out of the schedule with its own key, another key, a name no witness has) it is kept
 /// unchecked: stored and served, without a notification of a finished push or the pending transactions applied
 /// again. At most MAX_UNCHECKED_BLOCKS_PER_HEIGHT of them are kept at one height, among the blocks that link and the
-/// ones that don't alike; the others are dropped without an exception, and may come again.
+/// ones that don't alike: one more takes the place of the oldest one, which nothing builds on, without an exception.
 BOOST_AUTO_TEST_CASE( fork_blocks_kept_unchecked_unless_signed_by_scheduled_witness )
 {
   try
@@ -2034,13 +2198,12 @@ BOOST_AUTO_TEST_CASE( fork_blocks_kept_unchecked_unless_signed_by_scheduled_witn
     BOOST_CHECK_EQUAL( finished.count, 1u );
     BOOST_CHECK( db1.head_block_id() == head->get_block_id() );
 
-    // one more is kept at that height, linked, and none after it; and as many on a parent that isn't stored
+    // more of them at that height, linked, and as many on a parent that isn't stored: the last ones stay
     const block_id_type missing_parent = signed_block_on( head->get_block_id(), scheduled, fork_time + HIVE_BLOCK_INTERVAL,
                                                           alice_key )->get_block_id();
     for( const block_id_type& parent : { fork_parent, missing_parent } )
     {
-      uint32_t kept = parent == fork_parent ? unchecked.size() : 0;
-      std::vector< block_id_type > dropped;
+      std::vector< std::shared_ptr<full_block_type> > stored = parent == fork_parent ? unchecked : std::vector< std::shared_ptr<full_block_type> >();
       for( uint32_t i = 0; i < 100; ++i )
       {
         const auto copy = signed_block_on( parent, "nobody", fork_time + i, alice_key );
@@ -2054,16 +2217,15 @@ BOOST_AUTO_TEST_CASE( fork_blocks_kept_unchecked_unless_signed_by_scheduled_witn
           BOOST_CHECK( parent == missing_parent );
         }
         BOOST_CHECK( !block_ctrl.pending_reapplied );
-        if( fixture1.get_block_reader().is_known_block( copy->get_block_id() ) )
-          ++kept;
-        else
-        {
+        // one that doesn't link is reported with the exception
+        if( parent == fork_parent )
           BOOST_CHECK( block_ctrl.kept_unchecked() );
-          dropped.push_back( copy->get_block_id() );
-        }
+        BOOST_CHECK( chain_plugin1.is_unchecked_block( copy->get_block_id() ) );
+        stored.push_back( copy );
       }
-      BOOST_CHECK_EQUAL( kept, fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT );
-      BOOST_CHECK( !dropped.empty() );
+      for( size_t i = 0; i < stored.size(); ++i )
+        BOOST_CHECK_EQUAL( fixture1.get_block_reader().is_known_block( stored[ i ]->get_block_id() ),
+                           i + fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT >= stored.size() );
     }
     BOOST_CHECK_EQUAL( finished.count, 1u );
     BOOST_CHECK( db1.head_block_id() == head->get_block_id() );
@@ -2197,8 +2359,9 @@ BOOST_AUTO_TEST_CASE( fork_switch_to_branch_with_removed_blocks_is_refused )
 /// block signed with the new key; on the one with it, the block signed with the old key), and the other blocks as
 /// before. When the other branch gets longer, the node switches to it; the unchecked block is checked as it is
 /// applied, and handed over to be relayed (the pushed block is relayed by whoever pushed it). The node ends on the
-/// longer branch. When the switch fails after the unchecked block was applied and the node goes back to its branch,
-/// the block is not handed over.
+/// longer branch. When the switch fails, at a block kept unchecked above it, after the unchecked block was applied
+/// and the node goes back to its branch, the switch is refused without an exception and the block is not handed
+/// over; when the branch gets longer, the switch to it succeeds and hands the block over, once.
 BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
 {
   try
@@ -2273,10 +2436,30 @@ BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
           const auto bad_block = empty_block_on( with_change.back()->get_block_id(), "nobody" );
           const auto branch_tip = empty_block_on( bad_block->get_block_id(), "nobody" );
           BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, bad_block ) );
-          BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, branch_tip ), fc::exception );
+          BOOST_REQUIRE( chain_plugin1.is_unchecked_block( bad_block->get_block_id() ) );
+          {
+            existing_block_flow_control block_ctrl( branch_tip );
+            bool switched = true;
+            BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl ) );
+            BOOST_CHECK( !switched );
+            BOOST_CHECK( block_ctrl.refused() );
+          }
           BOOST_CHECK( db1.head_block_id() == without_change.back()->get_block_id() );
+          BOOST_CHECK( fixture1.get_block_reader().head_block_id() == without_change.back()->get_block_id() );
+          BOOST_CHECK( !fixture1.get_block_reader().is_known_block( bad_block->get_block_id() ) );
+          BOOST_CHECK( !fixture1.get_block_reader().is_known_block( branch_tip->get_block_id() ) );
           BOOST_CHECK( released1.ids.empty() );
           fixture1.validate_database();
+
+          for( uint32_t i = 0; i < 2; ++i )
+          {
+            const account_name_type witness = db2.get_scheduled_witness( 1 );
+            with_change.push_back( GENERATE_BLOCK( block_producer2, db2.get_slot_time( 1 ), witness,
+                                                   witness == changing ? new_key : init_key, database::skip_nothing ) );
+          }
+          deliver( chain_plugin1, { with_change[ 2 ], with_change[ 3 ] }, nullptr );
+          BOOST_CHECK( db1.head_block_id() == with_change.back()->get_block_id() );
+          BOOST_CHECK( released1.ids == std::vector< block_id_type >{ with_change[ 1 ]->get_block_id() } );
         }
         else
         {
@@ -2297,6 +2480,80 @@ BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
           BOOST_CHECK( other_db.head_block_id() == longer.back()->get_block_id() );
         }
       }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A witness changes its signing key on one branch only and produces a block with the new key there, which a node on
+/// the other branch keeps unchecked. With the unchecked blocks at that block's height at their bound, none of them
+/// built on, the block takes the place of the oldest of them, the block built on it links to it, and the node
+/// switches to that branch when it gets longer.
+BOOST_AUTO_TEST_CASE( unchecked_block_of_winning_branch_stored_at_full_height )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_key = fixture1.init_account_priv_key;
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+
+    // the witness of the third slot from now changes its key on db2's branch, in the block of the second slot
+    const account_name_type changing = db2.get_scheduled_witness( 3 );
+    BOOST_REQUIRE( changing != db2.get_scheduled_witness( 2 ) );
+    const fc::ecc::private_key new_key = fixture2.generate_private_key( "new signing key" );
+    witness_update_operation key_change;
+    key_change.owner = changing;
+    key_change.url = "url";
+    key_change.block_signing_key = new_key.get_public_key();
+    key_change.fee = asset( 0, HIVE_SYMBOL );
+    fixture2.push_transaction( key_change, init_key );
+
+    for( uint32_t i = 0; i < 3; ++i )
+      fixture1.generate_block();
+    const block_id_type db1_head = db1.head_block_id();
+    witness::block_producer block_producer2( chain_plugin2 );
+    std::vector< std::shared_ptr<full_block_type> > with_change;
+    for( uint32_t i = 0; i < 4; ++i )
+    {
+      const uint32_t slot = i == 0 ? 2 : 1;
+      const account_name_type witness = db2.get_scheduled_witness( slot );
+      with_change.push_back( GENERATE_BLOCK( block_producer2, db2.get_slot_time( slot ), witness,
+                                             witness == changing ? new_key : init_key, database::skip_nothing ) );
+    }
+    const auto& unchecked = with_change[ 1 ];
+    BOOST_REQUIRE( unchecked->get_block_header().witness == changing );
+
+    BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, with_change[ 0 ] ) );
+    // the bound of unchecked blocks at the height of the block signed with the new key, by a name no witness has
+    std::vector< std::shared_ptr<full_block_type> > filler;
+    for( uint32_t i = 0; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
+    {
+      filler.push_back( signed_block_on( with_change[ 0 ]->get_block_id(), "nobody",
+                                         unchecked->get_block_header().timestamp + i, init_key ) );
+      BOOST_REQUIRE( !PUSH_BLOCK( chain_plugin1, filler.back() ) );
+      BOOST_REQUIRE( chain_plugin1.is_unchecked_block( filler.back()->get_block_id() ) );
+    }
+
+    {
+      existing_block_flow_control block_ctrl( unchecked );
+      BOOST_CHECK_NO_THROW( chain_plugin1.push_block( block_ctrl ) );
+      BOOST_CHECK( block_ctrl.kept_unchecked() );
+    }
+    BOOST_REQUIRE( chain_plugin1.is_unchecked_block( unchecked->get_block_id() ) );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( filler.front()->get_block_id() ) );
+    for( size_t i = 1; i < filler.size(); ++i )
+      BOOST_CHECK( fixture1.get_block_reader().is_known_block( filler[ i ]->get_block_id() ) );
+    BOOST_CHECK( db1.head_block_id() == db1_head );
+
+    for( size_t i = 2; i < with_change.size(); ++i )
+      BOOST_CHECK_NO_THROW( PUSH_BLOCK( chain_plugin1, with_change[ i ] ) );
+    BOOST_CHECK( db1.head_block_id() == with_change.back()->get_block_id() );
+    BOOST_CHECK( !chain_plugin1.is_unchecked_block( unchecked->get_block_id() ) );
+    fixture1.validate_database();
   }
   FC_LOG_AND_RETHROW()
 }

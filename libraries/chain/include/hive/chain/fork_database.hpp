@@ -11,7 +11,9 @@
 
 #include <chainbase/chainbase.hpp>
 
+#include <deque>
 #include <optional>
+#include <unordered_set>
 
 namespace hive { namespace chain {
 
@@ -34,6 +36,10 @@ namespace hive { namespace chain {
         * witness it names, and it is not relayed. Changed only by the fork_database, which indexes it.
         */
       bool                  unchecked = false;
+      /// Stored unchecked and not handed over to be relayed since (see fork_database::mark_released())
+      bool                  release_pending = false;
+      /// The order the fork_database stored it in among the blocks it stored, the oldest lowest
+      uint64_t              stored_order = 0;
       std::shared_ptr<full_block_type> full_block;
 
     private:
@@ -82,15 +88,22 @@ namespace hive { namespace chain {
       constexpr static uint32_t MAX_UNCHECKED_BLOCKS = 128;
       /// How far above the head an unchecked block may be to be kept
       constexpr static uint32_t MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD = 32;
+      /// Ids of blocks removed by discard_branch() remembered at most (see is_discarded_block()), the oldest forgotten first
+      constexpr static uint32_t MAX_DISCARDED_BLOCK_IDS = 1024;
 
       fork_database();
       void reset();
 
       void                             start_block(const std::shared_ptr<full_block_type>& full_block);
+      /// Removes the block @p b alone: a block built on it keeps a parent link that expires. A block that failed is
+      /// removed with discard_branch()
       void                             remove(block_id_type b);
-      /// Makes @p new_head the head, then removes the block @p first_block_id and every linked block built on it;
-      /// @p new_head must not be one of them
+      /// Makes @p new_head the head, then removes the block @p first_block_id and every block built on it, linked or
+      /// not, and remembers their ids (see is_discarded_block()); @p new_head must be stored and not one of them
       void                             discard_branch(const block_id_type& first_block_id, item_ptr new_head);
+      /// whether the block @p id is one of the last MAX_DISCARDED_BLOCK_IDS blocks discard_branch() removed, and was
+      /// not stored again since
+      bool                             is_discarded_block(const block_id_type& id)const;
       void                             set_head(item_ptr h);
       const item_ptr                   get_head() const;
       bool                             is_known_block(const block_id_type& id)const;
@@ -98,6 +111,8 @@ namespace hive { namespace chain {
       bool                             is_unchecked_block(const block_id_type& id)const;
       /// clears the mark of the linked block @p id; true if it was unchecked
       bool                             mark_checked(const block_id_type& id);
+      /// clears the release mark (fork_item::release_pending) of the linked block @p id; true if it was set
+      bool                             mark_released(const block_id_type& id);
       /// whether a block that doesn't link yet builds on the block @p id
       bool                             has_unlinked_child(const block_id_type& id)const;
       item_ptr                         fetch_block_unlocked(const block_id_type& id, bool search_linked_blocks_only = false)const;
@@ -123,9 +138,11 @@ namespace hive { namespace chain {
       block_id_type    head_block_id(fc::microseconds wait_for_microseconds = fc::microseconds())const;
 
       /**
-        *  Stores @p full_block, marked unchecked if @p unchecked (see fork_item::unchecked). An unchecked block over the
-        *  bounds (MAX_UNCHECKED_BLOCKS_PER_HEIGHT, MAX_UNCHECKED_BLOCKS, MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD) of the
-        *  blocks it would be stored with is dropped, without an exception; so is a block linked by it that is over them.
+        *  Stores @p full_block, marked unchecked if @p unchecked (see fork_item::unchecked). When the blocks an unchecked
+        *  block would be stored with are at MAX_UNCHECKED_BLOCKS_PER_HEIGHT or MAX_UNCHECKED_BLOCKS, an unchecked block
+        *  no stored block builds on is removed to make room (see make_room_for_unchecked_block()); without one, and
+        *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
+        *  by it that can't be stored either.
         *  @return the new head block ( the longest fork ), or nothing if the block was dropped
         *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
         */
@@ -254,10 +271,19 @@ namespace hive { namespace chain {
       /** @return false if the item is unchecked and was dropped, being over the bounds of the unchecked blocks */
       bool _push_block(const item_ptr& b );
       void _push_next(const item_ptr& newly_inserted);
-      /// whether @p index has room for one more unchecked block @p item (see push_block())
-      bool has_room_for_unchecked_block(const fork_multi_index_type& index, const item_ptr& item) const;
+      /// whether @p index has room for one more unchecked block @p item, after removing unchecked blocks nobody builds
+      /// on if need be (see push_block())
+      bool make_room_for_unchecked_block(fork_multi_index_type& index, const item_ptr& item);
+      /// removes from @p index the unchecked block of [ @p begin, @p end ) that may make room for @p item; false if none
+      template< typename Iterator >
+      bool remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item);
+      void remember_discarded_block(const block_id_type& id);
 
       uint32_t                 _max_size = 1024;
+      uint64_t                 _next_stored_order = 0;
+      /// ids of discarded blocks, the oldest first, and the same ids searchable
+      std::deque<block_id_type> _discarded_block_ids;
+      std::unordered_set<block_id_type, block_id_hash> _discarded_block_id_set;
 
       fork_multi_index_type    _unlinked_index;
       fork_multi_index_type    _index;

@@ -53,8 +53,9 @@ namespace hive { namespace chain {
 
     /**
      * Sets what each block kept unchecked (fork_item::unchecked) is handed to once it is applied with its producer
-     * signature checked, other than the pushed block: in a fork switch once the switch succeeded.  Called on the
-     * writer thread; it must not block.  Thread safe
+     * signature checked, other than the pushed block: in a fork switch once the switch succeeded, so a block applied
+     * in a switch that is reverted is handed over by a later switch that applies it and succeeds.  Each block is
+     * handed over once.  Called on the writer thread; it must not block.  Thread safe
      */
     void set_block_release_callback( block_release_t release );
 
@@ -81,6 +82,11 @@ namespace hive { namespace chain {
      *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()).  A block linked by the pushed one
      *        that builds on the head once its parent is applied and doesn't match is removed with the blocks built on
      *        it, without an exception.  Without skip_witness_signature only.
+     *        A block that builds on a block removed as one that can't be applied (fork_database::is_discarded_block()),
+     *        and a block whose branch can't be followed down to the head (a lower block's parent is no longer stored)
+     *        is refused (block_flow_control::on_fork_refuse()), without an exception; so is a block completing a
+     *        branch whose switch is refused (see switch_forks()).  A block that fails is removed with every block
+     *        built on it.
      * @param full_block the new block
      * @param block_ctrl use to report appropriate events
      * @param state_head_block_num refers to head block as stored in state
@@ -109,7 +115,12 @@ namespace hive { namespace chain {
      * @return false if the switch was refused because it would pop the last irreversible block, or the new branch
      *         can't be followed down to the original one (its lower blocks are no longer stored): nothing was popped
      *         or applied, the head of the fork database is the original head again and the blocks of the new branch
-     *         (and any built on them) are removed from it. True if the switch was made; a failed switch throws.
+     *         (and any built on them) are removed from it. False as well, without an exception, if the switch failed
+     *         at a block kept unchecked (fork_item::unchecked) other than the pushed block, unless the pushed block was
+     *         applied below it and stays applied: true then. True if the switch was made; a switch that failed
+     *         otherwise throws. A switch that fails removes the failed block and every
+     *         block built on it, and goes back to the original branch when that is longer than what was applied and
+     *         can still be restored.
      */
     bool switch_forks( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
       uint32_t skip, const block_flow_control* pushed_block_ctrl,
@@ -136,10 +147,15 @@ namespace hive { namespace chain {
     bool refuse_switch( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
                         const block_id_type& first_block_id, const block_id_type& original_head_block_id,
                         const std::string& reason );
-    /// Clears the mark of the applied block @p item; true if it was unchecked and its signature was checked now
+    /// Logs, once per height of @p new_head_block_num, that the switch to that branch is refused for @p reason
+    void log_refused_switch( const block_id_type& new_head_block_id, uint32_t new_head_block_num, const std::string& reason );
+    /// Refuses @p full_block (block_flow_control::on_fork_refuse()) if it builds on a block discarded as one that can't
+    /// be applied (fork_database::is_discarded_block()); true if it did
+    bool refuse_block_on_discarded_block( const full_block_type& full_block, const block_flow_control& block_ctrl ) const;
+    /// Clears the unchecked mark of the applied block @p item; true if its producer signature was checked as it was applied
     bool mark_checked( const item_ptr& item, uint32_t skip );
-    /// Hands @p full_blocks to the block release callback
-    void release_blocks( const std::vector< std::shared_ptr< full_block_type > >& full_blocks );
+    /// Hands those of @p items not handed over yet (fork_item::release_pending) to the block release callback
+    void release_blocks( const std::vector< item_ptr >& items );
 
     block_storage_i&      _block_storage;
     fork_db_block_reader  _reader;

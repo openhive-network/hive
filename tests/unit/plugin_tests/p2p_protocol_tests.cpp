@@ -6391,6 +6391,57 @@ BOOST_AUTO_TEST_CASE( unchecked_block_advertised_after_switch_applies_it_test )
   } );
 }
 
+/// A switch that fails at a block of the new branch kept unchecked, below the block that completed the branch, is
+/// refused without blaming the peer that sent the completing block: the connection stays, without a strike, the head
+/// stays and the branch is removed. A switch that fails at the completing block itself is handled as before: the
+/// blocks below it stay applied and the peer that sent it is disconnected.
+BOOST_AUTO_TEST_CASE( switch_failing_at_unchecked_lower_block_refused_quietly_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const std::vector< block_ptr > fork = generate_chain( 8, 6 );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
+  // the branch's first block signed with a key no witness has, so it is kept unchecked and fails when applied
+  const block_ptr failing = block_on( fork[ 5 ], fork[ 4 ]->get_block_id(), foreign_key );
+  const block_ptr above = block_on( fork[ 6 ], failing->get_block_id(), init_account_priv_key );
+  const block_ptr tip = block_on( fork[ 7 ], above->get_block_id(), init_account_priv_key );
+  const block_ptr failing_tip = block_on( fork[ 7 ], fork[ 6 ]->get_block_id(), foreign_key );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 7 );
+    // each block once the one before it is stored, so none comes before its parent
+    const auto deliver = [&]( test_peer& sender, const block_ptr& block )
+    {
+      sender.advertise( block_message_type, { item_hash_t( block->get_block_id() ) } );
+      BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( block->get_block_id() ); }, reply_timeout ) );
+    };
+
+    auto sender = connect_live_peer( "peer relaying a branch that fails below its last block", { failing, above, tip } );
+    deliver( *sender, failing );
+    BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( failing->get_block_id() ) );
+    deliver( *sender, above );
+    sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( tip->get_block_id() ); }, reply_timeout ) );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return !get_block_reader().is_known_block( failing->get_block_id() ); }, reply_timeout ),
+                           "the node did not try the switch" );
+    require_kept( *sender );
+    BOOST_CHECK_EQUAL( peer_info( *sender )[ "withholding_strikes" ].as_uint64(), 0u );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+    BOOST_CHECK( !get_block_reader().is_known_block( above->get_block_id() ) );
+    BOOST_CHECK( !get_block_reader().is_known_block( tip->get_block_id() ) );
+
+    auto second = connect_live_peer( "peer relaying a branch whose last block fails", { fork[ 5 ], fork[ 6 ], failing_tip } );
+    deliver( *second, fork[ 5 ] );
+    deliver( *second, fork[ 6 ] );
+    second->advertise( block_message_type, { item_hash_t( failing_tip->get_block_id() ) } );
+    require_closed_with( *second, "deemed to be invalid" );
+    BOOST_CHECK( head_block_id() == fork[ 6 ]->get_block_id() );
+    BOOST_CHECK( !sender->closed() );
+  } );
+}
+
 /// Connection limit (category 2): with maximum_number_of_connections connections, the next peer's hello is
 /// rejected with not_accepting_connections
 BOOST_AUTO_TEST_CASE( connection_limit_test )
