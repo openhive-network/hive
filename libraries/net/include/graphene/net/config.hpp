@@ -106,6 +106,25 @@
 #define GRAPHENE_NET_MAX_PEERDB_SIZE                           1000
 #define GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES 15
 #define GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES   5
+/**
+ * A peer may ask us to dial a node to check whether it accepts connections.  We do one such dial at a time for each
+ * peer asking, at most GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS at a time in all; a request over that is answered
+ * unable_to_check.  A dial is closed once its key exchange is done, or GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC
+ * after it started if that isn't done by then, and answered unable_to_connect.  Such dials are no connection of ours:
+ * they count toward no connection limit and leave no peer record.
+ * Basis: reasoned (a node asks once per GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES; a key exchange with a
+ * reachable node takes a few round trips).
+ */
+#define GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS                  4
+#define GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC           3
+/**
+ * An endpoint a peer that checked us names is announced as ours once GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED
+ * peers named it, among the latest answers of GRAPHENE_NET_MAX_OWN_ENDPOINT_REPORTS peers (one counted per peer),
+ * unless it is at a local address of one of our connections, which needs no other peer.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED             2
+#define GRAPHENE_NET_MAX_OWN_ENDPOINT_REPORTS                  8
 #define GRAPHENE_NET_PORT_WAIT_DELAY_SECONDS                   5
 
 /**

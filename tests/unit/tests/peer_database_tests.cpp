@@ -466,4 +466,33 @@ BOOST_AUTO_TEST_CASE( own_endpoint_persisted_by_older_version_is_dropped_on_load
   BOOST_REQUIRE( written.front() == endpoint::from_string( "172.30.66.20:2001" ) );
 }
 
+/// A record whose endpoint no peer may give is dropped when the file is loaded: port 0, unspecified, multicast,
+/// 0.0.0.0/8, 100.64.0.0/10, 240.0.0.0/4, IPv4-compatible and translated loopback or private addresses, in IPv4-mapped
+/// form too. Public, private and loopback endpoints, which peers on their networks give, are kept
+BOOST_AUTO_TEST_CASE( refused_endpoints_dropped_on_load )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  const std::vector<std::string> refused = { "203.0.113.7:0", "0.0.0.0:2001", "[::]:2001", "224.0.0.1:2001", "[ff02::1]:2001",
+                                             "0.1.2.3:2001", "100.64.0.1:2001", "240.0.0.1:2001", "[::ffff:0.0.0.0]:2001",
+                                             "[::7f00:1]:2001", "[64:ff9b::c0a8:105]:2001", "[2002:7f00:1::1]:2001" };
+  const std::vector<std::string> kept = { "203.0.113.7:2001", "192.168.1.10:2001", "127.0.0.1:2001", "[fd00::5]:2001",
+                                          "[::ffff:203.0.113.8]:2001", "[2001:db8::7]:2001" };
+  std::vector<potential_peer_record> records;
+  for( const std::vector<std::string>* list : { &refused, &kept } )
+    for( const std::string& text : *list )
+      records.push_back( heard_of( endpoint::from_string( text ), 1000 ) );
+  fc::json::save_to_file( records, peers_file );
+
+  peer_database db;
+  db.open( peers_file );
+
+  std::set<endpoint> expected;
+  for( const std::string& text : kept )
+    expected.insert( endpoint::from_string( text ) );
+  BOOST_CHECK( endpoints_in( db ) == expected );
+  for( const std::string& text : refused )
+    BOOST_CHECK_MESSAGE( !db.lookup_entry_for_endpoint( endpoint::from_string( text ) ).valid(), text );
+}
+
 BOOST_AUTO_TEST_SUITE_END()

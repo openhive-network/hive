@@ -44,6 +44,7 @@
 
 #include <graphene/net/peer_database.hpp>
 #include <graphene/net/config.hpp>
+#include <graphene/net/node.hpp>
 #include <graphene/net/core_messages.hpp>
 
 namespace graphene { namespace net {
@@ -268,6 +269,10 @@ namespace graphene { namespace net {
               // older versions stored the node's own addresses, which it would then keep dialing
               if (is_own_endpoint(record.endpoint))
                 dlog("dropping own endpoint ${endpoint} from peer database", ("endpoint", record.endpoint));
+              // older versions also stored endpoints that no peer may give us; a record has no peer that gave it to
+              // us left, so its endpoint is judged as if a node at its own address had
+              else if (!accepts_exchanged_address(record.endpoint, record.endpoint.get_address()))
+                dlog("dropping ${endpoint} from peer database: it is no endpoint we take from a peer", ("endpoint", record.endpoint));
               else
                 _potential_peer_set.insert(record);
             }

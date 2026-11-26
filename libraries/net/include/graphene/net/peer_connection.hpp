@@ -54,6 +54,14 @@ namespace graphene { namespace net
   {
     struct firewall_check_state_data
     {
+      enum class kind_t
+      {
+        own_check,   ///< on the peer we asked whether we are reachable
+        forwarded,   ///< on the peer we asked to check the node that asked us
+        test_dial    ///< on a connection we dialed to check a node for a peer that asked us
+      };
+      kind_t           kind = kind_t::own_check;
+
       node_id_t        expected_node_id;
       fc::ip::endpoint endpoint_to_test;
 
@@ -471,6 +479,7 @@ namespace graphene { namespace net
 
       fc::future<void> accept_or_connect_task_done;
 
+      /// owned by the connection; deleted with it
       firewall_check_state_data *firewall_check_state = nullptr;
 #ifndef NDEBUG
     private:
@@ -599,8 +608,11 @@ namespace graphene { namespace net
       /// expires the peer's block inventory and deferred transaction advertisements
       void clear_old_inventory();
       void defer_transaction_advertisement(const item_id& item);
+      /// whether this is a connection we dialed only to check whether a node accepts connections, for a peer that asked us
       bool performing_firewall_check() const;
       fc::optional<fc::ip::endpoint> get_endpoint_for_connecting() const;
+      /// the endpoint the peer's record is kept under: the one we dialed, or the one an inbound peer says it listens
+      /// at, when that is at the address it connected from and accepts_exchanged_address() takes it
       fc::optional<fc::ip::endpoint> get_endpoint_for_db() const;
 
       bool supports_compressed_blocks() const;

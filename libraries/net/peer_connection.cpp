@@ -36,6 +36,7 @@
 #include <boost/scope_exit.hpp>
 
 #include <algorithm>
+#include <utility>
 
 #ifdef DEFAULT_LOGGER
 # undef DEFAULT_LOGGER
@@ -335,6 +336,7 @@ namespace graphene { namespace net
     {
       VERIFY_CORRECT_THREAD();
       destroy(__FUNCTION__);
+      delete std::exchange(firewall_check_state, nullptr);
     }
 
     fc::tcp_socket& peer_connection::get_socket()
@@ -1137,7 +1139,7 @@ namespace graphene { namespace net
 
     bool peer_connection::performing_firewall_check() const
     {
-      return firewall_check_state && firewall_check_state->requesting_peer != node_id_t();
+      return firewall_check_state && firewall_check_state->kind == firewall_check_state_data::kind_t::test_dial;
     }
 
     fc::optional<fc::ip::endpoint> peer_connection::get_endpoint_for_connecting() const
@@ -1149,7 +1151,16 @@ namespace graphene { namespace net
 
     fc::optional<fc::ip::endpoint> peer_connection::get_endpoint_for_db() const
     {
-      return direction == peer_connection_direction::inbound ? get_endpoint_for_connecting() : get_remote_endpoint();
+      if (direction != peer_connection_direction::inbound)
+        return get_remote_endpoint();
+      // a peer at another address could name a third node's endpoint
+      const fc::optional<fc::ip::endpoint> claimed = get_endpoint_for_connecting();
+      const fc::optional<fc::ip::endpoint> remote = get_remote_endpoint();
+      const auto unmapped = [](const fc::ip::address& a) { return a.is_ipv4_mapped_ipv6() ? a.to_ipv4_address() : a; };
+      if (claimed && remote && unmapped(claimed->get_address()) == unmapped(remote->get_address()) &&
+          accepts_exchanged_address(*claimed, remote->get_address()))
+        return *claimed;
+      return fc::optional<fc::ip::endpoint>();
     }
 
     bool peer_connection::supports_compressed_blocks() const

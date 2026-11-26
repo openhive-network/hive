@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -787,6 +788,103 @@ bool compressed_with_dictionary( const message& m )
   return ( m.data[ 0 ] & 0x40 ) != 0;
 }
 
+/// Listens at @p address on a free port and holds every connection it accepts without sending or reading anything, like
+/// a node that never does its part of the key exchange; counts them
+class silent_listener
+{
+public:
+  silent_listener( fc::thread& thread, const std::string& address ) : _thread( thread )
+  {
+    _thread.async( [&]()
+    {
+      _server.set_reuse_address();
+      _server.listen( fc::ip::endpoint( fc::ip::address( address ), 0 ) );
+      _endpoint = _server.get_local_endpoint();
+      _accept_task = fc::async( [this]()
+      {
+        while( true )
+        {
+          auto socket = std::make_unique< fc::tcp_socket >();
+          try
+          {
+            _server.accept( *socket );
+          }
+          catch( const fc::canceled_exception& )
+          {
+            throw;
+          }
+          catch( const fc::exception& )
+          {
+            return; // the server closed
+          }
+          _sockets.push_back( std::move( socket ) );
+          ++_accepted;
+        }
+      }, "silent_listener accept" );
+    } ).wait();
+  }
+
+  ~silent_listener()
+  {
+    _thread.async( [this]()
+    {
+      _server.close();
+      if( _accept_task.valid() && !_accept_task.ready() )
+        _accept_task.cancel_and_wait( __FUNCTION__ );
+      for( const std::unique_ptr< fc::tcp_socket >& socket : _sockets )
+        socket->close();
+      _sockets.clear();
+    } ).wait();
+  }
+
+  uint16_t port() const { return _endpoint.port(); }
+  size_t accepted() const { return _accepted; }
+
+private:
+  fc::thread& _thread;
+  fc::tcp_server _server;
+  fc::ip::endpoint _endpoint;
+  fc::future< void > _accept_task;
+  std::vector< std::unique_ptr< fc::tcp_socket > > _sockets;
+  std::atomic< size_t > _accepted = 0;
+};
+
+/// A node id of no peer, made of @p n
+node_id_t made_up_node_id( uint32_t n )
+{
+  node_id_t id;
+  id.data[ 0 ] = 2;
+  memcpy( id.data + 1, &n, sizeof( n ) );
+  return id;
+}
+
+/// A check request asking the node to dial @p endpoint
+check_firewall_message check_of( const fc::ip::endpoint& endpoint, const node_id_t& node_id )
+{
+  check_firewall_message check;
+  check.node_id = node_id;
+  check.endpoint_to_check = endpoint;
+  return check;
+}
+
+/// The node's record of @p endpoint, if its peer database holds one
+fc::optional< potential_peer_record > record_of( p2p_plugin& p2p, const fc::ip::endpoint& endpoint )
+{
+  for( const potential_peer_record& record : p2p.get_potential_peers() )
+    if( record.endpoint == endpoint )
+      return record;
+  return {};
+}
+
+/// Has @p peer reject the node's hello
+void reject_hello_of_node( test_peer& peer, rejection_reason_code code )
+{
+  peer.on( hello_message_type, [code]( test_peer& self, const message& )
+  {
+    self.send( connection_rejected_message( "test peer", GRAPHENE_NET_PROTOCOL_VERSION, self.endpoint(), code, "rejected by the test" ) );
+  } );
+}
+
 } // namespace
 
 // Disabled by default: the suite has its own CI job (plugin_test_p2p_protocol) and runs only when named,
@@ -963,6 +1061,57 @@ BOOST_AUTO_TEST_CASE( connected_to_self_test )
     mirror->connect( node_endpoint() );
     require_rejected( *mirror, rejection_reason_code::connected_to_self );
     require_kept( *probe );
+  } );
+}
+
+/// A dial that reaches the node itself at an endpoint it doesn't know as its own (0.0.0.0, which the socket reports as
+/// the loopback address) ends in connected_to_self, and the record of the endpoint dialed is gone
+BOOST_AUTO_TEST_CASE( dial_reaching_self_erases_its_record_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const fc::ip::endpoint self( fc::ip::address( "0.0.0.0" ), node_endpoint().port() );
+    p2p().add_node( self );
+    BOOST_REQUIRE( record_of( p2p(), self ) );
+    BOOST_CHECK_MESSAGE( wait_until( [&]() { return !record_of( p2p(), self ); }, fc::seconds( 30 ) ), "the node keeps the record" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !record_of( p2p(), self ) );
+    BOOST_CHECK_EQUAL( number_of_connections(), 0u );
+  } );
+}
+
+/// A completed handshake clears the failure time an earlier rejection left in the dialed peer's record, as it clears
+/// its failure count
+BOOST_AUTO_TEST_CASE( completed_handshake_clears_failure_time_test )
+{
+  const uint32_t retry = 2;
+  start_node( R"("peer_connection_retry_timeout":)" + std::to_string( retry ) );
+  run( [&]()
+  {
+    auto rejecting = make_peer( "rejecting peer" );
+    reject_hello_of_node( *rejecting, rejection_reason_code::not_accepting_connections );
+    const fc::ip::endpoint endpoint = rejecting->listen();
+    p2p().add_node( endpoint );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return rejecting->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( rejecting->wait_closed( reply_timeout ) );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && record->last_failed_time && record->number_of_failed_connection_attempts != 0;
+    }, reply_timeout ) );
+    rejecting.reset();
+
+    auto again = make_peer( "peer listening again" );
+    again->listen( endpoint.port() );
+    BOOST_REQUIRE_MESSAGE( again->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 2 * retry + GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC + 10 ) ),
+                           "the node did not dial the peer again" );
+    BOOST_CHECK( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && record->last_connection_disposition == last_connection_succeeded && record->number_of_failed_connection_attempts == 0 &&
+             !record->last_failed_time;
+    }, reply_timeout ) );
   } );
 }
 
@@ -6934,6 +7083,101 @@ BOOST_AUTO_TEST_CASE( address_messages_over_the_caps_test )
   } );
 }
 
+/// Endpoints no peer may give the node, or not one at the peer's address, are stored from no address message and
+/// recorded or passed on under no hello: here from a peer on loopback, port 0, 0.0.0.0/8, 100.64.0.0/10, 240.0.0.0/4,
+/// IPv4-compatible and translated addresses, and a private one; a loopback one from it is stored. A peer saying it
+/// listens at another address is passed on to no one
+BOOST_AUTO_TEST_CASE( refused_endpoints_not_taken_from_peers_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto relay = make_peer( "peer relaying endpoints it may not give" );
+    connect_active( *relay );
+    const std::vector< fc::ip::endpoint > refused = {
+      fc::ip::endpoint( fc::ip::address( "127.0.0.3" ), 0 ), fc::ip::endpoint( fc::ip::address( "0.1.2.3" ), 2001 ),
+      fc::ip::endpoint( fc::ip::address( "100.64.0.1" ), 2001 ), fc::ip::endpoint( fc::ip::address( "240.0.0.1" ), 2001 ),
+      fc::ip::endpoint( fc::ip::address( "::7f00:3" ), 2001 ), fc::ip::endpoint( fc::ip::address( "64:ff9b::7f00:3" ), 2001 ),
+      fc::ip::endpoint( fc::ip::address( "2002:7f00:3::1" ), 2001 ), fc::ip::endpoint( fc::ip::address( "10.0.0.5" ), 2001 ) };
+    const fc::ip::endpoint taken( fc::ip::address( "127.0.0.3" ), 2001 );
+    address_message addresses;
+    for( const fc::ip::endpoint& endpoint : refused )
+      addresses.addresses.emplace_back( endpoint, fc::time_point_sec( fc::time_point::now() ), fc::microseconds(), made_up_node_id( 1 ),
+                                        peer_connection_direction::outbound, firewalled_state::not_firewalled );
+    addresses.addresses.emplace_back( taken, fc::time_point_sec( fc::time_point::now() ), fc::microseconds(), made_up_node_id( 2 ),
+                                      peer_connection_direction::outbound, firewalled_state::not_firewalled );
+    relay->send( addresses );
+    BOOST_REQUIRE( wait_until( [&]() { return record_of( p2p(), taken ).valid(); }, reply_timeout ) );
+    for( const fc::ip::endpoint& endpoint : refused )
+      BOOST_CHECK_MESSAGE( !record_of( p2p(), endpoint ), std::string( endpoint ) );
+
+    const fc::ip::endpoint claimed( fc::ip::address( "10.0.0.5" ), 2002 );
+    auto claiming = make_peer( "peer saying it listens at a private address" );
+    claiming->hello().inbound_address = claimed.get_address();
+    claiming->hello().inbound_port = claimed.port();
+    connect_active( *claiming );
+    auto asking = make_peer( "asking peer" );
+    connect_active( *asking );
+    const address_message reply = request< address_message >( *asking, address_request_message() );
+    BOOST_CHECK( std::none_of( reply.addresses.begin(), reply.addresses.end(), [&]( const address_info& a ) { return a.node_id == claiming->node_id(); } ) );
+    BOOST_CHECK( !record_of( p2p(), claimed ) );
+  } );
+}
+
+/// A peer connecting from another host than the one of the endpoint it says it listens at changes nothing in the
+/// record of that endpoint, whether it rejects the node's hello, completes the handshake or leaves; a peer at the
+/// endpoint it names is recorded under it
+BOOST_AUTO_TEST_CASE( claimed_endpoint_of_another_node_changes_no_record_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto dialed = make_peer( "dialed peer" );
+    const fc::ip::endpoint dialed_endpoint = dialed->listen();
+    p2p().add_node( dialed_endpoint );
+    BOOST_REQUIRE_MESSAGE( dialed->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), dialed_endpoint );
+      return record && record->last_connection_disposition == last_connection_succeeded;
+    }, reply_timeout ) );
+    const potential_peer_record before = *record_of( p2p(), dialed_endpoint );
+
+    auto rejecting = make_peer( "peer rejecting under the dialed peer's endpoint" );
+    rejecting->hello().inbound_address = dialed_endpoint.get_address();
+    rejecting->hello().inbound_port = dialed_endpoint.port();
+    reject_hello_of_node( *rejecting, rejection_reason_code::not_accepting_connections );
+    rejecting->connect( node_endpoint(), "127.0.0.2" );
+    require_closed_with( *rejecting, "You rejected my connection request" );
+
+    auto leaving = make_peer( "peer connecting under the dialed peer's endpoint" );
+    leaving->hello().inbound_address = dialed_endpoint.get_address();
+    leaving->hello().inbound_port = dialed_endpoint.port();
+    leaving->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE( leaving->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ) );
+    leaving->tell_head( head_block_id() );
+    BOOST_REQUIRE( wait_until( [&]() { return leaving->node_considers_us_in_sync(); }, reply_timeout ) );
+    leaving->close();
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 1 && inactive_connections() == 0; }, reply_timeout ) );
+
+    const potential_peer_record after = *record_of( p2p(), dialed_endpoint );
+    BOOST_CHECK_EQUAL( after.number_of_failed_connection_attempts, before.number_of_failed_connection_attempts );
+    BOOST_CHECK( after.last_connection_disposition == before.last_connection_disposition );
+    BOOST_CHECK( after.last_failed_time == before.last_failed_time );
+    BOOST_CHECK_EQUAL( after.last_error.valid(), before.last_error.valid() );
+    BOOST_CHECK( node_lists( *dialed ) );
+
+    fc::tcp_server honest_server;
+    honest_server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.2" ), 0 ) );
+    const fc::ip::endpoint honest_endpoint = honest_server.get_local_endpoint();
+    auto honest = make_peer( "peer at the endpoint it names" );
+    honest->hello().inbound_port = honest_endpoint.port();
+    honest->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE( honest->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ) );
+    BOOST_CHECK( wait_until( [&]() { return record_of( p2p(), honest_endpoint ).valid(); }, reply_timeout ) );
+  } );
+}
+
 /// Category 2 (firewall check): a peer that asks the node to check whether it is reachable is answered
 /// unable_to_check while no other peer could do the check; once another peer is connected, the node forwards
 /// the check to it and relays its answer
@@ -6942,7 +7186,11 @@ BOOST_AUTO_TEST_CASE( firewall_check_forwarding_test )
   start_node();
   run( [&]()
   {
+    // it says it listens: the node has no endpoint at port 0 checked
+    fc::tcp_server asking_server;
+    asking_server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ) );
     auto asking = make_peer( "peer asking to be checked" );
+    asking->hello().inbound_port = asking_server.get_local_endpoint().port();
     connect_active( *asking );
     check_firewall_reply_message reply = request< check_firewall_reply_message >( *asking, check_firewall_message() );
     BOOST_CHECK_EQUAL( static_cast< int >( reply.result.value ), static_cast< int >( firewall_check_result::unable_to_check ) );
@@ -6965,6 +7213,190 @@ BOOST_AUTO_TEST_CASE( firewall_check_forwarding_test )
     BOOST_CHECK( forwarded.endpoint_to_check.get_address() == asking->endpoint().get_address() );
     BOOST_CHECK_EQUAL( static_cast< int >( reply.result.value ), static_cast< int >( firewall_check_result::connection_successful ) );
     BOOST_CHECK( reply.endpoint_checked == forwarded.endpoint_to_check );
+  } );
+}
+
+/// Category 2 (firewall check, T): a peer that sent no hello, or whose hello named the zero node id (rejected), has
+/// the node dial nothing. For a peer whose hello it accepted the node does one test dial at a time, and
+/// GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS at a time for all peers asking, answering the other requests unable_to_check.
+/// A test dial is no connection of the node's (not handshaking, not listed) and leaves no record; one the dialed node
+/// doesn't take through the key exchange is closed GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC after it started and
+/// answered unable_to_connect
+BOOST_AUTO_TEST_CASE( firewall_check_dials_bounded_test )
+{
+  // longer than a test dial takes, so only its own deadline ends it
+  start_node( R"("peer_inactivity_timeout":60)" );
+  run( [&]()
+  {
+    silent_listener target( peer_thread, "0.0.0.0" );
+    const auto target_at = [&]( uint32_t host ) { return fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f000000 + host ) ), target.port() ); };
+    const auto result_of = []( const check_firewall_reply_message& reply ) { return static_cast< int >( reply.result.value ); };
+
+    auto zero_id = make_peer( "peer naming the zero node id" );
+    zero_id->hello().node_id = node_id_t();
+    zero_id->connect( node_endpoint() );
+    zero_id->send( check_of( target_at( 1 ), made_up_node_id( 1 ) ) );
+    require_rejected( *zero_id, rejection_reason_code::invalid_hello_message );
+    {
+      auto no_hello = make_peer( "peer sending no hello" );
+      no_hello->hello().count = 0;
+      no_hello->connect( node_endpoint() );
+      no_hello->send( check_of( target_at( 1 ), made_up_node_id( 1 ) ) );
+      fc::usleep( quiet_period );
+    }
+    BOOST_CHECK_EQUAL( target.accepted(), 0u );
+    BOOST_REQUIRE( wait_until( [&]() { return inactive_connections() == 0; }, reply_timeout ) );
+
+    auto asking = make_peer( "peer asking for many checks" );
+    connect_active( *asking );
+    BOOST_REQUIRE( wait_until( [&]() { return inactive_connections() == 0; }, reply_timeout ) );
+    const uint32_t requests = 200;
+    const fc::time_point asked = fc::time_point::now();
+    for( uint32_t i = 0; i < requests; ++i )
+      asking->send( check_of( target_at( 2 + i ), made_up_node_id( i ) ) );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return target.accepted() != 0; }, reply_timeout ), "the node dialed nothing" );
+    BOOST_CHECK_EQUAL( connections_in( "handshaking" ), 0u );
+    BOOST_CHECK_EQUAL( number_of_connections(), 1u );
+    BOOST_REQUIRE( asking->wait_for( check_firewall_reply_message_type, reply_timeout, requests ) );
+    BOOST_CHECK_EQUAL( target.accepted(), 1u );
+    size_t unable_to_check = 0;
+    for( const received_message& r : asking->received( check_firewall_reply_message_type ) )
+    {
+      const check_firewall_reply_message reply = r.msg.as< check_firewall_reply_message >();
+      if( result_of( reply ) == static_cast< int >( firewall_check_result::unable_to_check ) )
+        ++unable_to_check;
+      else
+      {
+        BOOST_CHECK_EQUAL( result_of( reply ), static_cast< int >( firewall_check_result::unable_to_connect ) );
+        BOOST_CHECK_GE( ( r.time - asked ).count(), fc::seconds( GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC - 1 ).count() );
+        BOOST_CHECK_LE( ( r.time - asked ).count(), fc::seconds( GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC + 3 ).count() );
+      }
+    }
+    BOOST_CHECK_EQUAL( unable_to_check, requests - 1 );
+    for( uint32_t i = 0; i < requests; ++i )
+      BOOST_CHECK( !record_of( p2p(), target_at( 2 + i ) ) );
+    BOOST_CHECK_EQUAL( number_of_connections(), 1u );
+
+    silent_listener second_target( peer_thread, "0.0.0.0" );
+    std::vector< std::unique_ptr< test_peer > > many;
+    for( uint32_t i = 0; i < GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS + 2; ++i )
+    {
+      many.push_back( make_peer( "one of many peers asking" ) );
+      connect_active( *many.back() );
+    }
+    for( uint32_t i = 0; i < many.size(); ++i )
+      many[ i ]->send( check_of( fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f000002 + i ) ), second_target.port() ), made_up_node_id( 1000 + i ) ) );
+    for( const std::unique_ptr< test_peer >& peer : many )
+      BOOST_REQUIRE( peer->wait_for( check_firewall_reply_message_type, reply_timeout ) );
+    BOOST_CHECK_EQUAL( second_target.accepted(), size_t( GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS ) );
+    require_kept( *asking );
+  } );
+}
+
+/// Category 2 (firewall check): the node has no endpoint checked that it would not take from the peer asking. A test
+/// dial to one is answered unable_to_check and not made; a peer asking to be checked at one (port 0, as it doesn't
+/// listen) is answered unable_to_check, and no other peer is asked to check it
+BOOST_AUTO_TEST_CASE( firewall_check_endpoints_refused_test )
+{
+  start_node();
+  run( [&]()
+  {
+    silent_listener target( peer_thread, "0.0.0.0" );
+    // the first peer to accept the node's hello is asked to check the node itself, and leaves that unanswered
+    auto asking = make_peer( "peer asking for checks of endpoints it may not give" );
+    connect_active( *asking );
+    for( const fc::ip::endpoint& endpoint : { fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ),
+                                              fc::ip::endpoint( fc::ip::address( "0.0.0.0" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "::ffff:0.0.0.0" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "0.1.2.3" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "224.0.0.1" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "100.64.0.1" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "240.0.0.1" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "10.0.0.5" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "::7f00:1" ), target.port() ),
+                                              fc::ip::endpoint( fc::ip::address( "64:ff9b::7f00:1" ), target.port() ) } )
+    {
+      BOOST_TEST_CONTEXT( std::string( endpoint ) )
+      {
+        const check_firewall_reply_message reply = request< check_firewall_reply_message >( *asking, check_of( endpoint, made_up_node_id( 1 ) ) );
+        BOOST_CHECK_EQUAL( static_cast< int >( reply.result.value ), static_cast< int >( firewall_check_result::unable_to_check ) );
+      }
+    }
+    BOOST_CHECK_EQUAL( target.accepted(), 0u );
+
+    auto checker = make_peer( "checking peer" );
+    checker->on( check_firewall_message_type, []( test_peer& self, const message& m )
+    {
+      const check_firewall_message check = m.as< check_firewall_message >();
+      check_firewall_reply_message answer;
+      answer.node_id = check.node_id;
+      answer.endpoint_checked = check.endpoint_to_check;
+      answer.result = firewall_check_result::connection_successful;
+      self.send( answer );
+    } );
+    connect_active( *checker );
+    auto unlistening = make_peer( "peer asking to be checked that doesn't listen" );
+    connect_active( *unlistening );
+    const check_firewall_reply_message reply = request< check_firewall_reply_message >( *unlistening, check_firewall_message() );
+    BOOST_CHECK_EQUAL( static_cast< int >( reply.result.value ), static_cast< int >( firewall_check_result::unable_to_check ) );
+    BOOST_CHECK_EQUAL( checker->count( check_firewall_message_type ), 0u );
+    require_kept( *unlistening );
+  } );
+}
+
+/// Category 2 (firewall check): the endpoint an answer to the node's own check names is only the word of the peer
+/// answering. One at another port, or at an address one peer alone named, leaves the node announcing its connection's
+/// local address in its hello, and the next peer to accept its hello is asked again; one at its listening port that
+/// two peers named is announced
+BOOST_AUTO_TEST_CASE( own_endpoint_from_firewall_check_answers_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint16_t port = node_endpoint().port();
+    const auto answering = [&]( const std::string& name, const fc::ip::endpoint& answer )
+    {
+      auto peer = make_peer( name );
+      peer->on( check_firewall_message_type, [answer]( test_peer& self, const message& m )
+      {
+        check_firewall_reply_message reply;
+        reply.node_id = m.as< check_firewall_message >().node_id;
+        reply.endpoint_checked = answer;
+        reply.result = firewall_check_result::connection_successful;
+        self.send( reply );
+      } );
+      connect_active( *peer );
+      BOOST_REQUIRE_MESSAGE( peer->wait_for( check_firewall_message_type, reply_timeout ), "the node did not ask " << name );
+      return peer;
+    };
+    // what the node's hello to a new peer says it listens at; the peer doesn't accept that hello, so it isn't asked
+    const auto announced = [&]()
+    {
+      auto probe = make_peer( "probe" );
+      probe->ignore( hello_message_type );
+      probe->connect( node_endpoint() );
+      BOOST_REQUIRE( probe->wait_for( hello_message_type, reply_timeout ) );
+      const hello_message hello = *probe->node_hello();
+      return fc::ip::endpoint( hello.inbound_address, hello.inbound_port );
+    };
+    const fc::ip::endpoint local( fc::ip::address( "127.0.0.1" ), port );
+    const fc::ip::endpoint named( fc::ip::address( "203.0.113.5" ), port );
+
+    auto other_port = answering( "peer naming another port", fc::ip::endpoint( named.get_address(), port + 1 ) );
+    fc::usleep( fc::seconds( 1 ) );
+    BOOST_CHECK( announced() == local );
+    auto mapped = answering( "peer naming a mapped form", fc::ip::endpoint( fc::ip::address( "::ffff:203.0.113.5" ), port ) );
+    fc::usleep( fc::seconds( 1 ) );
+    BOOST_CHECK( announced() == local );
+    auto first = answering( "first peer naming the endpoint", named );
+    fc::usleep( fc::seconds( 1 ) );
+    BOOST_CHECK( announced() == local );
+    BOOST_CHECK( p2p().get_info()[ "firewalled" ].as< firewalled_state >() == firewalled_state::unknown );
+
+    auto second = answering( "second peer naming the endpoint", named );
+    BOOST_REQUIRE( wait_until( [&]() { return p2p().get_info()[ "firewalled" ].as< firewalled_state >() == firewalled_state::not_firewalled; },
+                               reply_timeout ) );
+    BOOST_CHECK( announced() == named );
   } );
 }
 

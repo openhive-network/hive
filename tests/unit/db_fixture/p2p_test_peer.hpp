@@ -85,6 +85,8 @@ struct hello_options
   fc::mutable_variant_object extra_user_data;
   /// 0 says the peer doesn't listen; when it listens (test_peer::listen()) its listening port is used instead
   uint16_t inbound_port = 0;
+  /// the address the peer says it listens at; the local address of the connection when empty
+  fc::optional< fc::ip::address > inbound_address;
   /// the local port of the connection when empty
   fc::optional< uint16_t > outbound_port;
   /// current: hello (5018) only, legacy: legacy_hello (5006) only, like a peer that predates IPv6 support, both: both
@@ -625,11 +627,12 @@ private:
 
     const fc::ip::endpoint local_endpoint = *_connection->get_local_endpoint();
     const uint16_t outbound_port = _hello.outbound_port ? *_hello.outbound_port : local_endpoint.port();
+    const fc::ip::address inbound_address = _hello.inbound_address ? *_hello.inbound_address : local_endpoint.get_address();
     if( _hello.hello_form != hello_options::form::legacy )
-      send_now( hello_message( _hello.user_agent, _hello.core_protocol_version, local_endpoint.get_address(), _hello.inbound_port,
+      send_now( hello_message( _hello.user_agent, _hello.core_protocol_version, inbound_address, _hello.inbound_port,
                                outbound_port, public_key, signature, user_data ) );
     if( _hello.hello_form != hello_options::form::current )
-      send_now( legacy_hello_message( _hello.user_agent, _hello.core_protocol_version, fc::ip::legacy_address( local_endpoint.get_address() ),
+      send_now( legacy_hello_message( _hello.user_agent, _hello.core_protocol_version, fc::ip::legacy_address( inbound_address ),
                                       _hello.inbound_port, outbound_port, public_key, signature, user_data ) );
   }
 

@@ -395,6 +395,33 @@ nodes answer an address request with their active connections, at most `maximum_
 default), and at most `MAX_ADDRESSES_PER_PEER_PER_MINUTE` from one connection in a minute; the rest is ignored and the
 connection kept.
 
+Which endpoints a peer may give us is decided in one place, `accepts_exchanged_address()`, for the addresses of an
+address message, the endpoint an inbound peer's hello says it listens at, the endpoint of either kind of firewall check,
+and the records loaded from `peers.json` (judged as if given by a node at their own address). IPv4-mapped forms are
+judged as the IPv4 address. Never port 0, an unspecified, multicast, `0.0.0.0/8`, `100.64.0.0/10` or `240.0.0.0/4`
+address, an IPv4-compatible one (`::a.b.c.d`), nor a NAT64, 6to4, Teredo or ISATAP address leading to a loopback or
+private IPv4 address; a loopback address only from a loopback peer, a private or link-local one only from a private or
+link-local peer. An inbound peer's record is kept under the endpoint it claims only when that is at the address it
+connected from; otherwise the connection has no record, and a rejection, a close or a completed handshake on it changes
+none. A rejection changes the peer database and our own addresses only on a connection we dialed. A completed
+handshake clears the record's failure count and `last_failed_time`. A dial that ends in `connected_to_self` makes both
+the endpoint dialed and the one the socket reports our own, which erases their records.
+
+## Firewall checks
+
+A peer whose hello we accepted, and which named a non-zero node id (a hello naming the zero id is rejected), may ask
+us to have it checked (we forward that to another peer) or to dial a node for it. Such a test dial is no connection of
+ours: it is in none of the connection lists, counts toward no limit, leaves no record, is closed after the key
+exchange, and its messages are not acted on. There is one at a time for each peer asking and `MAX_FIREWALL_CHECK_DIALS`
+at a time in all; a request over that, or for an endpoint we don't take from that peer, is answered `unable_to_check`.
+A dial still unfinished `FIREWALL_CHECK_DIAL_TIMEOUT_SEC` after it started is closed and answered `unable_to_connect`.
+
+The answer to our own check names the endpoint the checking node dialed. It is announced in our hello only when it is
+at our listening port and at an address we announce (no loopback, unspecified, multicast or IPv4-mapped form), and
+either a local address of one of our connections or named by `OWN_ENDPOINT_REPORTS_REQUIRED` peers (among the latest
+answers of `MAX_OWN_ENDPOINT_REPORTS` peers); until then we announce a connection's local address and ask again on the
+next connection that accepts our hello.
+
 A record's `last_error`, and a connection's closing reason, keep the text of the error cut to
 `MAXIMUM_PEER_ERROR_TEXT_LENGTH` bytes and its name, `what()` and log context strings cut to
 `MAXIMUM_PEER_ERROR_FIELD_LENGTH` bytes (`bounded_peer_error()`); a rejection reason is cut to
@@ -567,6 +594,10 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json; also bounds the node ids remembered per dialed address | inherited/reasoned |
 | `GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES` | `15` | min | address request interval | inherited/reasoned |
 | `GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES` | `5` | min | firewall check interval | inherited/reasoned |
+| `GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS` | `4` | dials | test dials for firewall checks at a time, one per peer asking | reasoned |
+| `GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC` | `3` | s | a test dial unfinished by then is closed | reasoned |
+| `GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED` | `2` | peers | naming an endpoint before we announce it as ours | reasoned |
+| `GRAPHENE_NET_MAX_OWN_ENDPOINT_REPORTS` | `8` | answers | latest answers to our own checks remembered | reasoned |
 | `GRAPHENE_NET_PORT_WAIT_DELAY_SECONDS` | `5` | s | wait for a busy listen port | inherited/reasoned |
 | `GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH` | `1024` | bytes | text of an error kept in a peer record or as a closing reason | reasoned |
 | `GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH` | `128` | bytes | name, what() and log context strings of such an error | reasoned |

@@ -636,35 +636,69 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_scans_a_bounded_number_of_candidates )
   BOOST_CHECK_EQUAL( count_on_host( selected, late ), 1u );
 }
 
-/// Addresses learned by peer exchange: public ones from anyone; loopback ones from a loopback peer only; private and
-/// link-local ones from a peer that is not public itself; unspecified and multicast ones from nobody
+/// Endpoints learned from a peer: public ones from anyone; loopback ones from a loopback peer only; private and
+/// link-local ones from a private or link-local peer only; IPv4-mapped forms of both judged as the IPv4 address
 BOOST_AUTO_TEST_CASE( exchanged_addresses )
 {
+  const auto takes = []( const std::string& text, const fc::ip::address& from )
+  {
+    return accepts_exchanged_address( fc::ip::endpoint( address( text ), 2001 ), from );
+  };
   const fc::ip::address public_peer = address( "198.51.100.1" );
   const fc::ip::address public_ipv6_peer = address( "2001:db8::1" );
   const fc::ip::address loopback_peer = address( "127.0.0.1" );
   const fc::ip::address private_peer = address( "10.1.2.3" );
+  const fc::ip::address private_ipv6_peer = address( "fd00::1" );
 
-  BOOST_CHECK( accepts_exchanged_address( address( "203.0.113.7" ), public_peer ) );
-  BOOST_CHECK( accepts_exchanged_address( address( "2001:db8:1::7" ), private_peer ) );
+  BOOST_CHECK( takes( "203.0.113.7", public_peer ) );
+  BOOST_CHECK( takes( "2001:db8:1::7", private_peer ) );
+  BOOST_CHECK( takes( "::ffff:203.0.113.7", public_ipv6_peer ) );
 
   for( const char* loopback : { "127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1" } )
   {
-    BOOST_CHECK_MESSAGE( !accepts_exchanged_address( address( loopback ), public_peer ), loopback );
-    BOOST_CHECK_MESSAGE( !accepts_exchanged_address( address( loopback ), public_ipv6_peer ), loopback );
-    BOOST_CHECK_MESSAGE( !accepts_exchanged_address( address( loopback ), private_peer ), loopback );
-    BOOST_CHECK_MESSAGE( accepts_exchanged_address( address( loopback ), loopback_peer ), loopback );
+    BOOST_CHECK_MESSAGE( !takes( loopback, public_peer ), loopback );
+    BOOST_CHECK_MESSAGE( !takes( loopback, public_ipv6_peer ), loopback );
+    BOOST_CHECK_MESSAGE( !takes( loopback, private_peer ), loopback );
+    BOOST_CHECK_MESSAGE( takes( loopback, loopback_peer ), loopback );
   }
-  for( const char* local : { "10.0.0.5", "172.16.0.5", "192.168.1.5", "169.254.0.5", "fd00::5", "fe80::5" } )
+  for( const char* local : { "10.0.0.5", "172.16.0.5", "192.168.1.5", "169.254.0.5", "fd00::5", "fe80::5", "::ffff:192.168.1.5" } )
   {
-    BOOST_CHECK_MESSAGE( !accepts_exchanged_address( address( local ), public_peer ), local );
-    BOOST_CHECK_MESSAGE( accepts_exchanged_address( address( local ), private_peer ), local );
-    BOOST_CHECK_MESSAGE( accepts_exchanged_address( address( local ), loopback_peer ), local );
+    BOOST_CHECK_MESSAGE( !takes( local, public_peer ), local );
+    BOOST_CHECK_MESSAGE( takes( local, private_peer ), local );
+    BOOST_CHECK_MESSAGE( takes( local, private_ipv6_peer ), local );
+    BOOST_CHECK_MESSAGE( !takes( local, loopback_peer ), local );
   }
-  for( const char* never : { "0.0.0.0", "::", "224.0.0.1", "ff02::1" } )
-    BOOST_CHECK_MESSAGE( !accepts_exchanged_address( address( never ), loopback_peer ), never );
   // a peer at an IPv4-mapped address is the IPv4 peer
-  BOOST_CHECK( accepts_exchanged_address( address( "127.0.0.2" ), address( "::ffff:127.0.0.1" ) ) );
+  BOOST_CHECK( takes( "127.0.0.2", address( "::ffff:127.0.0.1" ) ) );
+  BOOST_CHECK( takes( "10.0.0.5", address( "::ffff:10.1.2.3" ) ) );
+}
+
+/// Endpoints no peer gives us, whatever its address: port 0, unspecified, multicast, 0.0.0.0/8, 100.64.0.0/10 and
+/// 240.0.0.0/4 addresses, IPv4-compatible ones, and translation and tunnel addresses leading to a loopback or private
+/// IPv4 address; such addresses leading to a public one are taken
+BOOST_AUTO_TEST_CASE( never_exchanged_endpoints )
+{
+  const std::vector< fc::ip::address > peers = { address( "198.51.100.1" ), address( "2001:db8::1" ), address( "127.0.0.1" ),
+                                                 address( "::1" ), address( "10.1.2.3" ), address( "fd00::1" ) };
+  for( const fc::ip::address& peer : peers )
+  {
+    BOOST_TEST_CONTEXT( "from " << std::string( peer ) )
+    {
+      BOOST_CHECK( !accepts_exchanged_address( fc::ip::endpoint( address( "203.0.113.7" ), 0 ), peer ) );
+      BOOST_CHECK( !accepts_exchanged_address( fc::ip::endpoint( address( "127.0.0.1" ), 0 ), peer ) );
+      for( const char* never : { "0.0.0.0", "::", "::ffff:0.0.0.0", "0.1.2.3", "224.0.0.1", "239.255.255.250", "ff02::1",
+                                 "::ffff:224.0.0.1", "100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1", "240.0.0.1",
+                                 "255.255.255.255", "::7f00:1", "::a00:5", "::cb00:7107",
+                                 "64:ff9b::7f00:1", "64:ff9b::c0a8:105", "64:ff9b:1::a00:5", "2002:7f00:1::1", "2002:c0a8:105::1",
+                                 "2002:6440:1::1", "2001:0:cb00:7107::80ff:fefe", "2001:0:c0a8:105::34ff:8efa",
+                                 "2001:db8::5efe:7f00:1", "fe80::200:5efe:c0a8:105" } )
+        BOOST_CHECK_MESSAGE( !accepts_exchanged_address( fc::ip::endpoint( address( never ), 2001 ), peer ), never );
+    }
+  }
+  const fc::ip::address public_peer = address( "198.51.100.1" );
+  for( const char* tunneled : { "64:ff9b::cb00:7107", "64:ff9b:1::cb00:7107", "2002:cb00:7107::1", "2001:0:cb00:7107::34ff:8ef8",
+                                "2001:db8::5efe:cb00:7107" } )
+    BOOST_CHECK_MESSAGE( accepts_exchanged_address( fc::ip::endpoint( address( tunneled ), 2001 ), public_peer ), tunneled );
 }
 
 /// The connection that gives way to a new host: not exempt, on the host with the most connections over the limit,
