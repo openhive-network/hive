@@ -458,6 +458,9 @@ namespace graphene { namespace net
       graphene::net::transaction_busy_time transaction_busy_time;
       // what the peer said in its hello: it understands item_busy_message (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY)
       bool understands_item_busy = false;
+      // what the peer said in its hello: its transaction cache keeps items for a fixed time
+      // (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME)
+      bool keeps_transactions_by_time = false;
       // when this peer last advertised transactions to us while we were at live sync (see idle_block_source())
       fc::time_point last_transaction_advertisement_time;
       /// how many of the @p offered addresses of an address message from this peer received at @p now are taken: at

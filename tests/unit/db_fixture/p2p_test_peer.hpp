@@ -78,6 +78,9 @@ struct hello_options
   /// user_data.understands_item_busy (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY); left out when false, as by a node that
   /// is told item_not_available instead
   bool understands_item_busy = false;
+  /// user_data.keeps_transactions_by_time (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME); left out when false, as by a
+  /// node whose transaction cache expires by block count
+  bool keeps_transactions_by_time = false;
   /// further user_data entries, added after (and replacing) those above
   fc::mutable_variant_object extra_user_data;
   /// 0 says the peer doesn't listen; when it listens (test_peer::listen()) its listening port is used instead
@@ -615,6 +618,8 @@ private:
       user_data[ GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES ] = true;
     if( _hello.understands_item_busy )
       user_data[ GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY ] = true;
+    if( _hello.keeps_transactions_by_time )
+      user_data[ GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME ] = true;
     for( const fc::variant_object::entry& extra : _hello.extra_user_data )
       user_data[ extra.key() ] = extra.value();
 

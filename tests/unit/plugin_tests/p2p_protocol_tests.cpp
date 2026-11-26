@@ -836,6 +836,8 @@ BOOST_AUTO_TEST_CASE( inbound_handshake_test )
     // so the peer may keep more than one transaction request outstanding with the node
     BOOST_CHECK( hello.user_data.contains( GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES ) &&
                  hello.user_data[ GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES ].as_bool() );
+    BOOST_CHECK( hello.user_data.contains( GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME ) &&
+                 hello.user_data[ GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME ].as_bool() );
     // the node sends the legacy hello too, for peers that predate the IPv6-aware messages
     BOOST_CHECK_EQUAL( peer->count( legacy_hello_message_type ), 1u );
 
@@ -4179,6 +4181,7 @@ BOOST_AUTO_TEST_CASE( unavailable_advertised_items_test )
     wait_for_block_num( 1 );
 
     auto empty_handed = make_peer( "peer advertising transactions it doesn't have" );
+    empty_handed->hello().keeps_transactions_by_time = true;
     empty_handed->stop_withholding();
     connect_active( *empty_handed );
     auto delivering = make_peer( "peer delivering what it advertises" );
@@ -4288,6 +4291,7 @@ BOOST_AUTO_TEST_CASE( withholding_disconnect_breaker_test )
     for( size_t i = 0; i < peer_count; ++i )
     {
       withholding.push_back( make_peer( "withholding peer " + std::to_string( i ) ) );
+      withholding.back()->hello().keeps_transactions_by_time = true;
       withholding.back()->stop_withholding();
       connect_active( *withholding.back() );
     }
@@ -4340,6 +4344,66 @@ BOOST_AUTO_TEST_CASE( withholding_disconnect_breaker_test )
         BOOST_CHECK( info[ "transaction_fetching_demoted" ].as_bool() );
       }
     }
+    require_kept( *holder );
+  } );
+}
+
+/// A peer whose hello doesn't say its transaction cache keeps items for a fixed time
+/// (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME), as a node whose cache expires by block count, is only demoted for
+/// answering item_not_available for a transaction it advertised, also when another peer then delivers it and the chain
+/// accepts it: answering so for one more transaction than GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES, a demotion apart,
+/// it takes no strike and is kept
+BOOST_AUTO_TEST_CASE( not_available_transactions_from_block_count_cache_only_demote_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    std::mutex included_mutex;
+    std::set< transaction_id_type > included;
+    auto block_conn = db->add_post_apply_block_handler( [&]( const block_notification& note )
+    {
+      std::lock_guard< std::mutex > guard( included_mutex );
+      for( const full_transaction_ptr& transaction : note.full_block->get_full_transactions() )
+        included.insert( transaction->get_transaction_id() );
+    }, get_chain_plugin(), 0 );
+    BOOST_SCOPE_EXIT( &block_conn ) { hive::utilities::disconnect_signal( block_conn ); } BOOST_SCOPE_EXIT_END
+
+    auto lost = make_peer( "peer whose cache expires by block count" );
+    lost->stop_withholding();
+    connect_active( *lost );
+    auto holder = make_peer( "peer delivering what the first one no longer has" );
+    connect_active( *holder );
+
+    fc::time_point last_round;
+    for( uint32_t round = 0; round <= GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES; ++round )
+    {
+      BOOST_TEST_CONTEXT( "round " << round )
+      {
+        if( last_round != fc::time_point() )
+          fc::usleep( last_round + fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC + 1 ) - fc::time_point::now() );
+        last_round = fc::time_point::now();
+        const full_transaction_ptr transaction = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                                "left the cache " + std::to_string( round ), get_default_expiration() );
+        const item_hash_t hash = transaction->get_legacy_transaction_message_hash();
+        lost->advertise( { hash } );
+        BOOST_REQUIRE( wait_until( [&]() { return lost->was_requested( hash ); }, reply_timeout ) );
+        holder->provide( { transaction } );
+        holder->advertise( { hash } );
+        BOOST_REQUIRE( wait_until( [&]() { return holder->was_requested( hash ); }, reply_timeout ) );
+        BOOST_CHECK( peer_info( *lost )[ "transaction_fetching_demoted" ].as_bool() );
+        BOOST_REQUIRE( wait_until( [&]()
+        {
+          std::lock_guard< std::mutex > guard( included_mutex );
+          return included.count( transaction->get_transaction_id() ) != 0;
+        }, fc::seconds( 30 ) ) );
+        BOOST_REQUIRE_MESSAGE( !lost->closed(), "the peer was disconnected" );
+        BOOST_CHECK_EQUAL( peer_info( *lost )[ "withholding_strikes" ].as_uint64(), 0u );
+      }
+    }
+    require_kept( *lost );
     require_kept( *holder );
   } );
 }
@@ -5695,6 +5759,7 @@ BOOST_AUTO_TEST_CASE( busy_from_peer_not_deferring_replies_counts_as_not_availab
 
     auto busy = make_peer( "peer answering busy that doesn't defer its replies" );
     busy->hello().understands_item_busy = true;
+    busy->hello().keeps_transactions_by_time = true;
     busy->on( fetch_items_message_type, []( test_peer& self, const message& m )
     {
       const fetch_items_message request = m.as< fetch_items_message >();
@@ -5803,6 +5868,7 @@ BOOST_AUTO_TEST_CASE( rejected_transaction_does_not_clear_strikes_test )
     wait_for_block_num( 1 );
 
     auto peer = make_peer( "peer with a strike" );
+    peer->hello().keeps_transactions_by_time = true;
     peer->stop_withholding();
     connect_active( *peer );
     auto holder = make_peer( "peer delivering what the first one withheld" );
