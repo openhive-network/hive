@@ -207,6 +207,58 @@ BOOST_AUTO_TEST_CASE( timed_items_stay_within_byte_bound )
     BOOST_CHECK( cache.contains_item( transactions[ n ]->get_legacy_transaction_message_hash() ) );
 }
 
+/// At its byte bound the cache drops the unadvertised transactions, oldest first, before any advertised one, however
+/// much newer they are; one refreshed (released) or cached again as advertised counts as advertised from then on
+BOOST_AUTO_TEST_CASE( unadvertised_items_leave_first_at_byte_bound )
+{
+  const fc::time_point start = fc::time_point::from_iso_string( "2026-11-25T00:00:00" );
+  const size_t transaction_size = make_transaction( 10 )->get_transaction_size();
+  const size_t max_bytes = transaction_size * 10;
+  transaction_cache cache( 16, fc::seconds( GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC ), max_bytes );
+  const auto advertised = make_transaction( 10 );
+  const auto released = make_transaction( 11 );
+  const auto broadcast_later = make_transaction( 12 );
+  cache.cache_message( advertised, propagation( 0 ), start );
+  cache.cache_unadvertised_message( released, propagation( 1 ), start + fc::seconds( 1 ) );
+  cache.cache_unadvertised_message( broadcast_later, propagation( 2 ), start + fc::seconds( 2 ) );
+  cache.refresh_message( released, propagation( 3 ), start + fc::seconds( 3 ) );
+  cache.cache_message( broadcast_later, propagation( 4 ), start + fc::seconds( 4 ) );
+  BOOST_CHECK( cache.get_message_propagation_data( broadcast_later->get_transaction_id() ).received_time == propagation( 2 ).received_time );
+
+  std::vector<std::shared_ptr<full_transaction_type>> held;
+  for( uint32_t n = 0; n < 30; ++n )
+  {
+    held.push_back( make_transaction( 20 + n ) );
+    BOOST_REQUIRE_EQUAL( held.back()->get_transaction_size(), transaction_size );
+    cache.cache_unadvertised_message( held.back(), propagation( 10 + n ), start + fc::seconds( 10 + n ) );
+    BOOST_CHECK_LE( cache.bytes(), max_bytes );
+  }
+  BOOST_CHECK_EQUAL( cache.size(), 10u );
+  BOOST_CHECK( cache.contains_item( advertised->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( cache.contains_item( released->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( cache.contains_item( broadcast_later->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( !cache.contains_item( held[ 22 ]->get_legacy_transaction_message_hash() ) );
+  for( uint32_t n = 23; n < 30; ++n )
+    BOOST_CHECK( cache.contains_item( held[ n ]->get_legacy_transaction_message_hash() ) );
+
+  // with no unadvertised transaction left, the oldest advertised one goes first
+  std::vector<std::shared_ptr<full_transaction_type>> relayed;
+  for( uint32_t n = 0; n < 8; ++n )
+  {
+    relayed.push_back( make_transaction( 60 + n ) );
+    cache.cache_message( relayed.back(), propagation( 60 + n ), start + fc::seconds( 60 + n ) );
+  }
+  BOOST_CHECK_EQUAL( cache.size(), 10u );
+  BOOST_CHECK_LE( cache.bytes(), max_bytes );
+  for( uint32_t n = 23; n < 30; ++n )
+    BOOST_CHECK( !cache.contains_item( held[ n ]->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( !cache.contains_item( advertised->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( cache.contains_item( released->get_legacy_transaction_message_hash() ) );
+  BOOST_CHECK( cache.contains_item( broadcast_later->get_legacy_transaction_message_hash() ) );
+  for( const auto& tx : relayed )
+    BOOST_CHECK( cache.contains_item( tx->get_legacy_transaction_message_hash() ) );
+}
+
 /// Many cached items are all found again, also past the reserved size.
 BOOST_AUTO_TEST_CASE( every_cached_transaction_is_found )
 {
