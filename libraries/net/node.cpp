@@ -771,6 +771,7 @@ namespace graphene { namespace net {
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
       bool is_exempt_from_host_limit(const peer_connection* peer);
       bool is_operator_configured_peer(const peer_connection* peer);
+      bool is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const;
       void warn_if_inbound_connections_share_host(const fc::ip::address& refused_address);
       bool is_host_limit_relaxed() const;
       bool accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address);
@@ -3025,6 +3026,23 @@ namespace graphene { namespace net {
              _host_limit_exempt_endpoints.count(*endpoint) != 0;
     }
 
+    // The peer database's eviction guard: an endpoint the operator configured (seed, add-node) or one of our connections
+    // is to (the endpoint it is recorded under) is never evicted to make room for another
+    bool node_impl::is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const
+    {
+      if (_host_limit_exempt_endpoints.count(endpoint) != 0)
+        return true;
+      for (const std::unordered_set<peer_connection_ptr>* connections :
+           { &_active_connections, &_handshaking_connections, &_closing_connections, &_terminating_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> endpoint_for_db = peer->get_endpoint_for_db();
+          if (endpoint_for_db && *endpoint_for_db == endpoint)
+            return true;
+        }
+      return false;
+    }
+
     // A relaxed per-host limit (relax_per_host_limit) spreads connections over hosts while other hosts can fill the slots, and gives way
     // when none can: with candidates on few hosts (a testnet, a private network) it would leave the node short of
     // connections without saying why.  Not right after start, while the connect loop knows few hosts yet: the first
@@ -3919,11 +3937,12 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       if (originating_peer->our_state == peer_connection::our_connection_state::just_connected)
       {
+        const std::string reason = connection_rejected_message_received.reason_string.substr(0, GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH);
         ilog("Received a rejection from ${peer} in response to my \"hello\", reason: \"${reason}\"",
              ("peer", originating_peer->get_remote_endpoint())
-             ("reason", connection_rejected_message_received.reason_string));
+             (reason));
         originating_peer->record_connection_closed_error(fc::exception(FC_LOG_MESSAGE(info, "Peer rejected our connection, reason: ${reason} (${code})",
-                                                                                      ("reason", connection_rejected_message_received.reason_string)
+                                                                                      (reason)
                                                                                       ("code", connection_rejected_message_received.reason_code))),
                                                          rejection_is_failure(connection_rejected_message_received.reason_code));
 
@@ -4024,10 +4043,6 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       dlog("Received an address message containing ${size} addresses", ("size", address_message_received.addresses.size()));
-      for (const address_info& address : address_message_received.addresses)
-      {
-        dlog("    ${endpoint} last seen ${time}", ("endpoint", address.remote_endpoint)("time", address.last_seen_time));
-      }
       // the peer's remote address without a socket is none we could match a local address against
       const fc::optional<fc::ip::endpoint> relayed_from = originating_peer->get_remote_endpoint();
       // a connection that skipped its hello, or sent one we found invalid (those we disconnect at once), is no peer we
@@ -4042,8 +4057,19 @@ namespace graphene { namespace net {
         dlog("not storing the addresses from ${peer}: it has sent no hello we found valid", ("peer", relayed_from));
       else
       {
+        // what is over the caps is ignored, the connection kept: released nodes send up to GRAPHENE_NET_MAX_PEERDB_SIZE
+        const size_t offered = address_message_received.addresses.size();
+        const size_t taken = originating_peer->take_addresses(offered, fc::time_point::now());
+        if (taken < offered)
+          dlog("ignoring ${ignored} of the ${offered} addresses from ${peer}: over ${per_message} in a message or ${per_minute} a minute",
+               ("ignored", offered - taken)(offered)("peer", relayed_from)("per_message", GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE)
+               ("per_minute", GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE));
         std::vector<graphene::net::address_info> updated_addresses;
-        for (const address_info& address : address_message_received.addresses)
+        updated_addresses.reserve(taken);
+        for (size_t i = 0; i < taken; ++i)
+        {
+          const address_info& address = address_message_received.addresses[i];
+          dlog("    ${endpoint} last seen ${time}", ("endpoint", address.remote_endpoint)("time", address.last_seen_time));
           if (relayed_from && accepts_exchanged_address(address.remote_endpoint.get_address(), relayed_from->get_address()))
           {
             updated_addresses.push_back(address);
@@ -4052,6 +4078,7 @@ namespace graphene { namespace net {
           else
             dlog("not storing ${endpoint} from ${peer}: a local address from a peer outside its network",
                  ("endpoint", address.remote_endpoint)("peer", relayed_from));
+        }
         bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses);
         if (new_information_received)
           trigger_p2p_network_connect_loop();
@@ -7560,6 +7587,8 @@ namespace graphene { namespace net {
         wlog( "Exception thrown while saving active peers to peer database, ignoring exception" );
       }
 
+      // the guard walks the connection sets, which are torn down from here on (and destroyed before the database)
+      _potential_peer_db.set_eviction_guard(nullptr);
       try
       {
         _potential_peer_db.close();
@@ -8288,6 +8317,7 @@ namespace graphene { namespace net {
       fc::path potential_peer_database_file_name(_node_configuration_directory / POTENTIAL_PEER_DATABASE_FILENAME);
       try
       {
+        _potential_peer_db.set_eviction_guard([this](const fc::ip::endpoint& endpoint) { return is_kept_in_peer_database(endpoint); });
         _potential_peer_db.open(potential_peer_database_file_name);
 
         // push back the time on all peers loaded from the database so we will be able to retry them immediately

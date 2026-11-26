@@ -88,10 +88,45 @@
 #define GRAPHENE_NET_DEFAULT_DESIRED_CONNECTIONS             20
 #define GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS                 200
 #define GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME      30 // seconds
+/**
+ * The peer database holds at most GRAPHENE_NET_MAX_PEERDB_SIZE records, in memory and in peers.json.  A new endpoint
+ * past it takes the place of the record seen least recently (last_seen_time), but never that of an endpoint we hold a
+ * connection to or the operator configured (seed, add-node), and that of an endpoint that answered our dial only for
+ * another one that did; with no such place it is not stored (peer_database::update_entry()).
+ */
 #define GRAPHENE_NET_MAX_PEERDB_SIZE                           1000
 #define GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES 15
 #define GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES   5
 #define GRAPHENE_NET_PORT_WAIT_DELAY_SECONDS                   5
+
+/**
+ * The error kept in a peer record (last_error) and as a connection's closing reason holds the text of its messages cut
+ * to GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH bytes, and its name, what() and log context strings cut to
+ * GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH bytes each (bounded_peer_error()).  The reason a peer gives in a
+ * connection_rejected_message is cut to GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH before it is logged or recorded.
+ * Basis: reasoned (a closing or rejection reason with the sentence around it; file and method names are short).
+ */
+#define GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH            1024
+#define GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH           128
+#define GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH           GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH
+/**
+ * A peers.json larger than this is not parsed: the node starts with an empty peer database and says so.  A record
+ * written by this build takes about 8 KB when every byte of its error's text and what() is escaped in JSON (measured:
+ * 7.7 KB), under 16 KB with every string of the error at its limit.
+ * Basis: derived (GRAPHENE_NET_MAX_PEERDB_SIZE records of 16 KB).
+ */
+#define GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE                  (GRAPHENE_NET_MAX_PEERDB_SIZE * 16 * 1024)
+/**
+ * Of an address message, at most GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE addresses are taken, and at most
+ * GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE from one connection in a minute; the others are ignored, and the
+ * connection is kept.  Released nodes (1.28.x) answer an address request with their active connections, at most
+ * their maximum_number_of_connections (200 by default), and never more than their peer database holds
+ * (GRAPHENE_NET_MAX_PEERDB_SIZE); we ask once at the handshake and then every
+ * GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES.
+ * Basis: derived (a full peer database per message, two such messages a minute).
+ */
+#define GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE                 GRAPHENE_NET_MAX_PEERDB_SIZE
+#define GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE         (2 * GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE)
 
 /**
  * The connect loop runs again when it is triggered (a peer was added or learned, a connection closed or

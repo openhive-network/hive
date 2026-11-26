@@ -932,12 +932,25 @@ namespace graphene { namespace net
       _message_connection.close_connection();
     }
 
+    size_t peer_connection::take_addresses(size_t offered, fc::time_point now)
+    {
+      if (now - _address_window_start >= fc::minutes(1))
+      {
+        _address_window_start = now;
+        _addresses_taken_in_window = 0;
+      }
+      const size_t taken = std::min({offered, size_t(GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE),
+                                     size_t(GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE) - _addresses_taken_in_window});
+      _addresses_taken_in_window += taken;
+      return taken;
+    }
+
     void peer_connection::record_connection_closed_error(const fc::exception& reason, bool is_failure)
     {
       VERIFY_CORRECT_THREAD();
       if (!connection_closed_error)
       {
-        connection_closed_error = reason;
+        connection_closed_error = bounded_peer_error(reason);
         connection_closed_by_failure = is_failure;
       }
     }

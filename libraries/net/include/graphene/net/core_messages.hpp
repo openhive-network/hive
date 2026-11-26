@@ -82,6 +82,16 @@ namespace graphene { namespace net {
     size_t operator()(const item_id& item) const;
   };
 
+  /**
+   * The hasher of the peer database's endpoint index.  Peers tell us endpoints, and std::hash<fc::ip::endpoint> is
+   * computable from the endpoint alone; this is SipHash-1-3 over the address family, address and port under the
+   * per-process key of p2p_item_hash.  Bucket order is process-specific, so such an index is only searched.
+   */
+  struct p2p_endpoint_hash
+  {
+    size_t operator()(const fc::ip::endpoint& endpoint) const;
+  };
+
   enum core_message_type_enum
   {
     trx_message_type                                    = 1000,
