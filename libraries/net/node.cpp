@@ -368,6 +368,12 @@ namespace graphene { namespace net {
       /// until when a relaxed per-host limit stays hard: host_limit_relax_delay after connect_to_p2p_network()
       fc::time_point _host_limit_hard_until = fc::time_point::maximum();
       fc::time_point _last_host_limit_relaxed_log_time;
+      /// the connection dial_new_host_for_connection_over_host_limit() started: only it, once active, closes a
+      /// connection over the per-host limit
+      std::weak_ptr<peer_connection> _host_limit_give_way_dial;
+      /// peers whose dial failed because our previous connection to them still holds the address pair, and until when
+      /// the connect loop leaves them alone (GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC)
+      std::map<fc::ip::endpoint, fc::time_point> _local_endpoint_in_use_until;
 
       peer_database             _potential_peer_db;
       coalescing_loop_trigger   _connect_loop_trigger;
@@ -772,6 +778,10 @@ namespace graphene { namespace net {
       bool is_exempt_from_host_limit(const peer_connection* peer);
       bool is_operator_configured_peer(const peer_connection* peer);
       bool is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const;
+      /// the active and handshaking connections, as select_connection_candidates() sees them
+      std::vector<host_limited_connection> get_held_connections();
+      bool is_outside_group_limits(const fc::ip::address& address) const;
+      bool exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded);
       void warn_if_inbound_connections_share_host(const fc::ip::address& refused_address);
       bool is_host_limit_relaxed() const;
       bool accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address);
@@ -1390,15 +1400,17 @@ namespace graphene { namespace net {
             bool initiated_connection_this_pass = false;
             _potential_peer_database_updated = false;
 
-            // Dial IPv6 candidates before IPv4 ones, past each family's reserved share
-            // (select_connection_candidates).  A node reachable over both families
-            // appears as two unrelated entries here; whichever connection finishes its
-            // handshake first is kept and the other is dropped as a duplicate, so dialing
-            // order biases dual-stack peers toward IPv6 without affecting single-family peers.
+            // Past each family's reserved share, candidates of either family are dialed in database order, spread
+            // over network groups (select_connection_candidates).  A node reachable over both families appears as
+            // two unrelated entries here; whichever connection finishes its handshake first is kept and the other
+            // is dropped as a duplicate.
             uint32_t unroutable_ipv4_candidates = 0;
             uint32_t unroutable_ipv6_candidates = 0;
             std::vector<connection_candidate> candidates = get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates);
-            const std::vector<fc::ip::address> held_addresses = get_connection_addresses(false);
+            const std::vector<host_limited_connection> held = get_held_connections();
+            std::vector<fc::ip::address> held_addresses;
+            for (const host_limited_connection& connection : held)
+              held_addresses.push_back(connection.address);
             if (_peer_expansion_target != 0)
             {
               // a peer expansion looks for peers that can serve us where the ones we hold can't: hosts we hold no
@@ -1410,7 +1422,7 @@ namespace graphene { namespace net {
               });
             }
             const std::vector<fc::ip::endpoint> selected = select_connection_candidates(
-              candidates, held_addresses, get_connection_selection_limits(get_desired_number_of_connections() - get_number_of_connections_holding_slots()));
+              candidates, held, get_connection_selection_limits(get_desired_number_of_connections() - get_number_of_connections_holding_slots()));
             if (is_host_limit_relaxed())
             {
               // a candidate that is not exempt and on a host at the limit was picked past it
@@ -1485,6 +1497,9 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       std::vector<connection_candidate> candidates;
+      const fc::time_point now = fc::time_point::now();
+      for (auto iter = _local_endpoint_in_use_until.begin(); iter != _local_endpoint_in_use_until.end();)
+        iter = iter->second <= now ? _local_endpoint_in_use_until.erase(iter) : std::next(iter);
       for (peer_database::iterator iter = _potential_peer_db.begin(); iter != _potential_peer_db.end(); ++iter)
       {
         dlog("potential peer to connect to: ${iter}",("iter",*iter));
@@ -1504,7 +1519,8 @@ namespace graphene { namespace net {
         }
 
         if (!is_connection_to_endpoint_in_progress(iter->endpoint) &&
-            is_due_for_connection_attempt(*iter, delay_until_retry, fc::time_point::now()) &&
+            is_due_for_connection_attempt(*iter, delay_until_retry, now) &&
+            _local_endpoint_in_use_until.count(iter->endpoint) == 0 &&
             !replaced_peer_backoff_end(node_id_t(), iter->endpoint) &&
             !is_endpoint_of_connected_node(iter->endpoint))
           candidates.push_back(connection_candidate{iter->endpoint,
@@ -1521,22 +1537,26 @@ namespace graphene { namespace net {
       limits.desired_connections = _node_configuration.desired_number_of_connections;
       limits.maximum_connections_per_host = _node_configuration.maximum_connections_per_host;
       limits.reserved_address_family_percent = _node_configuration.reserved_address_family_percent;
+      if (_node_configuration.maximum_connections_per_host != 0)
+        limits.outbound_connections_per_group = GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP;
       limits.relax_connections_per_host = is_host_limit_relaxed();
       return limits;
     }
 
     // A connection let past the defaulted per-host limit gives way to a host under it.  While we are full, one candidate
-    // under the limit is dialed past the desired number (up to the maximum); once it is active,
-    // give_way_to_connection_under_host_limit() closes a connection over the limit.  Dialing first means a
-    // candidate that fails to connect costs nothing, and the node never drops below the desired number for it.  Only
-    // active connections count toward the desired number here, so a handshaking one (a peer that never sends its hello)
-    // does not hold the dial back; one dial of ours at a time is handshaking, so the extra stays one connection
+    // under the limit is dialed past the desired number, and past the maximum by that one connection when the maximum
+    // is no higher (p2p-max-connections at or below the desired number); once it is active,
+    // give_way_to_connection_under_host_limit() closes a connection over the limit for it, and for no other.  Dialing
+    // first means a candidate that fails to connect costs nothing, and the node never drops below the desired number
+    // for it.  Only active connections count toward the desired number here, so a handshaking one (a peer that never
+    // sends its hello) does not hold the dial back; one dial of ours at a time is handshaking, so the extra stays one
+    // connection
     void node_impl::dial_new_host_for_connection_over_host_limit()
     {
       VERIFY_CORRECT_THREAD();
       if (node_is_shutting_down() || !is_host_limit_relaxed() ||
           _active_connections.size() < get_desired_number_of_connections() ||
-          get_number_of_connections_holding_slots() >= _node_configuration.maximum_number_of_connections ||
+          get_number_of_connections_holding_slots() > _node_configuration.maximum_number_of_connections ||
           std::any_of(_handshaking_connections.begin(), _handshaking_connections.end(), [](const peer_connection_ptr& peer) {
             // a connection we dial is outbound once its task starts, an accepted one inbound
             return peer->direction != peer_connection_direction::inbound;
@@ -1548,10 +1568,11 @@ namespace graphene { namespace net {
       connection_selection_limits limits = get_connection_selection_limits(1);
       limits.relax_connections_per_host = false;
       for (const fc::ip::endpoint& endpoint : select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                                           get_connection_addresses(false), limits))
+                                                                           get_held_connections(), limits))
       {
         ilog("dialing ${peer}, on a host under the per-host limit, to take the slot of a connection over it", ("peer", endpoint));
         connect_to_endpoint(endpoint);
+        _host_limit_give_way_dial = get_connection_to_endpoint(endpoint);
       }
     }
 
@@ -2821,8 +2842,11 @@ namespace graphene { namespace net {
     bool node_impl::is_accepting_new_connections(const peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
+      // the dial for a connection over the per-host limit to give way to may take us one past the maximum
+      const uint32_t maximum = _node_configuration.maximum_number_of_connections +
+                               (peer && _host_limit_give_way_dial.lock().get() == peer ? 1 : 0);
       return !node_is_shutting_down() && (!_p2p_network_connect_loop_done.valid() || !_p2p_network_connect_loop_done.canceled()) &&
-         get_number_of_connections_holding_slots() + (holds_connection_slot(*peer) ? 0 : 1) <= _node_configuration.maximum_number_of_connections;
+         get_number_of_connections_holding_slots() + (holds_connection_slot(*peer) ? 0 : 1) <= maximum;
     }
 
     bool node_impl::is_wanting_new_connections()
@@ -2898,6 +2922,11 @@ namespace graphene { namespace net {
           return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
                                     : "too many connections from its host are handshaking";
       }
+      // a seed or add-node target dialing us is known by its address only here
+      const bool configured_host = std::any_of(_host_limit_exempt_endpoints.begin(), _host_limit_exempt_endpoints.end(),
+                                               [&address](const fc::ip::endpoint& endpoint) { return endpoint.get_address() == address; });
+      if (!configured_host && exceeds_inbound_group_share(address, nullptr))
+        return "its network group holds its share of the connections";
       if (held.size() < GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
         return nullptr;
       const fc::optional<size_t> selected = select_handshaking_connection_to_close(held);
@@ -2928,7 +2957,7 @@ namespace graphene { namespace net {
         return;
       wlog("since the last warning, closed ${count} inbound connection(s) at accept and ${replaced} handshaking one(s) that "
            "had sent no hello to take on new ones: at most ${limit} inbound connections, ${per_host} from one host, may be "
-           "handshaking at once (see the debug log for each)",
+           "handshaking at once, and none from a network group holding its share of the connections (see the debug log for each)",
            ("count", _refused_inbound_connections_since_warning)("replaced", _replaced_handshaking_connections_since_warning)
            ("limit", GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
            ("per_host", GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST));
@@ -3043,6 +3072,49 @@ namespace graphene { namespace net {
       return false;
     }
 
+    std::vector<host_limited_connection> node_impl::get_held_connections()
+    {
+      VERIFY_CORRECT_THREAD();
+      std::vector<host_limited_connection> held;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+          if (const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint())
+            // a connection we dial is outbound once its task starts, an accepted one inbound
+            held.push_back(host_limited_connection{remote_endpoint->get_address(), is_exempt_from_host_limit(peer.get()),
+                                                   peer->direction != peer_connection_direction::inbound});
+      return held;
+    }
+
+    // Loopback and the addresses exempt from the per-host limit are outside the network group limits, and so is every
+    // address when there is no per-host limit
+    bool node_impl::is_outside_group_limits(const fc::ip::address& address) const
+    {
+      return _node_configuration.maximum_connections_per_host == 0 || address.is_loopback_address() ||
+             is_in_any_subnet(address, _host_limit_exempt_subnets);
+    }
+
+    // Whether a hello from a peer dialing us from @p address, or its connection at accept, is past its network group's
+    // share of the connections whose hello we accepted (GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT); those outside the
+    // group limits and @p excluded don't count.  The caller exempts the operator-configured peers
+    bool node_impl::exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (is_outside_group_limits(address))
+        return false;
+      std::vector<fc::ip::address> counted;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+          if (peer.get() == excluded || !remote_endpoint ||
+              peer->their_state != peer_connection::their_connection_state::connection_accepted ||
+              is_outside_group_limits(remote_endpoint->get_address()) || is_operator_configured_peer(peer.get()))
+            continue;
+          counted.push_back(remote_endpoint->get_address());
+        }
+      return exceeds_connections_per_group(address, counted, get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections));
+    }
+
     // A relaxed per-host limit (relax_per_host_limit) spreads connections over hosts while other hosts can fill the slots, and gives way
     // when none can: with candidates on few hosts (a testnet, a private network) it would leave the node short of
     // connections without saying why.  Not right after start, while the connect loop knows few hosts yet: the first
@@ -3087,10 +3159,14 @@ namespace graphene { namespace net {
       return selected ? peers[*selected] : peer_connection_ptr();
     }
 
-    // see dial_new_host_for_connection_over_host_limit()
+    // see dial_new_host_for_connection_over_host_limit(): only the connection it dialed takes a slot this way, not a
+    // peer that dials us
     void node_impl::give_way_to_connection_under_host_limit(const peer_connection* new_peer)
     {
       VERIFY_CORRECT_THREAD();
+      if (_host_limit_give_way_dial.lock().get() != new_peer)
+        return;
+      _host_limit_give_way_dial.reset();
       if (!is_host_limit_relaxed() || _active_connections.size() <= get_desired_number_of_connections() ||
           !new_peer->get_remote_endpoint())
         return;
@@ -3105,7 +3181,7 @@ namespace graphene { namespace net {
       const peer_connection_ptr over_limit = find_active_connection_over_host_limit(new_peer);
       if (!over_limit)
         return;
-      ilog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
+      wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
            ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
            ("new_peer", new_peer->get_remote_endpoint()));
       // not caused by an error: the peer may dial us again, and we refuse it while we have enough connections
@@ -3117,17 +3193,19 @@ namespace graphene { namespace net {
     // connection the connect loop dialed past the limit, it picked it one step at a time already
     // (select_connection_candidates).  A peer that dials us gets no more than its host's share of the desired
     // connections, and half of them at most (accepts_inbound_hello_over_host_limit()): nodes behind a NAT or on a
-    // shared /64 reach us past the limit, but one host dialing us first, right after a restart say, doesn't fill the
-    // slots so that the connect loop would then dial nobody
+    // shared /48 reach us past the limit, but one host dialing us first, right after a restart say, doesn't fill the
+    // slots so that the connect loop would then dial nobody.  While a peer expansion runs, its target is the desired
+    // number here
     bool node_impl::accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address)
     {
       VERIFY_CORRECT_THREAD();
       if (!is_host_limit_relaxed())
         return false;
       std::vector<fc::ip::address> addresses = get_connection_addresses(true, peer);
+      const uint32_t desired = get_desired_number_of_connections();
       if (peer->direction == peer_connection_direction::outbound
-            ? addresses.size() >= _node_configuration.desired_number_of_connections
-            : !accepts_inbound_hello_over_host_limit(address, addresses, _node_configuration.desired_number_of_connections))
+            ? addresses.size() >= desired
+            : !accepts_inbound_hello_over_host_limit(address, addresses, desired))
         return false;
       addresses.push_back(address);
       log_host_limit_relaxed(addresses);
@@ -3777,6 +3855,24 @@ namespace graphene { namespace net {
                ("limit", _node_configuration.maximum_connections_per_host));
           warn_if_inbound_connections_share_host(originating_peer->get_socket().remote_endpoint().get_address());
         }
+        else if (originating_peer->direction == peer_connection_direction::inbound && !is_operator_configured_peer(originating_peer) &&
+                 exceeds_inbound_group_share(originating_peer->get_socket().remote_endpoint().get_address(), originating_peer))
+        {
+          // the same reason as the per-host limit, which released nodes back off from
+          originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+          std::ostringstream rejection_message;
+          rejection_message << "I'm already connected to "
+                            << get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections)
+                            << " nodes on your network";
+          send_connection_rejected_message(originating_peer,
+                                           originating_peer->get_socket().remote_endpoint(),
+                                           rejection_reason_code::too_many_connections_from_host,
+                                           rejection_message.str());
+          ilog("Received a hello_message from peer ${peer}, but its network group ${group} holds its share of ${limit} connections already, rejection",
+               ("peer", originating_peer->get_remote_endpoint())
+               ("group", connection_network_group_of(originating_peer->get_socket().remote_endpoint().get_address()))
+               ("limit", get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections)));
+        }
         else if (const fc::optional<fc::time_point> backoff_end = replaced_peer_backoff_end(originating_peer->node_id, originating_peer->get_endpoint_for_db()))
         {
           // dialing us or dialed, a peer we replaced would start a fresh window in its old slot.
@@ -3977,7 +4073,7 @@ namespace graphene { namespace net {
           // peer_connection_retry_timeout forever -- against a node with a reduced
           // connection limit this was measured at ~75 attempts/minute network-wide,
           // sustained for as long as the condition lasted.  A per-host limit refusal grows it only so far: another
-          // node behind our address (a NAT, a shared /64) may be what fills our host's share there, and then an
+          // node behind our address (a NAT, a shared /48) may be what fills our host's share there, and then an
           // unbounded backoff would keep us away from an honest peer long after that node left
           count_failed_connection_attempt(originating_peer, last_connection_rejected,
                                           connection_rejected_message_received.reason_code == rejection_reason_code::too_many_connections_from_host
@@ -5668,7 +5764,7 @@ namespace graphene { namespace net {
       uint32_t unroutable_ipv6_candidates = 0;
       const uint32_t extra = _peer_expansion_target > held ? _peer_expansion_target - held : 0;
       const size_t candidates = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                             get_connection_addresses(false), get_connection_selection_limits(extra)).size();
+                                                             get_held_connections(), get_connection_selection_limits(extra)).size();
       wlog("no peer delivered a block for ${seconds}s while our head #${head} is behind: taking up to ${extra} peers past the "
            "${held} connections held for ${timeout}s, ${candidates} candidates to dial now; a peer we have is closed only for a "
            "dialed one that delivers blocks while none we have does",
@@ -5921,7 +6017,7 @@ namespace graphene { namespace net {
       uint32_t unroutable_ipv4_candidates = 0;
       uint32_t unroutable_ipv6_candidates = 0;
       const size_t replacements = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                               get_connection_addresses(false),
+                                                               get_held_connections(),
                                                                get_connection_selection_limits(static_cast<uint32_t>(selected.size()))).size();
       if (selected.size() > replacements)
         selected.resize(replacements);
@@ -8168,9 +8264,11 @@ namespace graphene { namespace net {
       {
         // our previous connection to this endpoint still holds the address/port pair in the kernel
         // (e.g. TIME_WAIT after we closed it); the peer did nothing wrong, so its record keeps its
-        // failure history and the connect loop simply tries again on a later pass
-        ilog("could not connect to ${peer} from ${local}: our previous connection to it still holds that address pair, will retry",
-             ("peer", remote_endpoint)("local", *local_endpoint));
+        // failure history, and the connect loop leaves it alone until that pair is free again rather than
+        // redialing it every pass
+        ilog("could not connect to ${peer} from ${local}: our previous connection to it still holds that address pair, will retry in ${secs}s",
+             ("peer", remote_endpoint)("local", *local_endpoint)("secs", GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC));
+        _local_endpoint_in_use_until[remote_endpoint] = fc::time_point::now() + fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC);
       }
       else if (connect_failed_exception && !new_peer->performing_firewall_check())
       {
@@ -10676,14 +10774,16 @@ namespace graphene { namespace net {
       return address;
     if (address.is_ipv4_mapped_ipv6())
       return address.to_ipv4_address();
-    if (address.is_loopback_address()) // ::1 is a host of its own; its /64 would be ::
+    if (address.is_loopback_address()) // ::1 is a host of its own; its prefix would be ::
       return address;
     const fc::array<uint8_t, 16>& bytes = address.get_ipv6().addr;
     if (bytes.data[0] == 0xFE && (bytes.data[1] & 0xC0) == 0x80) // link-local: every machine has fe80::/64
       return address;
+    static_assert(GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH <= 128,
+                  "the IPv6 host prefix is whole bytes of an address");
     std::array<uint8_t, 16> prefix;
     std::copy(address.get_ipv6().addr.begin(), address.get_ipv6().addr.end(), prefix.begin());
-    std::fill(prefix.begin() + 8, prefix.end(), uint8_t(0));
+    std::fill(prefix.begin() + GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH / 8, prefix.end(), uint8_t(0));
     return fc::ip::address(fc::ip::ipv6_address(prefix));
   }
 
@@ -10793,42 +10893,81 @@ namespace graphene { namespace net {
   }
 
   std::vector<fc::ip::endpoint> select_connection_candidates(const std::vector<connection_candidate>& candidates,
-                                                             const std::vector<fc::ip::address>& held_addresses,
+                                                             const std::vector<host_limited_connection>& held,
                                                              const connection_selection_limits& limits)
   {
-    std::vector<fc::ip::address> addresses(held_addresses);
+    std::vector<fc::ip::address> addresses;
+    connection_spread outbound;
+    std::map<fc::ip::address, uint32_t> outbound_per_group;
+    for (const host_limited_connection& connection : held)
+    {
+      addresses.push_back(connection.address);
+      if (!connection.outbound)
+        continue;
+      (connection_host_of(connection.address).is_ipv6() ? outbound.ipv6 : outbound.ipv4)++;
+      if (!connection.exempt && !connection.address.is_loopback_address())
+        ++outbound_per_group[connection_network_group_of(connection.address)];
+    }
     std::vector<fc::ip::endpoint> selected;
     std::vector<bool> taken(candidates.size(), false);
 
-    // picks up to `count` candidates of the family (IPv6 when `ipv6`) in database order
-    const auto take = [&](bool ipv6, uint32_t count)
+    const auto in_group_limit = [&](const connection_candidate& candidate) {
+      return limits.outbound_connections_per_group != 0 && !candidate.exempt_from_host_limit &&
+             !candidate.endpoint.get_address().is_loopback_address();
+    };
+    const auto available = [&](size_t i) {
+      return !taken[i] && (candidates[i].exempt_from_host_limit ||
+                           !exceeds_connections_per_host(candidates[i].endpoint.get_address(), addresses, limits.maximum_connections_per_host));
+    };
+    // picks up to `count` available candidates of the family (IPv6 when `ipv6`, either without it) in database
+    // order, of groups holding fewer than `group_cap` outbound connections
+    const auto take = [&](fc::optional<bool> ipv6, uint32_t& count, uint32_t group_cap)
     {
       for (size_t i = 0; i < candidates.size() && count > 0 && selected.size() < limits.free_slots; ++i)
       {
         const connection_candidate& candidate = candidates[i];
         const fc::ip::address host = connection_host_of(candidate.endpoint.get_address());
-        if (taken[i] || host.is_ipv6() != ipv6)
+        if ((ipv6 && host.is_ipv6() != *ipv6) || !available(i))
           continue;
-        if (!candidate.exempt_from_host_limit &&
-            exceeds_connections_per_host(host, addresses, limits.maximum_connections_per_host))
+        const fc::ip::address group = connection_network_group_of(candidate.endpoint.get_address());
+        if (in_group_limit(candidate) && outbound_per_group[group] >= group_cap)
           continue;
         taken[i] = true;
         addresses.push_back(host);
         selected.push_back(candidate.endpoint);
+        if (in_group_limit(candidate))
+          ++outbound_per_group[group];
         --count;
       }
     };
 
-    const connection_spread held = get_connection_spread(held_addresses);
     const uint32_t reserved = limits.desired_connections * std::min<uint32_t>(limits.reserved_address_family_percent, 50) / 100;
-    const uint32_t ipv6_shortfall = reserved > held.ipv6 ? reserved - held.ipv6 : 0;
-    const uint32_t ipv4_shortfall = reserved > held.ipv4 ? reserved - held.ipv4 : 0;
+    uint32_t ipv6_shortfall = reserved > outbound.ipv6 ? reserved - outbound.ipv6 : 0;
+    uint32_t ipv4_shortfall = reserved > outbound.ipv4 ? reserved - outbound.ipv4 : 0;
     // with fewer free slots than both shortfalls, the family further below its share goes first
     const bool ipv6_first = ipv6_shortfall >= ipv4_shortfall;
-    take(ipv6_first, ipv6_first ? ipv6_shortfall : ipv4_shortfall);
-    take(!ipv6_first, ipv6_first ? ipv4_shortfall : ipv6_shortfall);
-    take(true, limits.free_slots);
-    take(false, limits.free_slots);
+    uint32_t group_cap = limits.outbound_connections_per_group != 0 ? limits.outbound_connections_per_group
+                                                                    : std::numeric_limits<uint32_t>::max();
+    for (;;)
+    {
+      uint32_t unreserved = limits.free_slots;
+      take(ipv6_first, ipv6_first ? ipv6_shortfall : ipv4_shortfall, group_cap);
+      take(!ipv6_first, ipv6_first ? ipv4_shortfall : ipv6_shortfall, group_cap);
+      take(fc::optional<bool>(), unreserved, group_cap);
+      if (selected.size() >= limits.free_slots || group_cap == std::numeric_limits<uint32_t>::max())
+        break;
+      // every group with a candidate left holds the cap: the groups holding the fewest get one more each
+      fc::optional<uint32_t> fewest;
+      for (size_t i = 0; i < candidates.size(); ++i)
+        if (available(i) && in_group_limit(candidates[i]))
+        {
+          const uint32_t held_by_group = outbound_per_group[connection_network_group_of(candidates[i].endpoint.get_address())];
+          fewest = fewest ? std::min(*fewest, held_by_group) : held_by_group;
+        }
+      if (!fewest)
+        break;
+      group_cap = *fewest + 1;
+    }
 
     if (limits.relax_connections_per_host && limits.maximum_connections_per_host != 0 && selected.size() < limits.free_slots)
     {
@@ -10964,6 +11103,22 @@ namespace graphene { namespace net {
         connection.last_message_sent < inactive_before)
       return handshaking_connection_verdict::inactive;
     return handshaking_connection_verdict::keep;
+  }
+
+  uint32_t get_maximum_connections_per_group(uint32_t maximum_connections)
+  {
+    return static_cast<uint32_t>((uint64_t(maximum_connections) * GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT + 99) / 100);
+  }
+
+  bool exceeds_connections_per_group(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
+                                     uint32_t maximum_connections_per_group)
+  {
+    if (maximum_connections_per_group == 0)
+      return false;
+    const fc::ip::address group = connection_network_group_of(address);
+    const size_t held_in_group = std::count_if(held_addresses.begin(), held_addresses.end(),
+                                               [&group](const fc::ip::address& held) { return connection_network_group_of(held) == group; });
+    return held_in_group >= maximum_connections_per_group;
   }
 
   fc::ip::address connection_network_group_of(const fc::ip::address& address)

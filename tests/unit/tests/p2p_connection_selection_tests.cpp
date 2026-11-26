@@ -13,9 +13,11 @@ using graphene::net::address_subnet;
 using graphene::net::connection_candidate;
 using graphene::net::connection_host_of;
 using graphene::net::connection_network_group_of;
+using graphene::net::exceeds_connections_per_group;
 using graphene::net::connection_selection_limits;
 using graphene::net::exceeds_connections_per_host;
 using graphene::net::get_connection_spread;
+using graphene::net::get_maximum_connections_per_group;
 using graphene::net::get_relaxed_connections_per_host;
 using graphene::net::handshaking_inbound_connection;
 using graphene::net::host_limited_connection;
@@ -91,18 +93,43 @@ namespace
       result.push_back( e.get_address() );
     return result;
   }
+
+  /// select_connection_candidates() with @p held_outbound outbound connections held, none of them exempt
+  std::vector< fc::ip::endpoint > pick( const std::vector< connection_candidate >& candidates,
+                                          const std::vector< fc::ip::address >& held_outbound,
+                                          const connection_selection_limits& limits )
+  {
+    std::vector< host_limited_connection > held;
+    for( const fc::ip::address& address : held_outbound )
+      held.push_back( { address, false, true } );
+    return select_connection_candidates( candidates, held, limits );
+  }
+
+  connection_selection_limits group_limits( uint32_t free_slots, uint32_t per_host = 2, uint32_t reserved_percent = 25 )
+  {
+    connection_selection_limits result = limits( free_slots, per_host, reserved_percent );
+    result.outbound_connections_per_group = 2;
+    return result;
+  }
+
+  size_t count_in_group( const std::vector< fc::ip::endpoint >& selected, const fc::ip::address& group )
+  {
+    return std::count_if( selected.begin(), selected.end(),
+                          [&]( const fc::ip::endpoint& e ) { return connection_network_group_of( e.get_address() ) == group; } );
+  }
 }
 
 BOOST_AUTO_TEST_SUITE( p2p_connection_selection_tests )
 
-/// An IPv4 address is a host of its own; IPv6 addresses group by their /64, and an IPv4-mapped one is its IPv4 address
+/// An IPv4 address is a host of its own; IPv6 addresses group by their /48, and an IPv4-mapped one is its IPv4 address
 BOOST_AUTO_TEST_CASE( hosts_are_ipv4_addresses_and_ipv6_prefixes )
 {
   BOOST_CHECK( connection_host_of( address( "51.161.87.109" ) ) == address( "51.161.87.109" ) );
   BOOST_CHECK( connection_host_of( address( "51.161.87.109" ) ) != connection_host_of( address( "51.161.87.110" ) ) );
   BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) == connection_host_of( address( "2a01:4f8:172:2b8f:1:2:3:4" ) ) );
-  BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) == address( "2a01:4f8:172:2b8f::" ) );
-  BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) != connection_host_of( address( "2a01:4f8:172:2b90::2" ) ) );
+  BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) == address( "2a01:4f8:172::" ) );
+  BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) == connection_host_of( address( "2a01:4f8:172:2b90::2" ) ) );
+  BOOST_CHECK( connection_host_of( address( "2a01:4f8:172:2b8f::2" ) ) != connection_host_of( address( "2a01:4f8:173:2b8f::2" ) ) );
   BOOST_CHECK( connection_host_of( address( "::ffff:51.161.87.109" ) ) == address( "51.161.87.109" ) );
   BOOST_CHECK( connection_host_of( address( "::1" ) ) == address( "::1" ) );
 }
@@ -131,7 +158,7 @@ BOOST_AUTO_TEST_CASE( per_host_limit )
   BOOST_CHECK( exceeds_connections_per_host( host_a, two_held, 2 ) );
   BOOST_CHECK( !exceeds_connections_per_host( host_a, two_held, 3 ) );
   BOOST_CHECK( !exceeds_connections_per_host( host_a, two_held, 0 ) );
-  BOOST_CHECK( !exceeds_connections_per_host( address( "2a01:4f8:172:2b90::2" ), two_held, 2 ) );
+  BOOST_CHECK( !exceeds_connections_per_host( address( "2a01:4f8:173:2b8f::2" ), two_held, 2 ) );
 
   BOOST_CHECK( exceeds_connections_per_host( address( "::ffff:23.145.40.230" ), { address( "23.145.40.230" ) }, 1 ) );
 }
@@ -205,7 +232,7 @@ BOOST_AUTO_TEST_CASE( one_host_with_many_ports )
   const std::vector< connection_candidate > others = single_hosts( true, 13 );
   candidates.insert( candidates.end(), others.begin(), others.end() );
 
-  const std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, limits( 20, 2, 25 ) );
+  const std::vector< fc::ip::endpoint > selected = pick( candidates, {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, crowded ), 2u );
   BOOST_CHECK_EQUAL( selected.size(), 15u );
   for( const connection_candidate& other : others )
@@ -214,10 +241,10 @@ BOOST_AUTO_TEST_CASE( one_host_with_many_ports )
 
   // two connections to the host held already, active or handshaking: none of its ports is dialed
   const std::vector< fc::ip::address > held = { address( "2a01:4f8:172:2b8f::2" ), address( "2a01:4f8:172:2b8f::2" ) };
-  BOOST_CHECK_EQUAL( count_on_host( select_connection_candidates( candidates, held, limits( 18, 2, 25 ) ), crowded ), 0u );
+  BOOST_CHECK_EQUAL( count_on_host( pick( candidates, held, limits( 18, 2, 25 ) ), crowded ), 0u );
 
   // without a limit, database order decides
-  BOOST_CHECK_EQUAL( count_on_host( select_connection_candidates( candidates, {}, limits( 20, 0, 25 ) ), crowded ), 7u );
+  BOOST_CHECK_EQUAL( count_on_host( pick( candidates, {}, limits( 20, 0, 25 ) ), crowded ), 7u );
 }
 
 /// A seed or add-node target is dialed whatever its host holds already, and counts against its host for the rest
@@ -229,39 +256,39 @@ BOOST_AUTO_TEST_CASE( exempt_candidates_count_against_their_host )
     { endpoint( "51.161.87.109", 2002 ) },
     { endpoint( "51.161.87.109", 2003 ) } };
 
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, { seed_host, seed_host }, limits( 10, 2, 25 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, { seed_host, seed_host }, limits( 10, 2, 25 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 1u );
   BOOST_CHECK( selected[ 0 ] == candidates[ 0 ].endpoint );
 
-  selected = select_connection_candidates( candidates, { seed_host }, limits( 10, 2, 25 ) );
+  selected = pick( candidates, { seed_host }, limits( 10, 2, 25 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 1u );
   BOOST_CHECK( selected[ 0 ] == candidates[ 0 ].endpoint );
 
-  BOOST_CHECK_EQUAL( select_connection_candidates( candidates, {}, limits( 10, 2, 25 ) ).size(), 2u );
+  BOOST_CHECK_EQUAL( pick( candidates, {}, limits( 10, 2, 25 ) ).size(), 2u );
 }
 
-/// A full reconnect with candidates of both families: IPv6 ones come first in dialing order, but IPv4 keeps its
-/// reserved share (25 % of 20) rather than being left out once IPv6 fills the slots
+/// A full reconnect with candidates of both families, IPv6 ones first in the database: IPv4 keeps its reserved share
+/// (25 % of 20) rather than being left out once IPv6 fills the slots
 BOOST_AUTO_TEST_CASE( dual_stack_reconnect_keeps_both_families )
 {
   std::vector< connection_candidate > candidates = single_hosts( true, 30 );
   const std::vector< connection_candidate > ipv4 = single_hosts( false, 30 );
   candidates.insert( candidates.end(), ipv4.begin(), ipv4.end() );
 
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, limits( 20, 2, 25 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, limits( 20, 2, 25 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 20u );
   BOOST_CHECK_EQUAL( count_ipv4( selected ), 5u );
   BOOST_CHECK( selected[ 0 ].get_address().is_ipv6() );
 
-  // the old IPv6-first order, without a reserved share, leaves IPv4 out
-  BOOST_CHECK_EQUAL( count_ipv4( select_connection_candidates( candidates, {}, limits( 20, 2, 0 ) ) ), 0u );
+  // without a reserved share, database order leaves IPv4 out
+  BOOST_CHECK_EQUAL( count_ipv4( pick( candidates, {}, limits( 20, 2, 0 ) ) ), 0u );
 
   // a share over 50 % is taken as 50 %
-  BOOST_CHECK_EQUAL( count_ipv4( select_connection_candidates( candidates, {}, limits( 20, 2, 100 ) ) ), 10u );
+  BOOST_CHECK_EQUAL( count_ipv4( pick( candidates, {}, limits( 20, 2, 100 ) ) ), 10u );
 
   // with fewer IPv4 candidates than the share, IPv6 ones take the rest
   const std::vector< connection_candidate > few_ipv4( candidates.begin(), candidates.begin() + 32 );
-  selected = select_connection_candidates( few_ipv4, {}, limits( 20, 2, 25 ) );
+  selected = pick( few_ipv4, {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( selected.size(), 20u );
   BOOST_CHECK_EQUAL( count_ipv4( selected ), 2u );
 }
@@ -277,14 +304,14 @@ BOOST_AUTO_TEST_CASE( reserved_share_counts_held_connections )
   std::vector< fc::ip::address > nineteen_ipv6;
   for( const connection_candidate& held : single_hosts( true, 19 ) )
     nineteen_ipv6.push_back( held.endpoint.get_address() );
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, nineteen_ipv6, limits( 1, 2, 25 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, nineteen_ipv6, limits( 1, 2, 25 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 1u );
   BOOST_CHECK( selected[ 0 ].get_address().is_ipv4() );
 
   std::vector< fc::ip::address > five_ipv4;
   for( const connection_candidate& held : single_hosts( false, 5 ) )
     five_ipv4.push_back( held.endpoint.get_address() );
-  selected = select_connection_candidates( candidates, five_ipv4, limits( 15, 2, 25 ) );
+  selected = pick( candidates, five_ipv4, limits( 15, 2, 25 ) );
   BOOST_CHECK_EQUAL( selected.size(), 15u );
   BOOST_CHECK_EQUAL( count_ipv4( selected ), 0u );
 }
@@ -292,13 +319,171 @@ BOOST_AUTO_TEST_CASE( reserved_share_counts_held_connections )
 /// IPv6-only candidates fill every slot: a share is kept only for a family that has candidates
 BOOST_AUTO_TEST_CASE( single_family_candidates_fill_every_slot )
 {
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( single_hosts( true, 30 ), {}, limits( 20, 2, 25 ) );
+  std::vector< fc::ip::endpoint > selected = pick( single_hosts( true, 30 ), {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( selected.size(), 20u );
   BOOST_CHECK_EQUAL( count_ipv4( selected ), 0u );
 
-  selected = select_connection_candidates( single_hosts( false, 30 ), {}, limits( 20, 2, 25 ) );
+  selected = pick( single_hosts( false, 30 ), {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( selected.size(), 20u );
   BOOST_CHECK_EQUAL( count_ipv4( selected ), 20u );
+}
+
+/// Past the reserved shares, the slots go to the candidates of either family in database order: with IPv4 candidates
+/// first in the database, IPv4 takes the 15 unreserved slots and IPv6 keeps its share of 5
+BOOST_AUTO_TEST_CASE( unreserved_slots_without_family_preference )
+{
+  std::vector< connection_candidate > candidates = single_hosts( false, 30 );
+  const std::vector< connection_candidate > ipv6 = single_hosts( true, 30 );
+  candidates.insert( candidates.end(), ipv6.begin(), ipv6.end() );
+
+  const std::vector< fc::ip::endpoint > selected = pick( candidates, {}, limits( 20, 2, 25 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 20u );
+  BOOST_CHECK_EQUAL( count_ipv4( selected ), 15u );
+}
+
+/// The reserved share counts outbound connections only: 10 inbound IPv4 connections leave IPv4 short of its share of 5,
+/// so the one free slot goes to it, though IPv6 candidates come first in the database and IPv6 holds its share in 5
+/// outbound connections
+BOOST_AUTO_TEST_CASE( reserved_share_ignores_inbound_connections )
+{
+  std::vector< connection_candidate > candidates = single_hosts( true, 30, 100 );
+  const std::vector< connection_candidate > ipv4 = single_hosts( false, 30, 100 );
+  candidates.insert( candidates.end(), ipv4.begin(), ipv4.end() );
+
+  std::vector< host_limited_connection > held;
+  for( const connection_candidate& outbound : single_hosts( true, 5 ) )
+    held.push_back( { outbound.endpoint.get_address(), false, true } );
+  for( const connection_candidate& inbound : single_hosts( false, 10 ) )
+    held.push_back( { inbound.endpoint.get_address(), false, false } );
+  const std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, held, limits( 1, 2, 25 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 1u );
+  BOOST_CHECK( selected[ 0 ].get_address().is_ipv4() );
+}
+
+/// 100 /64s of one /48 are one host: the per-host limit of 2 holds for them, also for connections held already
+BOOST_AUTO_TEST_CASE( ipv6_slash_64s_of_one_slash_48_are_one_host )
+{
+  const fc::ip::address host = address( "2a01:4f8:172::" );
+  std::vector< connection_candidate > candidates;
+  for( int i = 1; i <= 100; ++i )
+    candidates.push_back( { endpoint( "2a01:4f8:172:" + std::to_string( i ) + "::1", 2001 ) } );
+  const std::vector< connection_candidate > others = single_hosts( false, 10 );
+  candidates.insert( candidates.end(), others.begin(), others.end() );
+
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, limits( 20, 2, 25 ) );
+  BOOST_CHECK_EQUAL( count_on_host( selected, host ), 2u );
+  BOOST_CHECK_EQUAL( count_ipv4( selected ), 10u );
+
+  BOOST_CHECK( exceeds_connections_per_host( address( "2a01:4f8:172:ffff::1" ),
+                                             { address( "2a01:4f8:172:1::1" ), address( "2a01:4f8:172:2::1" ) }, 2 ) );
+  selected = pick( candidates, { address( "2a01:4f8:172:1::1" ), address( "2a01:4f8:172:2::1" ) }, limits( 18, 2, 25 ) );
+  BOOST_CHECK_EQUAL( count_on_host( selected, host ), 0u );
+}
+
+/// 100 /48s of one /32 are 100 hosts of one network group: while candidates in 10 other groups are available, the
+/// group gets 2 of the 20 slots, and so does each other group once those run short; with that group alone, it gets them all
+BOOST_AUTO_TEST_CASE( outbound_connections_spread_over_network_groups )
+{
+  const fc::ip::address crowded = address( "2a01:4f8::" );
+  std::vector< connection_candidate > candidates;
+  for( int i = 1; i <= 100; ++i )
+    candidates.push_back( { endpoint( "2a01:4f8:" + std::to_string( i ) + "::1", 2001 ) } );
+  const std::vector< connection_candidate > crowded_only = candidates;
+  // one candidate in each of 10 other groups, 5 IPv6 /32s and 5 IPv4 /16s
+  for( int i = 1; i <= 5; ++i )
+  {
+    candidates.push_back( { endpoint( "2001:" + std::to_string( 0xd00 + i ) + "::1", 2001 ) } );
+    candidates.push_back( { endpoint( "198." + std::to_string( 50 + i ) + ".100.1", 2001 ) } );
+  }
+
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, group_limits( 10 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 10u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, crowded ), 2u );
+
+  // 12 slots: the 10 others hold their 1 each and the crowded group its 2; the rest go to it, the only group left
+  selected = pick( candidates, {}, group_limits( 20 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 20u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, crowded ), 10u );
+  BOOST_CHECK_EQUAL( count_ipv4( selected ), 5u );
+
+  // outbound connections held count: with 2 in the group, it waits for the others
+  selected = pick( candidates, { address( "2a01:4f8:1000::1" ), address( "2a01:4f8:1001::1" ) }, group_limits( 10 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 10u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, crowded ), 0u );
+
+  // inbound and exempt connections held don't
+  const std::vector< host_limited_connection > held = { { address( "2a01:4f8:1000::1" ), false, false },
+                                                        { address( "2a01:4f8:1001::1" ), true, true } };
+  BOOST_CHECK_EQUAL( count_in_group( select_connection_candidates( candidates, held, group_limits( 10 ) ), crowded ), 2u );
+
+  // with the group alone, every slot is filled from it
+  selected = pick( crowded_only, {}, group_limits( 20 ) );
+  BOOST_CHECK_EQUAL( selected.size(), 20u );
+
+  // without a group limit, database order decides
+  BOOST_CHECK_EQUAL( count_in_group( pick( candidates, {}, limits( 20, 2, 25 ) ), crowded ), 15u );
+}
+
+/// Past the group limit, the slots go to the groups holding the fewest outbound connections, one at a time
+BOOST_AUTO_TEST_CASE( network_groups_past_the_limit_take_turns )
+{
+  std::vector< connection_candidate > candidates;
+  for( int i = 1; i <= 10; ++i )
+    candidates.push_back( { endpoint( "2a01:4f8:" + std::to_string( i ) + "::1", 2001 ) } );
+  for( int i = 1; i <= 10; ++i )
+    candidates.push_back( { endpoint( "198.51." + std::to_string( i ) + ".1", 2001 ) } );
+  const std::vector< fc::ip::endpoint > selected = pick( candidates, { address( "198.51.200.1" ) }, group_limits( 9, 2, 0 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 9u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "2a01:4f8::" ) ), 5u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "198.51.0.0" ) ), 4u );
+}
+
+/// Seed and add-node targets, exempt addresses and loopback are outside the group limit, and don't count against it
+BOOST_AUTO_TEST_CASE( exempt_candidates_outside_network_group_limit )
+{
+  std::vector< connection_candidate > candidates;
+  for( int i = 1; i <= 3; ++i )
+    candidates.push_back( { endpoint( "2a01:4f8:" + std::to_string( i ) + "::1", 2001 ), true } );
+  for( int i = 4; i <= 6; ++i )
+    candidates.push_back( { endpoint( "2a01:4f8:" + std::to_string( i ) + "::1", 2001 ) } );
+  for( int i = 1; i <= 3; ++i )
+    candidates.push_back( { endpoint( "2a01:4f9:" + std::to_string( i ) + "::1", 2001 ) } );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, group_limits( 7, 2, 0 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 7u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "2a01:4f8::" ) ), 5u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "2a01:4f9::" ) ), 2u );
+
+  candidates.clear();
+  for( int i = 1; i <= 5; ++i )
+    candidates.push_back( { endpoint( "127.0." + std::to_string( i ) + ".1", 2001 ) } );
+  for( int i = 1; i <= 3; ++i )
+    candidates.push_back( { endpoint( "198.51." + std::to_string( i ) + ".1", 2001 ) } );
+  for( int i = 1; i <= 3; ++i )
+    candidates.push_back( { endpoint( "198.52." + std::to_string( i ) + ".1", 2001 ) } );
+  selected = pick( candidates, {}, group_limits( 9, 2, 0 ) );
+  BOOST_REQUIRE_EQUAL( selected.size(), 9u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "127.0.0.0" ) ), 5u );
+  BOOST_CHECK_EQUAL( count_in_group( selected, address( "198.51.0.0" ) ), 2u );
+}
+
+/// A network group holds a quarter of the maximum connections, rounded up, for inbound hellos to be accepted: 50 of the
+/// default 200.  100 /48s of one /32 reach it after 50 and are refused; other groups and the other family still get in
+BOOST_AUTO_TEST_CASE( inbound_network_group_share )
+{
+  BOOST_CHECK_EQUAL( get_maximum_connections_per_group( 200 ), 50u );
+  BOOST_CHECK_EQUAL( get_maximum_connections_per_group( 20 ), 5u );
+  BOOST_CHECK_EQUAL( get_maximum_connections_per_group( 6 ), 2u );
+  BOOST_CHECK_EQUAL( get_maximum_connections_per_group( 0 ), 0u );
+
+  const uint32_t share = get_maximum_connections_per_group( 200 );
+  std::vector< fc::ip::address > accepted;
+  for( int i = 1; i <= 100 && !exceeds_connections_per_group( address( "2a01:4f8:" + std::to_string( i ) + "::1" ), accepted, share ); ++i )
+    accepted.push_back( address( "2a01:4f8:" + std::to_string( i ) + "::1" ) );
+  BOOST_CHECK_EQUAL( accepted.size(), 50u );
+  BOOST_CHECK( exceeds_connections_per_group( address( "2a01:4f8:ffff::1" ), accepted, share ) );
+  BOOST_CHECK( !exceeds_connections_per_group( address( "2a01:4f9::1" ), accepted, share ) );
+  BOOST_CHECK( !exceeds_connections_per_group( address( "198.51.100.1" ), accepted, share ) );
+  BOOST_CHECK( !exceeds_connections_per_group( address( "2a01:4f8:ffff::1" ), accepted, 0 ) );
 }
 
 /// Candidates on 2 hosts only, 10 on each: the default (relaxed) limit fills all 20 slots, 10 per host, while a hard
@@ -309,19 +494,19 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_fills_slots_from_few_hosts )
   const std::vector< connection_candidate > second = ports_on_host( "198.51.100.2", 10 );
   candidates.insert( candidates.end(), second.begin(), second.end() );
 
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, relaxed_limits( 20, 2 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( selected.size(), 20u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.1" ) ), 10u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.2" ) ), 10u );
 
-  selected = select_connection_candidates( candidates, {}, limits( 20, 2, 25 ) );
+  selected = pick( candidates, {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( selected.size(), 4u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.1" ) ), 2u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.2" ) ), 2u );
 
   // relaxed, but nothing to limit with 0
   connection_selection_limits unlimited = relaxed_limits( 20, 0 );
-  BOOST_CHECK_EQUAL( select_connection_candidates( candidates, {}, unlimited ).size(), 20u );
+  BOOST_CHECK_EQUAL( pick( candidates, {}, unlimited ).size(), 20u );
 }
 
 /// Past the limit, each slot goes to the host holding the fewest connections then, counting the ones held already
@@ -334,14 +519,14 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_prefers_hosts_with_fewest_connections )
                                                 address( "198.51.100.1" ) };
 
   // the 2nd host gets its 2 under the limit, then 2 more before the 1st host (holding 4) gets another
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, held, relaxed_limits( 5, 2 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, held, relaxed_limits( 5, 2 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 5u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.2" ) ), 4u );
   BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100.1" ) ), 1u );
   BOOST_CHECK( connection_host_of( selected.back().get_address() ) == address( "198.51.100.1" ) );
 
   // fewer candidates than free slots: every one of them is picked, no more
-  selected = select_connection_candidates( candidates, held, relaxed_limits( 20, 2 ) );
+  selected = pick( candidates, held, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( selected.size(), 12u );
 }
 
@@ -354,7 +539,7 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_holds_with_many_hosts )
     const std::vector< connection_candidate > on_host = ports_on_host( "198.51.100." + std::to_string( host ), 5 );
     candidates.insert( candidates.end(), on_host.begin(), on_host.end() );
   }
-  const std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, relaxed_limits( 20, 2 ) );
+  const std::vector< fc::ip::endpoint > selected = pick( candidates, {}, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( selected.size(), 20u );
   for( int host = 1; host <= 12; ++host )
     BOOST_CHECK_LE( count_on_host( selected, address( "198.51.100." + std::to_string( host ) ) ), 2u );
@@ -371,12 +556,12 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_steps_one_host_at_a_time )
     const std::vector< connection_candidate > on_host = ports_on_host( "198.51.100." + std::to_string( host ), 1 );
     candidates.insert( candidates.end(), on_host.begin(), on_host.end() );
   }
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, relaxed_limits( 20, 2 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, crowded ), 4u );
   BOOST_CHECK_EQUAL( selected.size(), 8u );
 
   // held already: the crowded host's share is reached, so nothing more there
-  selected = select_connection_candidates( candidates, { crowded, crowded, crowded, crowded }, relaxed_limits( 16, 2 ) );
+  selected = pick( candidates, { crowded, crowded, crowded, crowded }, relaxed_limits( 16, 2 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, crowded ), 0u );
   BOOST_CHECK_EQUAL( selected.size(), 4u );
 
@@ -387,26 +572,26 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_steps_one_host_at_a_time )
     const std::vector< connection_candidate > on_host = ports_on_host( "198.51.100." + std::to_string( host ), 4 );
     candidates.insert( candidates.end(), on_host.begin(), on_host.end() );
   }
-  selected = select_connection_candidates( candidates, {}, relaxed_limits( 20, 2 ) );
+  selected = pick( candidates, {}, relaxed_limits( 20, 2 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 20u );
   for( int host = 1; host <= 5; ++host )
     BOOST_CHECK_EQUAL( count_on_host( selected, address( "198.51.100." + std::to_string( host ) ) ), 4u );
 
   // with 7 slots past the 10 under the limit, every host gets its 3rd before any gets a 4th
-  selected = select_connection_candidates( candidates, {}, relaxed_limits( 17, 2 ) );
+  selected = pick( candidates, {}, relaxed_limits( 17, 2 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 17u );
   for( int host = 1; host <= 5; ++host )
     BOOST_CHECK_GE( count_on_host( selected, address( "198.51.100." + std::to_string( host ) ) ), 3u );
 
   // a host already a step further than the others waits for them
   const fc::ip::address other = address( "198.51.100.2" );
-  selected = select_connection_candidates( { { endpoint( "198.51.100.1", 3000 ) }, { endpoint( "198.51.100.2", 3000 ) } },
+  selected = pick( { { endpoint( "198.51.100.1", 3000 ) }, { endpoint( "198.51.100.2", 3000 ) } },
                                            { crowded, crowded, crowded, other, other }, relaxed_limits( 1, 2 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 1u );
   BOOST_CHECK( connection_host_of( selected.front().get_address() ) == other );
 
   // a hard limit takes none of them past it
-  selected = select_connection_candidates( candidates, {}, limits( 20, 2, 25 ) );
+  selected = pick( candidates, {}, limits( 20, 2, 25 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, crowded ), 2u );
 }
 
@@ -436,18 +621,18 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_scans_a_bounded_number_of_candidates )
   std::vector< connection_candidate > candidates = ports_on_host( "198.51.100.1", GRAPHENE_NET_MAX_RELAXED_CANDIDATES_PER_PASS + 2 );
   candidates.push_back( { endpoint( "198.51.100.2", 2001 ) } );
   // the late host has a slot under the limit: it is taken before the relaxed steps, whatever its position
-  std::vector< fc::ip::endpoint > selected = select_connection_candidates( candidates, {}, relaxed_limits( 4, 2 ) );
+  std::vector< fc::ip::endpoint > selected = pick( candidates, {}, relaxed_limits( 4, 2 ) );
   BOOST_REQUIRE_EQUAL( selected.size(), 4u );
   BOOST_CHECK_EQUAL( count_on_host( selected, late ), 1u );
 
   // held at the limit, the late host is one of the left out, past the scanned ones: the slots go to the crowded host
-  selected = select_connection_candidates( candidates, { late, late }, relaxed_limits( 20, 2 ) );
+  selected = pick( candidates, { late, late }, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, late ), 0u );
   BOOST_CHECK_EQUAL( count_on_host( selected, crowded ), 18u );
 
   // among the scanned ones it is picked first, holding fewer than the crowded host by then
   std::rotate( candidates.begin() + 2, candidates.end() - 1, candidates.end() );
-  selected = select_connection_candidates( candidates, { late, late }, relaxed_limits( 20, 2 ) );
+  selected = pick( candidates, { late, late }, relaxed_limits( 20, 2 ) );
   BOOST_CHECK_EQUAL( count_on_host( selected, late ), 1u );
 }
 
