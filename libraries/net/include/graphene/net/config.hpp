@@ -689,8 +689,9 @@
 /**
  * How long, at most, the inventory record of a transaction the client holds (transaction_inventory::hold()) outlives
  * the inventory window, if the client neither releases it nor reports it gone from its held transactions before.
- * Basis: reasoned (well above the hold of a transaction released at the pace behind a backlog of many blocks, and far
- * below the hour a transaction may take to expire, which would otherwise bound the records by intake times that hour).
+ * Basis: reasoned (well above the hold of a transaction released as blocks drain a backlog of many blocks ahead of it,
+ * and far below the hour a transaction may take to expire, which would otherwise bound the records by intake times that
+ * hour).
  */
 #define GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC                600
 

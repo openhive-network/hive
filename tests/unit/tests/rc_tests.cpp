@@ -2054,11 +2054,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     const size_t max_mempool_size = db->_max_mempool_size;
     const std::optional< fc::microseconds > execution_limit = db->_pending_tx_execution_limit;
-    const uint16_t held_release_pace_percent = db->_held_release_pace_percent;
     db->_flood_relay_percent = 50;
-    // what a reapply may release is up to the relay limit here; the pace is tested by
-    // held_transactions_released_at_the_pace_oldest_first
-    db->_held_release_pace_percent = 10'000;
     std::vector< full_transaction_ptr > released_since;
     std::vector< full_transaction_ptr > dropped_since;
     db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released )
@@ -2067,13 +2063,12 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     } );
     const auto take_dropped = [&]() { return std::exchange( dropped_since, {} ); };
     const auto take_released = [&]() { return std::exchange( released_since, {} ); };
-    BOOST_SCOPE_EXIT( this_, flood_relay_percent, max_mempool_size, execution_limit, held_release_pace_percent )
+    BOOST_SCOPE_EXIT( this_, flood_relay_percent, max_mempool_size, execution_limit )
     {
       resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
       this_->db->_flood_relay_percent = flood_relay_percent;
       this_->db->_max_mempool_size = max_mempool_size;
       this_->db->_pending_tx_execution_limit = execution_limit;
-      this_->db->_held_release_pace_percent = held_release_pace_percent;
       this_->db->set_transaction_release_callback( {} );
     } BOOST_SCOPE_EXIT_END
     db_plugin->debug_update( [&]( database& db )
@@ -2225,178 +2220,6 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_t
     BOOST_CHECK( db->_held_tx.empty() );
     check_relayed_pending();
     BOOST_CHECK( take_dropped().empty() );
-  }
-  FC_LOG_AND_RETHROW()
-}
-
-BOOST_AUTO_TEST_CASE( held_transactions_released_at_the_pace_oldest_first )
-{
-  try
-  {
-    BOOST_TEST_MESSAGE( "Testing that held transactions are released at the pace for each block, oldest first, that newer ones are held behind them unless privileged, and that the held ones drain" );
-
-    // a witness's transactions are privileged only once a schedule update elected it
-    for( uint32_t i = 0; i < 2 * HIVE_MAX_WITNESSES && db->get_witness( HIVE_INIT_MINER_NAME ).schedule != witness_object::elected; ++i )
-      generate_block();
-    BOOST_REQUIRE( db->get_witness( HIVE_INIT_MINER_NAME ).schedule == witness_object::elected );
-
-    // the flood level is one block of pending, and so is the relay limit: twice the pace
-    resource_credits::set_flood_limiters( 0, HIVE_100_PERCENT );
-    const uint16_t flood_relay_percent = db->_flood_relay_percent;
-    db->_flood_relay_percent = 100;
-    std::vector< full_transaction_ptr > released_since;
-    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released ) { if( released ) released_since.push_back( tx ); } );
-    const auto take_released = [&]() { return std::exchange( released_since, {} ); };
-    BOOST_SCOPE_EXIT( this_, flood_relay_percent )
-    {
-      resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
-      this_->db->_flood_relay_percent = flood_relay_percent;
-      this_->db->set_transaction_release_callback( {} );
-    } BOOST_SCOPE_EXIT_END
-    db_plugin->debug_update( [&]( database& db )
-    {
-      db.modify( db.get_dynamic_global_properties(), [&]( dynamic_global_property_object& dgpo )
-      {
-        dgpo.set_maximum_block_size( HIVE_MIN_BLOCK_SIZE_LIMIT );
-      } );
-    } );
-    generate_block();
-    BOOST_REQUIRE_EQUAL( db->get_dynamic_global_properties().get_maximum_block_size(), uint32_t( HIVE_MIN_BLOCK_SIZE_LIMIT ) );
-    BOOST_REQUIRE( db->_pending_tx.empty() );
-    const uint64_t relay_limit = db->get_relay_limit();
-    BOOST_REQUIRE_EQUAL( relay_limit, uint64_t( HIVE_MIN_BLOCK_SIZE_LIMIT ) );
-    BOOST_REQUIRE_EQUAL( db->_held_release_pace_percent, held_transaction_release_pace_percent );
-    const uint64_t pace = database::held_release_pace( HIVE_MIN_BLOCK_SIZE_LIMIT, held_transaction_release_pace_percent );
-    BOOST_REQUIRE_GT( pace, 0u );
-    BOOST_REQUIRE_LT( pace, uint64_t( HIVE_MIN_BLOCK_SIZE_LIMIT ) );
-
-    const auto size_of = []( const auto& transactions )
-    {
-      uint64_t size = 0;
-      for( const full_transaction_ptr& tx : transactions )
-        size += tx->get_transaction_size();
-      return size;
-    };
-    const auto in_block = [&]( const full_transaction_ptr& tx ) { return db->is_known_transaction( tx->get_transaction_id(), true ); };
-    const auto held_now = [&]() { return std::vector< full_transaction_ptr >( db->_held_tx.begin(), db->_held_tx.end() ); };
-
-    const std::string padding( HIVE_MAX_MEMO_SIZE - 64, 'x' );
-    int transfers = 0;
-    const auto build_transfer = [&]()
-    {
-      transfer_operation transfer;
-      transfer.from = HIVE_INIT_MINER_NAME;
-      transfer.to = HIVE_NULL_ACCOUNT;
-      transfer.amount = ASSET( "0.001 TESTS" );
-      transfer.memo = padding + std::to_string( transfers++ );
-      signed_transaction tx;
-      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
-      tx.operations.push_back( transfer );
-      return build_transaction( tx, { init_account_priv_key }, pack_type::hf26 );
-    };
-    const auto push = [&]( const full_transaction_ptr& full_tx )
-    {
-      return get_chain_plugin().push_transaction( full_tx, database::skip_nothing, true );
-    };
-    int feeds = 0;
-    const auto build_feed = [&]()
-    {
-      feed_publish_operation feed;
-      feed.publisher = HIVE_INIT_MINER_NAME;
-      feed.exchange_rate = price( asset( 1'000, HBD_SYMBOL ), asset( 1'000 + feeds++, HIVE_SYMBOL ) );
-      signed_transaction tx;
-      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
-      tx.operations.push_back( feed );
-      return build_transaction( tx, { init_account_priv_key }, pack_type::hf26 );
-    };
-    // the held transactions in the order they were held, and each one released or included while held
-    std::vector< full_transaction_ptr > held, released, included_held;
-    // releases what the reapply after a block released: no more than the pace, one transaction more at most, and,
-    // while transactions are still held and the relayed pending is within the relay limit, not nothing
-    const auto check_release = [&]()
-    {
-      const std::vector< full_transaction_ptr > now = take_released();
-      BOOST_CHECK_LE( size_of( now ), pace + ( now.empty() ? 0 : now.back()->get_transaction_size() - 1 ) );
-      if( !db->_held_tx.empty() && db->_pending_tx_relayed_size <= relay_limit )
-        BOOST_CHECK( !now.empty() );
-      released.insert( released.end(), now.begin(), now.end() );
-      return now;
-    };
-
-    BOOST_TEST_MESSAGE( "--- relayed transactions up to the relay limit, then held ones, several blocks of them" );
-    while( db->_held_tx.empty() )
-      push( build_transfer() );
-    held = held_now();
-    while( size_of( held ) < 3 * uint64_t( HIVE_MIN_BLOCK_SIZE_LIMIT ) )
-    {
-      const full_transaction_ptr full_tx = build_transfer();
-      BOOST_CHECK( !push( full_tx ) );
-      held.push_back( full_tx );
-    }
-    BOOST_CHECK( held_now() == held );
-    BOOST_CHECK( take_released().empty() );
-
-    BOOST_TEST_MESSAGE( "--- a block includes the relayed ones, and the reapply after it releases the oldest held ones, at the pace" );
-    generate_block();
-    std::vector< full_transaction_ptr > now = check_release();
-    BOOST_REQUIRE( !now.empty() );
-    BOOST_CHECK( std::equal( now.begin(), now.end(), held.begin() ) );
-    BOOST_CHECK_GE( size_of( now ), pace );
-    // the pace, not the relay limit, ended the release
-    BOOST_REQUIRE_LE( db->_pending_tx_relayed_size, relay_limit );
-    BOOST_REQUIRE( !db->_held_tx.empty() );
-
-    BOOST_TEST_MESSAGE( "--- a newer transaction is held behind the held ones, though the relayed pending is within the relay limit" );
-    const full_transaction_ptr newer = build_transfer();
-    BOOST_CHECK( db->_pending_tx_relayed_size + newer->get_transaction_size() <= relay_limit );
-    BOOST_CHECK( !push( newer ) );
-    held.push_back( newer );
-    BOOST_CHECK( db->_held_tx.back() == newer );
-
-    BOOST_TEST_MESSAGE( "--- a privileged one is relayed, and leaves the held ones held" );
-    const std::vector< full_transaction_ptr > held_before_feed = held_now();
-    const full_transaction_ptr feed = build_feed();
-    BOOST_CHECK( push( feed ) );
-    BOOST_REQUIRE( db->rc().is_privileged_transaction( *feed ) );
-    BOOST_CHECK( held_now() == held_before_feed );
-    BOOST_CHECK( take_released().empty() );
-
-    BOOST_TEST_MESSAGE( "--- a reapply at the same head releases nothing more" );
-    {
-      const std::shared_ptr< full_block_type > head = get_block_reader().get_block_by_number( db->head_block_num() );
-      hive::chain::detail::without_pending_transactions( *db, existing_block_flow_control( head ), []() {} );
-    }
-    BOOST_CHECK( take_released().empty() );
-    BOOST_CHECK( held_now() == held_before_feed );
-
-    BOOST_TEST_MESSAGE( "--- with no more arriving, blocks drain the held ones, released at the pace for each block or included while held" );
-    for( int blocks = 0; !db->_held_tx.empty(); ++blocks )
-    {
-      BOOST_REQUIRE_LT( blocks, 20 );
-      const std::vector< full_transaction_ptr > before = held_now();
-      generate_block();
-      now = check_release();
-      // the ones the block included left pending without being released, and the release took the oldest of the rest
-      std::vector< full_transaction_ptr > left;
-      for( const full_transaction_ptr& tx : before )
-        if( in_block( tx ) )
-          included_held.push_back( tx );
-        else
-          left.push_back( tx );
-      BOOST_CHECK( std::equal( now.begin(), now.end(), left.begin(), left.begin() + std::min( now.size(), left.size() ) ) );
-      BOOST_CHECK( held_now() == std::vector< full_transaction_ptr >( left.begin() + std::min( now.size(), left.size() ), left.end() ) );
-    }
-    BOOST_CHECK( in_block( feed ) );
-    BOOST_CHECK_EQUAL( released.size() + included_held.size(), held.size() );
-    BOOST_CHECK( std::none_of( released.begin(), released.end(), [&]( const full_transaction_ptr& tx )
-      { return std::find( included_held.begin(), included_held.end(), tx ) != included_held.end(); } ) );
-    // released oldest first: in the order they were held
-    auto next = held.begin();
-    for( const full_transaction_ptr& tx : released )
-    {
-      next = std::find( next, held.end(), tx );
-      BOOST_CHECK( next != held.end() );
-    }
   }
   FC_LOG_AND_RETHROW()
 }
