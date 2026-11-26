@@ -171,6 +171,12 @@ namespace graphene { namespace net {
       }
     };
 
+    // one larger than this could never be sent (see GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE)
+    bool can_be_relayed(const full_transaction_type& full_transaction)
+    {
+      return full_transaction.get_transaction_size() <= GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE;
+    }
+
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
     class statistics_gathering_node_delegate_wrapper : public node_delegate
     {
@@ -3290,7 +3296,7 @@ namespace graphene { namespace net {
         break;
       }
       case core_message_type_enum::trx_message_type:
-        process_trx_message(originating_peer, received_message.as_trx_message( _thread_pool ));
+        process_trx_message(originating_peer, received_message.as_trx_message());
         break;
       case core_message_type_enum::current_time_request_message_type:
         on_current_time_request_message(originating_peer, received_message.as<current_time_request_message>());
@@ -6835,6 +6841,24 @@ namespace graphene { namespace net {
           _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
           return;
         }
+        // A fast-confirm of a shape the client refuses anyway (database::process_fast_confirm_transaction()) is refused
+        // here, before any key is recovered from it, and quietly: unpatched peers relay such messages.  Only the
+        // transaction is judged, the bytes the message hash covers (a longer encoding of its signature count counts):
+        // bytes past it were dropped at decoding, so they don't make an approval another peer could send unfetchable
+        const bool fast_confirm = hive::chain::holds_block_approval(full_transaction->get_transaction());
+        if (fast_confirm && !hive::chain::has_acceptable_fast_confirm_shape(*full_transaction))
+        {
+          dlog("refusing fast-confirm ${trx} of ${size} bytes from peer ${peer}: not one operation and one signature in at most ${max} bytes",
+               ("trx", full_transaction->get_transaction_id())("size", full_transaction->get_transaction_size())
+               ("peer", originating_peer->get_remote_endpoint())("max", hive::chain::max_fast_confirm_transaction_size));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
+        // a fast-confirm's one signature is checked only if the approval can change something, so it is not
+        // recovered ahead in the worker threads
+        if (!fast_confirm)
+          _thread_pool.enqueue_work(full_transaction, hive::chain::blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_p2p);
         _transaction_bytes_being_validated += full_transaction->get_transaction_size();
 
         // Next: have the delegate validate the transaction; apply_transaction_completion() applies the outcome.
@@ -8856,6 +8880,8 @@ namespace graphene { namespace net {
       const message_propagation_data propagation_data{fc::time_point::now(), fc::time_point::now(), _node_id};
       for (const std::shared_ptr<full_transaction_type>& full_transaction : released)
       {
+        if (!can_be_relayed(*full_transaction))
+          continue;
         _transaction_message_cache.refresh_message(full_transaction, propagation_data);
         _new_transaction_inventory.push_back(full_transaction);
       }
@@ -8870,6 +8896,13 @@ namespace graphene { namespace net {
         fc_ilog(fc::logger::get(GRAPHENE_NET_RELAY_SAMPLE_LOGGER), "relay sample broadcast ${trx} ${hash} at ${time_us}",
                 ("trx", full_transaction->get_transaction_id())("hash", full_transaction->get_legacy_transaction_message_hash())
                 ("time_us", raw_realtime_microseconds()));
+      if (!can_be_relayed(*full_transaction))
+      {
+        wlog("not relaying transaction ${trx} of ${size} bytes: no peer could be sent one larger than ${max}",
+             ("trx", full_transaction->get_transaction_id())("size", full_transaction->get_transaction_size())
+             ("max", GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE));
+        return;
+      }
       _transaction_message_cache.cache_message(full_transaction, propagation_data);
       _new_transaction_inventory.push_back(full_transaction);
       trigger_advertise_inventory_loop();

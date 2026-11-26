@@ -10714,46 +10714,43 @@ BOOST_AUTO_TEST_CASE( account_witness_block_approve_authorities )
     const witness_object& alice_witness = db->get_witness( "alice" );
     wdump((alice_witness));
 
-    //const account_object& _alice = db->get_account("alice");
+    uint32_t transactions_built = 0; // each one expires a second before the one built before it, so they differ
+    const auto approval = [&]( const account_name_type& witness )
     {
       witness_block_approve_operation op;
-      op.witness = "mallory";
+      op.witness = witness;
       op.block_id = db->head_block_id();
-
       signed_transaction tx;
-      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - ++transactions_built );
       tx.operations.push_back( op );
+      return tx;
+    };
 
-      BOOST_TEST_MESSAGE( "--- Test failure when no account is not a witness" );
-      HIVE_REQUIRE_THROW( push_transaction( tx ), tx_missing_witness_auth );
-    }
+    // a fast-confirm is checked for its witness before its signature: one from an account off the schedule is ignored
+    // whoever signed it
+    BOOST_TEST_MESSAGE( "--- Test a fast-confirm of an account not on the schedule is ignored, not checked" );
+    BOOST_CHECK( !get_chain_plugin().push_transaction( build_transaction( approval( "mallory" ), { bob_post_key }, hive::protocol::pack_type::hf26 ) ) );
+    BOOST_CHECK( !get_chain_plugin().push_transaction( build_transaction( approval( "alice" ), { alice_witness_key }, hive::protocol::pack_type::hf26 ) ) );
 
-    witness_block_approve_operation op;
-    op.witness = "alice";
-    op.block_id = db->head_block_id();
-
-    signed_transaction tx;
-    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
-    tx.operations.push_back( op );
+    const witness_schedule_object& wso = db->get_witness_schedule_object_for_irreversibility();
+    const auto scheduled_end = wso.current_shuffled_witnesses.begin() + wso.num_scheduled_witnesses;
+    BOOST_REQUIRE( std::find( wso.current_shuffled_witnesses.begin(), scheduled_end, account_name_type( HIVE_INIT_MINER_NAME ) ) != scheduled_end );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), db->head_block_num() );
 
     BOOST_TEST_MESSAGE( "--- Test failure when no signatures" );
-    HIVE_REQUIRE_THROW( push_transaction( tx ), tx_missing_witness_auth );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ) ), fc::assert_exception );
 
     BOOST_TEST_MESSAGE( "--- Test failure when signed by a signature not in the account's authority" );
-    HIVE_REQUIRE_THROW( push_transaction( tx, bob_post_key ), tx_missing_witness_auth );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), bob_post_key ), tx_missing_witness_auth );
 
     BOOST_TEST_MESSAGE( "--- Test failure when duplicate signatures" );
-    tx.signatures.clear();
-    HIVE_REQUIRE_THROW( push_transaction( tx, {alice_witness_key, alice_witness_key} ), tx_duplicate_sig );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), {init_account_priv_key, init_account_priv_key} ), fc::assert_exception );
+
+    BOOST_TEST_MESSAGE( "--- Test failure when signed by an additional signature: a fast-confirm takes exactly one" );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), {init_account_priv_key, alice_private_key} ), fc::assert_exception );
 
     BOOST_TEST_MESSAGE( "--- Test success with witness signature" );
-    tx.signatures.clear();
-    push_transaction( tx, alice_witness_key );
-
-    BOOST_TEST_MESSAGE( "--- Up to HF28 it was a test failure when signed by an additional signature not in the creator's authority. Now the transaction passes." );
-    tx.signatures.clear();
-    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - HIVE_BLOCK_INTERVAL );
-    push_transaction( tx, { alice_witness_key, alice_private_key } );
+    BOOST_CHECK( get_chain_plugin().push_transaction( build_transaction( approval( HIVE_INIT_MINER_NAME ), { init_account_priv_key }, hive::protocol::pack_type::hf26 ) ) );
 
     validate_database();
   }

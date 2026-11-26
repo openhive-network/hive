@@ -355,15 +355,15 @@ namespace graphene { namespace net {
     memcpy(data.data(), serialized_tranaction.begin, size);
   }
 
-  trx_message message::as_trx_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const
+  trx_message message::as_trx_message() const
   {
     try {
       FC_ASSERT(msg_type == trx_message::type);
 
+      // not given to the worker threads here: node_impl::process_trx_message() does it once it checked the
+      // transaction was asked for and has a shape the node takes
       std::shared_ptr<hive::chain::full_transaction_type> full_transaction = hive::chain::full_transaction_type::create_from_serialized_transaction(data.data(), data.size(), 
                                                                                                                                                     true /* cache this transaction */);
-      thread_pool.enqueue_work(full_transaction, hive::chain::blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_p2p);
-
       return trx_message(full_transaction);
     } FC_RETHROW_EXCEPTIONS(warn, "error unpacking network message as a trx_message");
   }

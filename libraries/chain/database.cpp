@@ -3119,24 +3119,18 @@ const witness_schedule_object& database::get_witness_schedule_object_for_irrever
 bool database::process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
   switch_forks_t sf)
 { try {
+  // what needs neither a copy of the transaction nor a key comes first; the checks below are this node's own (a
+  // fast-confirm never enters a block), so another node may decide differently without a split
+  require_acceptable_fast_confirm_shape(*full_transaction);
   FC_ASSERT(has_hardfork(HIVE_HARDFORK_1_26_FAST_CONFIRMATION), "Fast confirmation transactions not valid until HF26");
+  FC_ASSERT( is_fast_confirm_transaction(full_transaction), "Use chain_plugin::push_transaction for a transaction that is not a fast-confirm" );
 
-  signed_transaction trx = full_transaction->get_transaction();
-
-  FC_ASSERT( is_fast_confirm_transaction(full_transaction),
-             "Use chain_plugin::push_transaction for transaction ${trx}", (trx) );
-
-  // fast-confirm transactions are processed outside of the normal transaction processing flow,
-  // so we need to explicitly call validation here.
-  // Skip the tapos check for these transactions -- a witness could be on a different fork from
-  // ours (so their tapos would reference a block not in our chain), but we still want to know.
-  // If we have that block in our fork database and a supermajority of witnesses approve it, we
-  // want to try to switch to it.
-  validate_transaction(full_transaction, skip_tapos_check);
-
-  const witness_block_approve_operation& block_approve_op = trx.operations.front().get<witness_block_approve_operation>();
+  const witness_block_approve_operation& block_approve_op =
+    full_transaction->get_transaction().operations.front().get<witness_block_approve_operation>();
   // dlog("Processing fast-confirm transaction from witness ${witness}", ("witness", block_approve_op.witness));
 
+  // An approval that can't change anything is ignored before its signature is checked: one from a witness off the
+  // schedule, one for a block already irreversible, or one not newer than the approval recorded for its witness
   const witness_schedule_object& wso_for_irreversibility = get_witness_schedule_object_for_irreversibility();
   bool witness_is_scheduled = std::any_of(wso_for_irreversibility.current_shuffled_witnesses.begin(),
                                           wso_for_irreversibility.current_shuffled_witnesses.begin() + wso_for_irreversibility.num_scheduled_witnesses,
@@ -3150,6 +3144,12 @@ bool database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
   }
 
   const uint32_t new_approved_block_number = block_header::num_from_id( block_approve_op.block_id );
+  if (new_approved_block_number <= get_last_irreversible_block_num())
+  {
+    dlog("Received a fast-confirm from witness ${witness} for block #${new_approved_block_number}, which is already irreversible, ignoring",
+         ("witness", block_approve_op.witness)(new_approved_block_number));
+    return false;
+  }
   // An approval is counted only for a block this node holds.  One for a block it doesn't hold is kept only if the
   // block can be just about to arrive (a few blocks above our head); any other is refused, so it is neither stored,
   // where it would stand for the witness's vote until the last irreversible block passes its number, nor relayed.
@@ -3173,6 +3173,15 @@ bool database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
       return false;
     }
   }
+
+  // fast-confirm transactions are processed outside of the normal transaction processing flow,
+  // so we need to explicitly call validation here.
+  // Skip the tapos check for these transactions -- a witness could be on a different fork from
+  // ours (so their tapos would reference a block not in our chain), but we still want to know.
+  // If we have that block in our fork database and a supermajority of witnesses approve it, we
+  // want to try to switch to it.
+  validate_transaction(full_transaction, skip_tapos_check);
+
   _my->_last_fast_approved_block_by_witness[block_approve_op.witness] = block_approve_op.block_id;
   dlog("Accepted fast-confirm from witness ${witness} for block #${new_approved_block_number} (${id})", ("witness", block_approve_op.witness)
        (new_approved_block_number)("id", block_approve_op.block_id));

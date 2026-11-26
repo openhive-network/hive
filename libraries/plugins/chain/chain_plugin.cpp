@@ -1157,6 +1157,8 @@ void chain_plugin_impl::open()
 
 bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip, bool hold_unrelayed )
 {
+  // outside the rethrow below, which captures the whole transaction
+  hive::chain::require_acceptable_fast_confirm_shape( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {
@@ -2431,10 +2433,15 @@ void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_con
 void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_ptr& result, const hive::protocol::signed_transaction& trx,
   std::function< void( bool hf26_auth_fail )> on_full_trx, const lock_type lock /* = lock_type::boost */)
 { try {
+  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json.
+  // A fast-confirm is refused by its shape before anything recovers a key, and is not given to the worker pool: its
+  // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction())
+  const bool fast_confirm = hive::chain::holds_block_approval( trx );
   result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, true /* cache this transaction */);
+  hive::chain::require_acceptable_fast_confirm_shape( *result );
   on_full_trx( false );
-  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json
-  get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+  if( !fast_confirm )
+    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
   try
   {
     accept_transaction(result, lock);
@@ -2443,8 +2450,10 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
   {
     on_full_trx( true );
     result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::legacy, true /* cache this transaction */);
+    hive::chain::require_acceptable_fast_confirm_shape( *result );
     on_full_trx( false );
-    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+    if( !fast_confirm )
+      get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
     try
     {
       accept_transaction(result, lock);

@@ -393,6 +393,12 @@ public:
     } ).wait();
   }
 
+  /// Answers a request for the transaction with message hash @p hash with a trx_message carrying @p payload, whatever it decodes to
+  void provide_raw( const graphene::net::item_hash_t& hash, const std::vector< char >& payload )
+  {
+    _thread.async( [&]() { _deliverable_raw[ hash ] = payload; } ).wait();
+  }
+
   /// Advertises transactions with message hashes @p hashes
   void advertise( const std::vector< graphene::net::item_hash_t >& hashes ) { advertise( graphene::net::trx_message_type, hashes ); }
 
@@ -673,7 +679,15 @@ private:
       if( request.item_type == trx_message_type )
       {
         auto deliverable = _deliverable.find( hash );
-        if( deliverable != _deliverable.end() )
+        auto raw = _deliverable_raw.find( hash );
+        if( raw != _deliverable_raw.end() )
+        {
+          delivery = message();
+          delivery->msg_type = trx_message_type;
+          delivery->data = raw->second;
+          delivery->size = static_cast< uint32_t >( raw->second.size() );
+        }
+        else if( deliverable != _deliverable.end() )
           delivery = message( trx_message( deliverable->second ) );
       }
       else if( request.item_type == block_message_type )
@@ -736,6 +750,7 @@ private:
   bool _close_when_asked = true;
   hive::protocol::block_id_type _told_head;
   std::map< graphene::net::item_hash_t, hive::chain::full_transaction_ptr > _deliverable;
+  std::map< graphene::net::item_hash_t, std::vector< char > > _deliverable_raw;
   std::vector< std::shared_ptr< hive::chain::full_block_type > > _chain;
   std::map< hive::protocol::block_id_type, size_t > _chain_index;
   std::map< graphene::net::item_hash_t, std::shared_ptr< hive::chain::full_block_type > > _deliverable_blocks;

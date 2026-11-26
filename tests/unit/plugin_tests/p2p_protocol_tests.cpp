@@ -2702,7 +2702,7 @@ BOOST_AUTO_TEST_CASE( transaction_relay_test )
     fc::usleep( quiet_period );
     BOOST_CHECK_EQUAL( observer->count( trx_message_type ), 1u );
     for( const received_message& r : observer->received( trx_message_type ) )
-      BOOST_CHECK( r.msg.as_trx_message( *thread_pool ).full_transaction->get_transaction_id() == transaction->get_transaction_id() );
+      BOOST_CHECK( r.msg.as_trx_message().full_transaction->get_transaction_id() == transaction->get_transaction_id() );
     BOOST_CHECK( observer->received_as< item_not_available_message >().front().requested_item.item_hash == unknown );
   } );
 }
@@ -3085,6 +3085,260 @@ BOOST_AUTO_TEST_CASE( ignored_fast_confirm_not_relayed_test )
   } );
 }
 
+/// A fast-confirm with two signatures, one with two operations, and one of more than max_fast_confirm_transaction_size
+/// packed bytes (a long encoding of its empty extensions, part of its message hash) are refused before any key is
+/// recovered from them: none is advertised, each is recorded as failed (another peer advertising it is not asked for
+/// it), and the peer that delivered them is kept
+BOOST_AUTO_TEST_CASE( malformed_fast_confirm_refused_before_key_recovery_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto other_source = make_peer( "other source" );
+    connect_in_sync( *other_source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    witness_block_approve_operation approve;
+    approve.witness = HIVE_INIT_MINER_NAME;
+    approve.block_id = head_block_id();
+    const auto approval = [&]( size_t operations, const std::vector< fc::ecc::private_key >& keys, size_t expiration )
+    {
+      signed_transaction tx;
+      db->with_read_lock( [&]()
+      {
+        tx.set_expiration( db->head_block_time() + expiration );
+        tx.set_reference_block( db->head_block_id() );
+      } );
+      for( size_t i = 0; i < operations; ++i )
+        tx.operations.emplace_back( approve );
+      const full_transaction_ptr transaction =
+        hive::chain::full_transaction_type::create_from_signed_transaction( tx, hive::protocol::pack_type::hf26, false );
+      transaction->sign_transaction( keys, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+      return transaction;
+    };
+    const fc::ecc::private_key second_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "second signer" ) ) );
+    const full_transaction_ptr two_signatures = approval( 1, { init_account_priv_key, second_key }, get_default_expiration() );
+    const full_transaction_ptr two_operations = approval( 2, { init_account_priv_key }, get_default_expiration() - 1 );
+    const full_transaction_ptr well_formed = approval( 1, { init_account_priv_key }, get_default_expiration() - 2 );
+    // the empty extensions set, encoded last before the signatures, rewritten as that many void_t entries
+    const hive::chain::serialized_transaction_data& serialized = well_formed->get_serialized_transaction();
+    BOOST_REQUIRE_EQUAL( *( serialized.transaction_end - 1 ), 0 );
+    std::vector< char > long_extensions( serialized.begin, serialized.transaction_end - 1 );
+    const uint32_t extension_count = hive::chain::max_fast_confirm_transaction_size;
+    {
+      std::vector< char > count = fc::raw::pack_to_vector( fc::unsigned_int( extension_count ) );
+      long_extensions.insert( long_extensions.end(), count.begin(), count.end() );
+    }
+    long_extensions.insert( long_extensions.end(), extension_count, 0 );
+    long_extensions.insert( long_extensions.end(), serialized.transaction_end, serialized.signed_transaction_end );
+    const full_transaction_ptr oversized =
+      hive::chain::full_transaction_type::create_from_serialized_transaction( long_extensions.data(), long_extensions.size(), false );
+    BOOST_REQUIRE_GT( oversized->get_transaction_size(), hive::chain::max_fast_confirm_transaction_size );
+    BOOST_REQUIRE_EQUAL( oversized->get_transaction().operations.size(), 1u );
+    BOOST_REQUIRE_EQUAL( oversized->get_transaction().signatures.size(), 1u );
+    const std::vector< item_hash_t > hashes{ two_signatures->get_legacy_transaction_message_hash(),
+                                             two_operations->get_legacy_transaction_message_hash(),
+                                             oversized->get_legacy_transaction_message_hash() };
+
+    source->provide( { two_signatures, two_operations } );
+    source->provide_raw( hashes.back(), long_extensions );
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    source->advertise( hashes );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      return std::all_of( hashes.begin(), hashes.end(), [&]( const item_hash_t& hash ) { return source->was_requested( hash ); } );
+    }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    other_source->provide( { two_signatures, two_operations } );
+    other_source->provide_raw( hashes.back(), long_extensions );
+    other_source->advertise( hashes );
+    fc::usleep( quiet_period );
+
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+    for( const item_hash_t& hash : hashes )
+    {
+      BOOST_CHECK( !observer->was_advertised( hash ) );
+      BOOST_CHECK_EQUAL( times_requested( *source, hash ), 1u );
+      BOOST_CHECK_EQUAL( times_requested( *other_source, hash ), 0u );
+    }
+    require_kept( *source );
+    BOOST_CHECK( node_lists( *source ) );
+  } );
+}
+
+/// A trx_message carrying a well-formed fast-confirm followed by padding has the message hash of that fast-confirm,
+/// which covers only the transaction's bytes.  Its first advertiser sends the padded copy, its second the genuine one:
+/// the approval is recorded and relayed, and what the node sends on is the transaction alone, without the padding
+BOOST_AUTO_TEST_CASE( padded_fast_confirm_taken_as_the_approval_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto other_source = make_peer( "other source" );
+    connect_in_sync( *other_source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    witness_block_approve_operation ahead;
+    ahead.witness = HIVE_INIT_MINER_NAME;
+    ahead.block_id = fake_block_id( get_block_num() + 2, "padded approval" );
+    const full_transaction_ptr genuine = build_transaction( ahead, get_default_expiration() );
+    const hive::chain::serialized_transaction_data& serialized = genuine->get_serialized_transaction();
+    std::vector< char > padded( serialized.begin, serialized.signed_transaction_end );
+    padded.resize( hive::chain::max_fast_confirm_transaction_size + 1 );
+    const item_hash_t hash = genuine->get_legacy_transaction_message_hash();
+
+    source->provide_raw( hash, padded );
+    other_source->provide( { genuine } );
+    source->advertise( { hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return source->was_requested( hash ); }, reply_timeout ) );
+    other_source->advertise( { hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return observer->was_advertised( hash ); }, reply_timeout ) );
+
+    observer->send( fetch_items_message( trx_message_type, { hash } ) );
+    BOOST_REQUIRE( observer->wait_for( trx_message_type, reply_timeout ) );
+    const message relayed = observer->received( trx_message_type ).back().msg;
+    BOOST_CHECK_EQUAL( relayed.data.size(), genuine->get_transaction_size() );
+    BOOST_CHECK( relayed.as_trx_message().full_transaction->get_transaction_id() == genuine->get_transaction_id() );
+    require_kept( *source );
+    require_kept( *other_source );
+  } );
+}
+
+/// Behind a relay, a fast-confirm from a witness off the schedule is ignored without any key recovered from it and is
+/// not advertised; one from the scheduled witness for a block a few above the head, which the node doesn't hold yet,
+/// is recorded and advertised
+BOOST_AUTO_TEST_CASE( fast_confirm_relayed_only_if_it_can_change_something_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    witness_block_approve_operation unscheduled;
+    unscheduled.witness = "nobody";
+    unscheduled.block_id = head_block_id();
+    const full_transaction_ptr ignored = build_transaction( unscheduled, get_default_expiration() );
+    const item_hash_t ignored_hash = ignored->get_legacy_transaction_message_hash();
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    source->provide( { ignored } );
+    source->advertise( { ignored_hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return source->was_requested( ignored_hash ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+    BOOST_CHECK( !observer->was_advertised( ignored_hash ) );
+
+    witness_block_approve_operation ahead;
+    ahead.witness = HIVE_INIT_MINER_NAME;
+    ahead.block_id = fake_block_id( get_block_num() + 2, "not arrived yet" );
+    const full_transaction_ptr accepted = build_transaction( ahead, get_default_expiration() );
+    const item_hash_t accepted_hash = accepted->get_legacy_transaction_message_hash();
+    source->provide( { accepted } );
+    source->advertise( { accepted_hash } );
+    BOOST_CHECK( wait_until( [&]() { return observer->was_advertised( accepted_hash ); }, reply_timeout ) );
+    require_kept( *source );
+  } );
+}
+
+/// The broadcast API refuses a fast-confirm with two signatures before any key is recovered from it (by the worker
+/// threads or by validation), with an exception that doesn't carry the transaction
+BOOST_AUTO_TEST_CASE( malformed_fast_confirm_refused_at_the_api_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    witness_block_approve_operation approve;
+    approve.witness = HIVE_INIT_MINER_NAME;
+    approve.block_id = head_block_id();
+    signed_transaction unsigned_tx;
+    db->with_read_lock( [&]()
+    {
+      unsigned_tx.set_expiration( db->head_block_time() + get_default_expiration() );
+      unsigned_tx.set_reference_block( db->head_block_id() );
+    } );
+    unsigned_tx.operations.emplace_back( approve );
+    const full_transaction_ptr signed_twice =
+      hive::chain::full_transaction_type::create_from_signed_transaction( unsigned_tx, hive::protocol::pack_type::hf26, false );
+    const fc::ecc::private_key second_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "second signer" ) ) );
+    signed_twice->sign_transaction( { init_account_priv_key, second_key }, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+    const signed_transaction tx = signed_twice->get_transaction();
+    BOOST_REQUIRE_EQUAL( tx.signatures.size(), 2u );
+
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    bool thrown = false;
+    try
+    {
+      full_transaction_ptr result;
+      get_chain_plugin().determine_encoding_and_accept_transaction( result, tx, []( bool ) {},
+                                                                    hive::plugins::chain::chain_plugin::lock_type::fc );
+    }
+    catch( const fc::exception& e )
+    {
+      thrown = true;
+      const std::string signature = fc::json::to_string( fc::variant( tx.signatures.front() ) );
+      BOOST_CHECK( e.to_detail_string().find( signature.substr( 1, signature.size() - 2 ) ) == std::string::npos );
+    }
+    BOOST_CHECK( thrown );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+  } );
+}
+
+/// A transaction the client broadcasts that no peer could be sent (larger than
+/// GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE) is neither advertised nor cached: a peer asking for it is told it is not
+/// available.  A transaction broadcast after it is advertised as usual
+BOOST_AUTO_TEST_CASE( transaction_too_large_to_send_not_relayed_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    custom_operation large;
+    large.required_auths.insert( HIVE_INIT_MINER_NAME );
+    large.data.resize( GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE );
+    const full_transaction_ptr too_large = build_transaction( large, get_default_expiration() );
+    BOOST_REQUIRE_GT( too_large->get_transaction_size(), size_t( GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE ) );
+    const full_transaction_ptr usual = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                       "broadcast after a large one", get_default_expiration() );
+    const item_hash_t too_large_hash = too_large->get_legacy_transaction_message_hash();
+    p2p().broadcast_transaction( too_large );
+    p2p().broadcast_transaction( usual );
+    BOOST_REQUIRE( wait_until( [&]() { return observer->was_advertised( usual->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+    BOOST_CHECK( !observer->was_advertised( too_large_hash ) );
+
+    observer->send( fetch_items_message( trx_message_type, { too_large_hash } ) );
+    BOOST_REQUIRE( observer->wait_for( item_not_available_message_type, reply_timeout ) );
+    BOOST_CHECK( observer->received_as< item_not_available_message >().front().requested_item.item_hash == too_large_hash );
+    BOOST_CHECK_EQUAL( observer->count( trx_message_type ), 0u );
+    require_kept( *observer );
+  } );
+}
+
 /// D17: below the threshold the node asks for no more transactions than fit under it with those already on their
 /// way: a peer that has sent none yet is expected to send ones of the mean size of those peers sent that validated,
 /// GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE while there are none (as here), so with a threshold smaller than that
@@ -3396,7 +3650,7 @@ BOOST_AUTO_TEST_CASE( advertised_transaction_served_after_many_blocks_test )
       return observer->count( trx_message_type ) > replies_before || observer->count( item_not_available_message_type ) != 0;
     }, reply_timeout ), "the node did not answer" );
     BOOST_REQUIRE_EQUAL( observer->count( item_not_available_message_type ), 0u );
-    BOOST_CHECK( observer->received( trx_message_type ).back().msg.as_trx_message( *thread_pool ).full_transaction->get_transaction_id() ==
+    BOOST_CHECK( observer->received( trx_message_type ).back().msg.as_trx_message().full_transaction->get_transaction_id() ==
                  transaction->get_transaction_id() );
   } );
 }

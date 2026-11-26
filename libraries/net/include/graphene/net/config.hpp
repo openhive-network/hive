@@ -338,6 +338,16 @@
  */
 #define GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER (8 * 1024 * 1024)
 /**
+ * The largest transaction we cache for relay and advertise: a larger one could never be sent, as a peer reads no
+ * message larger than MAX_MESSAGE_SIZE and we queue no reply larger than
+ * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER.  A transaction from a peer came in one message, so it is
+ * within this; one the client broadcasts (from the API) need not be, and is kept by the client but not relayed.
+ * Basis: derived (the smaller of MAX_MESSAGE_SIZE and GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER).
+ */
+#define GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE \
+  (MAX_MESSAGE_SIZE < GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER ? MAX_MESSAGE_SIZE \
+                                                                                : GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER)
+/**
  * A block a peer asks for is queued for sending as its id, and looked up only once it is one of
  * this many messages at the front of the peer's send queue: the lookups (and the compression the
  * worker threads may do for that peer) run ahead of the message being sent, while the blocks held
