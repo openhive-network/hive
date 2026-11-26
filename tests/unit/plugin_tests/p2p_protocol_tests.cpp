@@ -3697,11 +3697,11 @@ BOOST_AUTO_TEST_CASE( transactions_past_the_relay_limit_not_relayed_test )
 
 /// Held: past the relay limit (rc-flood-level 0) a transfer fetched from a source peer is held, and a peer that
 /// advertises it once the node validated it is not asked for it. The node's blocks then take the relayed pending back
-/// within the limit while the transfer is still pending, so the node releases it at the pace: it is advertised to the
-/// peer that never had it, and neither back to the source nor to the peer that advertised it while it was held. The pool
-/// is filled through the API with a block and a half more than the relay limit, so the second block, not the first,
-/// brings it back within the limit; the transfer is padded at least as large as the fillers, so no block takes it ahead
-/// of them. Blocks are produced only by the case.
+/// within the limit while the transfer is still pending, so the node releases it as the blocks drain the relayed
+/// pending: it is advertised to the peer that never had it, and neither back to the source nor to the peer that
+/// advertised it while it was held. The pool is filled through the API with a block and a half more than the relay
+/// limit, so the second block, not the first, brings it back within the limit; the transfer is padded at least as large
+/// as the fillers, so no block takes it ahead of them. Blocks are produced only by the case.
 BOOST_AUTO_TEST_CASE( released_transaction_not_advertised_back_to_its_advertisers_test )
 {
   start_node( "", true, { config_line_t( { "rc-flood-level", { "0" } } ),
