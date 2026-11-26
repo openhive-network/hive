@@ -1198,7 +1198,7 @@ def test_a_preset_sets_the_flood_load_and_a_labelled_hived_option_only_its_build
 
     cli.main([
         *("ab", "flood", *common, *builds, "--preset", "flood-ch24", "--blocks", "20"),
-        *("--hived-option", "nogate:all=p2p-transaction-fetch-gate-threshold=0"),
+        *("--hived-option", "gate:all=p2p-transaction-fetch-gate-threshold=63M"),
         *("--hived-option", 'relay1=log-logger={"name":"p2p","level":"debug","appender":"p2p"}'),
     ])
 
@@ -1207,8 +1207,8 @@ def test_a_preset_sets_the_flood_load_and_a_labelled_hived_option_only_its_build
         ("nogate", "chain", 1, 24, 360000, 20),
     ]
     p2p_debug = ["relay1", "log-logger", '{"name":"p2p","level":"debug","appender":"p2p"}']
-    assert specs[0].hived_options == [p2p_debug]
-    assert specs[1].hived_options == [["all", "p2p-transaction-fetch-gate-threshold", "0"], p2p_debug]
+    assert specs[0].hived_options == [["all", "p2p-transaction-fetch-gate-threshold", "63M"], p2p_debug]
+    assert specs[1].hived_options == [p2p_debug]
 
     exit_code = cli.main([
         *("run", "r", *common, "--hived", str(hived), "--tpb", "10", "--hived-option", "b:all=max-mempool-size=1G")

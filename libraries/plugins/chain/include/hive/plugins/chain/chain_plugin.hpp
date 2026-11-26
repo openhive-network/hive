@@ -167,8 +167,6 @@ public:
   uint64_t get_published_relay_limit() const;
   /// The maximum block size as of the end of the last write queue item; safe to call without a lock from any thread
   uint32_t get_published_maximum_block_size() const;
-  /// max-mempool-size in bytes
-  uint64_t get_max_mempool_size() const;
 
 private:
   std::unique_ptr< detail::chain_plugin_impl, detail::chain_plugin_impl_deleter > my;

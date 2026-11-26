@@ -2989,7 +2989,7 @@ BOOST_AUTO_TEST_CASE( transactions_past_the_relay_limit_not_relayed_test )
 
 /// With max-mempool-size 0 a quiet node still relays a burst of several blocks: a transfer fetched from a peer while
 /// pending holds three full blocks (below the relay limit of rc-flood-level + 1 of them) is advertised to the peers in
-/// sync.  The pool is filled through the API; with max-mempool-size 0 there is no fetch gate by default.
+/// sync.  The pool is filled through the API; there is no fetch gate by default.
 BOOST_AUTO_TEST_CASE( burst_relayed_with_max_mempool_size_0_test )
 {
   start_node( "", true, { config_line_t( { "max-mempool-size", { "0" } } ) } );
@@ -3040,6 +3040,104 @@ BOOST_AUTO_TEST_CASE( burst_relayed_with_max_mempool_size_0_test )
     }
     BOOST_REQUIRE_MESSAGE( checked_with_the_burst, "a block came before the checks of the burst ended, every time" );
     require_kept( *source );
+  } );
+}
+
+/// Without p2p-transaction-fetch-gate-threshold the node has no fetch gate: while the pending pool holds twice what a
+/// threshold derived from the relay limit would be (twice the relay limit, and at least one block above it), several
+/// peers that advertise transactions at once are each asked for all of them in their first request, more in all than
+/// the gated minimum.  A closed gate would share that minimum among them, so some would be asked for fewer.  The pool
+/// is filled through the API.
+BOOST_AUTO_TEST_CASE( no_fetch_gate_by_default_test )
+{
+  const size_t peer_count = 6;
+  start_node( "", true, { config_line_t( { "rc-flood-level", { "0" } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    std::vector< std::unique_ptr< test_peer > > peers;
+    for( size_t i = 0; i < peer_count; ++i )
+    {
+      peers.push_back( make_peer( "offering peer " + std::to_string( i ) ) );
+      connect_active( *peers.back() );
+    }
+    // what one request may ask a peer that delivered no transaction yet for
+    const size_t window = transaction_size_estimate().transactions_to_request( 0 );
+    BOOST_REQUIRE_GT( peer_count * window, size_t( GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH ) );
+
+    // as in transaction_fetch_gate_test, the checks are made again after a block that was under way when production stopped
+    stop_block_production();
+    const std::string padding( HIVE_MAX_MEMO_SIZE - 64, 'x' );
+    bool checked_with_the_pool = false;
+    for( int attempt = 0; attempt < 3 && !checked_with_the_pool; ++attempt )
+    {
+      const uint32_t head = get_block_num();
+      const uint64_t relay_limit = get_chain_plugin().get_published_relay_limit();
+      const uint64_t derived_threshold = std::max( 2 * relay_limit, relay_limit + get_chain_plugin().get_published_maximum_block_size() );
+      const uint64_t pool = 2 * derived_threshold;
+      BOOST_TEST_MESSAGE( "relay limit " << relay_limit << " bytes, pool " << pool << " bytes" );
+      for( uint64_t filled = 0; filled <= pool; )
+      {
+        const full_transaction_ptr filler = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                            padding + std::to_string( attempt ) + "/" + std::to_string( filled ),
+                                                            get_default_expiration() );
+        schedule_transaction( filler );
+        filled += filler->get_transaction_size();
+      }
+      wait_for_pool_over( pool, head );
+      if( get_block_num() != head )
+        continue;
+
+      std::vector< std::vector< item_hash_t > > offers;
+      for( size_t i = 0; i < peer_count; ++i )
+      {
+        const std::vector< full_transaction_ptr > offer = transfers( "offered " + std::to_string( attempt ) + "/" + std::to_string( i ), window );
+        peers[ i ]->provide( offer );
+        offers.push_back( hashes_of( offer ) );
+      }
+      const fc::time_point advertised_at = fc::time_point::now();
+      for( size_t i = 0; i < peer_count; ++i )
+        peers[ i ]->advertise( offers[ i ] );
+      const bool requested = wait_until( [&]()
+      {
+        for( size_t i = 0; i < peer_count; ++i )
+          for( const item_hash_t& hash : offers[ i ] )
+            if( !peers[ i ]->was_requested( hash ) )
+              return get_block_num() != head;
+        return true;
+      }, reply_timeout );
+      if( get_block_num() != head )
+        continue;
+      checked_with_the_pool = true;
+
+      BOOST_REQUIRE( requested );
+      BOOST_REQUIRE_GT( get_chain_plugin().get_published_pending_transactions_size(), derived_threshold );
+      for( size_t i = 0; i < peer_count; ++i )
+      {
+        BOOST_TEST_CONTEXT( "peer " << i )
+        {
+          std::optional< fetch_items_message > first;
+          for( const received_message& r : peers[ i ]->received( fetch_items_message_type ) )
+            if( r.time >= advertised_at && !first )
+            {
+              const fetch_items_message request = r.msg.as< fetch_items_message >();
+              if( request.item_type == trx_message_type )
+                first = request;
+            }
+          BOOST_REQUIRE( first );
+          BOOST_CHECK_EQUAL( first->items_to_fetch.size(), window );
+        }
+      }
+      size_t requested_from_all = 0;
+      for( const auto& peer : peers )
+        requested_from_all += transactions_requested( *peer, advertised_at );
+      BOOST_CHECK_EQUAL( requested_from_all, peer_count * window );
+    }
+    BOOST_REQUIRE_MESSAGE( checked_with_the_pool, "a block came before the checks of the full pool ended, every time" );
+    for( const auto& peer : peers )
+      require_kept( *peer );
   } );
 }
 

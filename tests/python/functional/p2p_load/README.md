@@ -146,9 +146,10 @@ for a key wins (the role, then `colonies` / `relays`, then `all`); two options o
 refused. An A/B arm or a debug run so needs no wrapper script around hived:
 
 ```
-# the A/B arms of hive#1231: one build with and without the fetch gate, and another with an out-of-reach one
+# A/B arms: one build with the fetch gate at its suggested value for 2 MiB blocks and without it (the default),
+# and another with a larger max-mempool-size
 $P ab gate $COMMON --build gate=$CAND/hived --build nogate=$CAND/hived --build pre1g=$PRE/hived \
-    --hived-option nogate:all=p2p-transaction-fetch-gate-threshold=0 --hived-option pre1g:all=max-mempool-size=1G ...
+    --hived-option gate:all=p2p-transaction-fetch-gate-threshold=63M --hived-option pre1g:all=max-mempool-size=1G ...
 # the p2p logger at debug on the relay
 $P run dbg $COMMON --hived $HIVED --topology chain --relays 1 --tpb 6000 \
     --hived-option 'relay1=log-logger={"name":"p2p","level":"debug","appender":"p2p"}'
@@ -270,9 +271,11 @@ $P run late $COMMON --hived $HIVED --topology strict --colonies 8 --tpb 2500 --l
 ### Floods
 
 The flood mechanisms of a node (the RC flood surcharge above `rc-flood-level` full blocks of pending, not relaying
-past `rc-flood-relay-percent` of that, the fetch gate past twice that, capped at `max-mempool-size`; see
+past `rc-flood-relay-percent` of that, and the `max-mempool-size` trim of pending after each block; see
 libraries/net/README.md) engage only once pending outgrows them: on a default node 42 MiB (21 full 2 MiB blocks) for
-the surcharge, 31.5 MiB of relayed pending (75% of that) for not relaying, and 63 MiB for the gate. A transaction not
+the surcharge, 31.5 MiB of relayed pending (75% of that) for not relaying, and 100 MiB for the trim. The fetch gate is
+off by default; `p2p-transaction-fetch-gate-threshold=63M`, twice the relay limit, is the suggested value for 2 MiB
+blocks. A transaction not
 relayed is held and relayed later, oldest first, as blocks bring the relayed pending back under its limit
 (`handoff.released`, and the "Released ... held pending transactions" log line after each block). Colony keeps the offer below that unless it is far past what blocks take: it subtracts
 the pending transactions it reapplies after a block from what it produces next (#1076), so on current builds the
@@ -282,8 +285,8 @@ hive#1231 neither engaged any flood mechanism on any arm (no `handoff.not_relaye
 Six times that does: at tpb 720000 on 48 colonies and 360000 on the 24-colony chain, pending passes the flood level
 within two loaded blocks and fills `max-mempool-size`, and a default cand node did not relay 380000-670000
 transactions a run. The threshold sweep's arms need no wrapper: `rc-flood-relay-percent=50` or `=200` moves not
-relaying (and the default gate with it), `p2p-transaction-fetch-gate-threshold=0` disables the gate and `=33M` sets
-the pre-hive#1227 one.
+relaying, `p2p-transaction-fetch-gate-threshold=63M` sets the suggested gate, `=33M` the pre-hive#1227 one, and
+`=0` (or leaving it out) runs without one.
 The presets are those loads, with 60 loaded blocks:
 
 ```
