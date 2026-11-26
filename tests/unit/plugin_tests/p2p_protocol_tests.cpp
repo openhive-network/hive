@@ -450,10 +450,12 @@ std::vector< char > time_request_frame()
   return raw_connection::frame( request.size, request.msg_type, request.data );
 }
 
-/// Connects @p count raw connections to @p node with the key exchange, one after another, and returns those the
-/// node took on; the others it closed at accept, so their key exchange failed. Every tenth connection, each one
-/// taken on sends a time request, which keeps the handshake inactivity timeout from closing it.
-std::vector< std::unique_ptr< raw_connection > > connect_without_hello( fc::thread& thread, const fc::ip::endpoint& node, size_t count )
+/// Connects @p count raw connections to @p node with the key exchange, one after another, from @p local_address (another
+/// loopback address stands in for another host) unless it is empty, and returns those the node took on; the others it
+/// closed at accept, so their key exchange failed. Every tenth connection, each one taken on and still open sends a
+/// time request, which keeps the handshake inactivity timeout from closing it.
+std::vector< std::unique_ptr< raw_connection > > connect_without_hello( fc::thread& thread, const fc::ip::endpoint& node, size_t count,
+                                                                        const std::string& local_address = "" )
 {
   std::vector< std::unique_ptr< raw_connection > > taken_on;
   for( size_t i = 0; i < count; ++i )
@@ -461,7 +463,7 @@ std::vector< std::unique_ptr< raw_connection > > connect_without_hello( fc::thre
     auto connection = std::make_unique< raw_connection >( thread );
     try
     {
-      connection->connect_secure( node );
+      connection->connect_secure( node, local_address );
       taken_on.push_back( std::move( connection ) );
     }
     catch( const fc::exception& )
@@ -470,9 +472,35 @@ std::vector< std::unique_ptr< raw_connection > > connect_without_hello( fc::thre
     }
     if( i % 10 == 9 )
       for( const auto& held : taken_on )
-        held->write( time_request_frame() );
+        if( !held->closed() )
+        {
+          try
+          {
+            held->write( time_request_frame() );
+          }
+          catch( const fc::exception& )
+          {
+            // the node closed it since closed() was read
+          }
+        }
   }
   return taken_on;
+}
+
+/// Loopback address 127.0.0.@p n, which stands in for host n
+std::string loopback_host( size_t n ) { return "127.0.0." + std::to_string( n ); }
+
+/// Fills the node's places for inbound connections that have sent no hello from hosts 1, 2, ... (loopback_host()), as
+/// many from each as the per-host limit takes, and returns them, the oldest first
+std::vector< std::unique_ptr< raw_connection > > fill_pre_hello_places( fc::thread& thread, const fc::ip::endpoint& node )
+{
+  std::vector< std::unique_ptr< raw_connection > > held;
+  const size_t hosts = GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS / GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST;
+  for( size_t host = 1; host <= hosts; ++host )
+    for( auto& connection : connect_without_hello( thread, node, GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST, loopback_host( host ) ) )
+      held.push_back( std::move( connection ) );
+  BOOST_REQUIRE_EQUAL( held.size(), size_t( GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS ) );
+  return held;
 }
 
 block_ptr with_bad_signature( const block_ptr& block )
@@ -1061,6 +1089,28 @@ BOOST_AUTO_TEST_CASE( handshake_inactivity_test )
   } );
 }
 
+/// A12a (T): with a long peer_inactivity_timeout, an inbound connection that sends no key is closed
+/// GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC after it was accepted (the node checks once a second), not before, while one
+/// that did the key exchange and sends nothing more stays open
+BOOST_AUTO_TEST_CASE( no_key_exchange_closed_promptly_test )
+{
+  start_node( R"("peer_inactivity_timeout":60)" );
+  run( [&]()
+  {
+    raw_connection keyed( peer_thread );
+    keyed.connect_secure( node_endpoint() );
+
+    raw_connection no_key( peer_thread );
+    const fc::time_point tcp_connected = fc::time_point::now();
+    no_key.connect_plain( node_endpoint() );
+
+    // the slack is for a loaded host, and ends well before GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC
+    BOOST_REQUIRE( no_key.wait_closed( fc::seconds( GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC + 1 + 5 ) ) );
+    BOOST_CHECK_GE( ( no_key.closed_at() - tcp_connected ).count(), fc::seconds( GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC ).count() );
+    BOOST_CHECK( !keyed.closed() );
+  } );
+}
+
 /// A13: a peer that skips its hello, here one from another chain (the hello is where the node would learn
 /// that), gets answers only to the requests allowed before a hello: time and addresses. Its requests for
 /// block ids and blocks go unanswered, and neither they nor addresses make it an active connection that the
@@ -1132,15 +1182,15 @@ BOOST_AUTO_TEST_CASE( messages_before_hello_test )
   } );
 }
 
-/// A14 (T): 200 connections from one host (loopback, exempt from the per-host limit) that do the key exchange and
-/// never send a hello, though they send a time request every second, which the node answers: the node takes on
-/// GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS of them and closes the rest at accept. They hold no
-/// connection slot, so meanwhile the node, short of its desired 2 connections, dials a peer another peer tells it
-/// about. The time requests don't keep them open: each is closed GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC after it
-/// started, not before. Then a peer connecting is taken up.
+/// A14 (T): 200 connections from one host (loopback, here neither exempt nor limited per host) that do the key
+/// exchange and never send a hello, though they send a time request every second, which the node answers: the node
+/// holds GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS of them at once, each one past those closing the oldest
+/// held, so the last ones stay. They hold no connection slot, so meanwhile the node, short of its desired 2
+/// connections, dials a peer another peer tells it about. The time requests don't keep them open: each is closed
+/// GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC after it started, not before. Then a peer connecting is taken up.
 BOOST_AUTO_TEST_CASE( pre_hello_flood_test )
 {
-  start_node( R"("desired_number_of_connections":2)" );
+  start_node( R"("desired_number_of_connections":2,"host_limit_exempt_subnets":[],"maximum_connections_per_host":0)" );
   run( [&]()
   {
     auto relay = make_peer( "address relay" );
@@ -1149,8 +1199,13 @@ BOOST_AUTO_TEST_CASE( pre_hello_flood_test )
     const fc::time_point flood_started = fc::time_point::now();
     std::vector< std::unique_ptr< raw_connection > > held = connect_without_hello( peer_thread, node_endpoint(), 200 );
     const fc::time_point flood_done = fc::time_point::now();
-    BOOST_REQUIRE_EQUAL( held.size(), size_t( GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS ) );
+    BOOST_REQUIRE_EQUAL( held.size(), 200u );
     const auto open_count = [&]() { return size_t( std::count_if( held.begin(), held.end(), []( const auto& c ) { return !c->closed(); } ) ); };
+    const size_t limit = GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS;
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return open_count() <= limit; }, reply_timeout ), open_count() << " are open" );
+    for( size_t i = 0; i < held.size(); ++i )
+      BOOST_CHECK_MESSAGE( held[ i ]->closed() == ( i < held.size() - limit ), "connection " << i );
+    held.erase( held.begin(), held.end() - limit );
     BOOST_REQUIRE_EQUAL( open_count(), held.size() );
 
     // add_node() would dial however many connections the node has; a learned address is dialed only while it wants more
@@ -1222,6 +1277,51 @@ BOOST_AUTO_TEST_CASE( pre_hello_connections_per_host_test )
     BOOST_CHECK( node_lists( *other_host ) );
     for( const auto& connection : held )
       BOOST_CHECK( !connection->closed() );
+  } );
+}
+
+/// A15a: with every place for inbound connections that have sent no hello held, two each from 16 hosts (loopback not
+/// exempt, all in one network group), a peer on a 17th host is taken up and completes its handshake: the oldest held
+/// connection is closed for it, the others stay open. The places are held well within GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC.
+BOOST_AUTO_TEST_CASE( pre_hello_connections_give_way_test )
+{
+  start_node( R"("host_limit_exempt_subnets":[],"peer_inactivity_timeout":60)" );
+  run( [&]()
+  {
+    const fc::time_point started = fc::time_point::now();
+    std::vector< std::unique_ptr< raw_connection > > held = fill_pre_hello_places( peer_thread, node_endpoint() );
+
+    auto newcomer = make_peer( "peer on a 17th host" );
+    newcomer->connect( node_endpoint(), loopback_host( held.size() / GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST + 1 ) );
+    BOOST_REQUIRE_MESSAGE( newcomer->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+    BOOST_CHECK( node_lists( *newcomer ) );
+    BOOST_CHECK( held.front()->wait_closed( reply_timeout ) );
+    for( size_t i = 1; i < held.size(); ++i )
+      BOOST_CHECK_MESSAGE( !held[ i ]->closed(), "connection " << i );
+    BOOST_REQUIRE_MESSAGE( fc::time_point::now() < started + fc::seconds( GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC - 2 ),
+                           "the case took too long to tell whether the places were still held" );
+  } );
+}
+
+/// A15b: an address exempt from the per-host limit is taken on whatever connections without a hello the node holds,
+/// and none of those is closed for it
+BOOST_AUTO_TEST_CASE( exempt_address_over_pre_hello_limit_test )
+{
+  start_node( R"("host_limit_exempt_subnets":["127.0.0.100"],"peer_inactivity_timeout":60)" );
+  run( [&]()
+  {
+    const fc::time_point started = fc::time_point::now();
+    std::vector< std::unique_ptr< raw_connection > > held = fill_pre_hello_places( peer_thread, node_endpoint() );
+
+    auto exempt = make_peer( "peer at an exempt address" );
+    exempt->connect( node_endpoint(), "127.0.0.100" );
+    BOOST_REQUIRE_MESSAGE( exempt->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+    BOOST_CHECK( node_lists( *exempt ) );
+    fc::usleep( fc::milliseconds( 500 ) );
+    for( size_t i = 0; i < held.size(); ++i )
+      BOOST_CHECK_MESSAGE( !held[ i ]->closed(), "connection " << i );
+    BOOST_REQUIRE_MESSAGE( fc::time_point::now() < started + fc::seconds( GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC - 2 ),
+                           "the case took too long to tell whether the places were still held" );
   } );
 }
 

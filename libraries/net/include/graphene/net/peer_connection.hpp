@@ -284,6 +284,8 @@ namespace graphene { namespace net
       our_connection_state our_state = our_connection_state::disconnected;
       bool they_have_requested_close = false;
       their_connection_state their_state = their_connection_state::disconnected;
+      /// the peer sent a hello or legacy hello, whatever we made of it
+      bool hello_received = false;
       bool we_have_requested_close = false;
 
       connection_negotiation_status negotiation_status = connection_negotiation_status::disconnected;

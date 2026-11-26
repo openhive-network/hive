@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <list>
+#include <map>
 #include <forward_list>
 #include <set>
 #include <iostream>
@@ -344,6 +345,8 @@ namespace graphene { namespace net {
       fc::time_point _last_shared_inbound_host_warning_time;
       /// inbound connections closed at accept (get_inbound_connection_refusal()) since the last warning about them
       uint32_t _refused_inbound_connections_since_warning = 0;
+      /// handshaking inbound connections closed to make room for a new one since that warning
+      uint32_t _replaced_handshaking_connections_since_warning = 0;
       fc::time_point _last_refused_inbound_connection_warning_time;
       /// until when a relaxed per-host limit stays hard: host_limit_relax_delay after connect_to_p2p_network()
       fc::time_point _host_limit_hard_until = fc::time_point::maximum();
@@ -736,8 +739,9 @@ namespace graphene { namespace net {
       uint32_t get_number_of_connections();
       bool holds_connection_slot(const peer_connection& peer) const;
       uint32_t get_number_of_connections_holding_slots() const;
-      const char* get_inbound_connection_refusal(const fc::ip::address& address);
-      void warn_of_refused_inbound_connections();
+      const char* get_inbound_connection_refusal(const fc::ip::address& address, peer_connection_ptr& to_close);
+      void close_handshaking_connection_for_new_one(const peer_connection_ptr& peer);
+      void warn_of_inbound_connections_closed_at_accept();
       peer_connection_ptr get_peer_by_node_id(const node_id_t& id);
 
       bool is_already_connected_to_id(const node_id_t& node_id);
@@ -2362,13 +2366,23 @@ namespace graphene { namespace net {
       const uint32_t handshaking_timeout = _node_configuration.peer_inactivity_timeout;
       for (const peer_connection_ptr& handshaking_peer : _handshaking_connections)
       {
+        // accept_connection() leaves their_state disconnected until the key exchange is done
         const handshaking_connection_state state{handshaking_peer->connection_initiation_time,
                                                  handshaking_peer->get_last_message_received_time(),
-                                                 handshaking_peer->get_last_message_sent_time()};
-        switch (judge_handshaking_connection(state, now, fc::seconds(handshaking_timeout), fc::seconds(GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC)))
+                                                 handshaking_peer->get_last_message_sent_time(),
+                                                 handshaking_peer->direction == peer_connection_direction::inbound &&
+                                                   handshaking_peer->their_state == peer_connection::their_connection_state::disconnected};
+        switch (judge_handshaking_connection(state, now, fc::seconds(handshaking_timeout), fc::seconds(GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC),
+                                             fc::seconds(GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC)))
         {
         case handshaking_connection_verdict::keep:
           continue;
+        case handshaking_connection_verdict::no_key:
+          dlog("closing the inbound connection from ${peer}, which sent no key within ${timeout} seconds",
+               ("peer", handshaking_peer->get_remote_endpoint())("timeout", GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC));
+          handshaking_peer->connection_closed_error = fc::exception(FC_LOG_MESSAGE(warn, "Terminating connection that sent no key within ${timeout} seconds",
+                                                                                   ("timeout", GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC)));
+          break;
         case handshaking_connection_verdict::past_deadline:
           wlog("Forcibly disconnecting from peer ${peer}, still handshaking ${deadline} seconds after the connection started. "
                "Negotiating status: ${status}, bytes sent: ${sent}, bytes received: ${received}",
@@ -2760,44 +2774,79 @@ namespace graphene { namespace net {
                                       [this](const peer_connection_ptr& peer) { return holds_connection_slot(*peer); }));
     }
 
-    // Why an inbound connection from @p address is closed as soon as it is accepted, or null when it is taken on:
-    // the handshaking connections that hold no slot are bounded node-wide and per host, so one host can't hold
-    // them all (nor the memory they take) without making handshake progress
-    const char* node_impl::get_inbound_connection_refusal(const fc::ip::address& address)
+    // Why an inbound connection from @p address is closed as soon as it is accepted, or null when it is taken on, and
+    // then @p to_close is the held connection to close for it, if one is.  The inbound connections that hold no slot,
+    // those handshaking and those closing until their socket is, are bounded per host and node-wide, so one host can't
+    // hold them all (nor the memory they take) without making handshake progress; past the node-wide bound one that
+    // sent no hello gives way (select_handshaking_connection_to_close()).  Exempt addresses are neither bounded nor
+    // counted.
+    const char* node_impl::get_inbound_connection_refusal(const fc::ip::address& address, peer_connection_ptr& to_close)
     {
       VERIFY_CORRECT_THREAD();
-      std::vector<fc::ip::address> handshaking_addresses;
-      for (const peer_connection_ptr& peer : _handshaking_connections)
-        if (!holds_connection_slot(*peer) && peer->get_remote_endpoint())
-          handshaking_addresses.push_back(peer->get_remote_endpoint()->get_address());
-      if (handshaking_addresses.size() >= GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
-        return "too many inbound connections are handshaking";
-      if (_node_configuration.maximum_connections_per_host == 0 || is_in_any_subnet(address, _host_limit_exempt_subnets))
+      if (is_in_any_subnet(address, _host_limit_exempt_subnets))
         return nullptr;
-      // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
-      // let past it there (accept_hello_over_host_limit())
-      const bool host_at_hard_limit =
-        exceeds_connections_per_host(address, get_connection_addresses(true), _node_configuration.maximum_connections_per_host);
-      if (exceeds_connections_per_host(address, handshaking_addresses,
-                                       host_at_hard_limit ? 1 : GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
-        return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
-                                  : "too many connections from its host are handshaking";
+      std::vector<peer_connection_ptr> held_peers;
+      std::vector<handshaking_inbound_connection> held;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_handshaking_connections, &_closing_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+          if (peer->direction != peer_connection_direction::inbound || holds_connection_slot(*peer) || !remote_endpoint ||
+              is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
+            continue;
+          held_peers.push_back(peer);
+          held.push_back({remote_endpoint->get_address(), peer->connection_initiation_time, peer->hello_received});
+        }
+      if (_node_configuration.maximum_connections_per_host != 0)
+      {
+        std::vector<fc::ip::address> held_addresses;
+        for (const handshaking_inbound_connection& connection : held)
+          held_addresses.push_back(connection.address);
+        // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
+        // let past it there (accept_hello_over_host_limit())
+        const bool host_at_hard_limit =
+          exceeds_connections_per_host(address, get_connection_addresses(true), _node_configuration.maximum_connections_per_host);
+        if (exceeds_connections_per_host(address, held_addresses,
+                                         host_at_hard_limit ? 1 : GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
+          return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
+                                    : "too many connections from its host are handshaking";
+      }
+      if (held.size() < GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
+        return nullptr;
+      const fc::optional<size_t> selected = select_handshaking_connection_to_close(held);
+      if (!selected)
+        return "too many inbound connections are handshaking, and all of them sent their hello";
+      to_close = held_peers[*selected];
       return nullptr;
     }
 
-    void node_impl::warn_of_refused_inbound_connections()
+    void node_impl::close_handshaking_connection_for_new_one(const peer_connection_ptr& peer)
     {
       VERIFY_CORRECT_THREAD();
-      ++_refused_inbound_connections_since_warning;
+      dlog("closing the inbound connection from ${peer}, which sent no hello, to take on a new one",
+           ("peer", peer->get_remote_endpoint()));
+      peer->connection_closed_error = fc::exception(FC_LOG_MESSAGE(info, "Closed to take on a new inbound connection before sending a hello"));
+      peer->connection_closed_by_failure = false;
+      move_peer_to_terminating_list(peer);
+      peer->close_connection();
+      hand_back_requests_of_closing_peer(peer.get());
+    }
+
+    void node_impl::warn_of_inbound_connections_closed_at_accept()
+    {
+      VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
       if (_last_refused_inbound_connection_warning_time != fc::time_point() &&
           now - _last_refused_inbound_connection_warning_time < fc::seconds(GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC))
         return;
-      wlog("closed ${count} inbound connection(s) at accept since the last warning: at most ${limit} inbound connections, "
-           "${per_host} from one host, may be handshaking at once (see the debug log for each)",
-           ("count", _refused_inbound_connections_since_warning)("limit", GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
+      wlog("since the last warning, closed ${count} inbound connection(s) at accept and ${replaced} handshaking one(s) that "
+           "had sent no hello to take on new ones: at most ${limit} inbound connections, ${per_host} from one host, may be "
+           "handshaking at once (see the debug log for each)",
+           ("count", _refused_inbound_connections_since_warning)("replaced", _replaced_handshaking_connections_since_warning)
+           ("limit", GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
            ("per_host", GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST));
       _refused_inbound_connections_since_warning = 0;
+      _replaced_handshaking_connections_since_warning = 0;
       _last_refused_inbound_connection_warning_time = now;
     }
 
@@ -3160,6 +3209,7 @@ namespace graphene { namespace net {
       // New IPv6-aware message types (5018-5022)
       case core_message_type_enum::hello_message_type:
         originating_peer->peer_supports_ipv6 = true;
+        originating_peer->hello_received = true;
         if (refuse_hello_before_decoding(originating_peer, received_message))
           break;
         on_hello_message(originating_peer, received_message.as<hello_message>());
@@ -3184,6 +3234,7 @@ namespace graphene { namespace net {
       {
         if (originating_peer->peer_supports_ipv6)
           break; // already processed new hello_message (5018)
+        originating_peer->hello_received = true;
         if (refuse_hello_before_decoding(originating_peer, received_message))
           break;
         auto legacy_msg = received_message.as<legacy_hello_message>();
@@ -7704,8 +7755,11 @@ namespace graphene { namespace net {
       return new_peer;
     }
 
+    static_assert(GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS > 10, "fc::usleep() of 10 ms or less only yields");
+
     void node_impl::accept_loop()
     {
+      accept_failure_log failures;
       while ( !_accept_loop_complete.canceled() )
       {
         peer_connection_ptr new_peer(create_peer_connection());
@@ -7713,17 +7767,44 @@ namespace graphene { namespace net {
         try
         {
           _tcp_server.accept( new_peer->get_socket() );
+        }
+        catch (const fc::canceled_exception&)
+        {
+          throw;
+        }
+        catch (const fc::exception& e)
+        {
+          if (node_is_shutting_down())
+            return;
+          // a failure that persists (out of file descriptors) would otherwise have the loop retry at once, forever
+          if (const uint32_t count = record_accept_failure(failures, fc::time_point::now(), fc::seconds(GRAPHENE_NET_ACCEPT_FAILURE_LOG_INTERVAL_SEC)))
+            wlog("accepting an inbound connection failed ${count} time(s) since the last warning, retrying in ${pause} ms each time: ${e}",
+                 ("count", count)("pause", GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS)("e", e.to_string()));
+          fc::usleep( fc::milliseconds(GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS) );
+          continue;
+        }
+
+        try
+        {
           if (node_is_shutting_down())
             return;
           const fc::ip::endpoint remote_endpoint = new_peer->get_socket().remote_endpoint();
-          if (const char* refusal = get_inbound_connection_refusal(remote_endpoint.get_address()))
+          peer_connection_ptr to_close;
+          if (const char* refusal = get_inbound_connection_refusal(remote_endpoint.get_address(), to_close))
           {
             dlog("closing inbound connection from ${remote_endpoint} at accept: ${refusal}", (remote_endpoint)(refusal));
-            warn_of_refused_inbound_connections();
+            ++_refused_inbound_connections_since_warning;
+            warn_of_inbound_connections_closed_at_accept();
             new_peer->get_socket().close();
           }
           else
           {
+            if (to_close)
+            {
+              close_handshaking_connection_for_new_one(to_close);
+              ++_replaced_handshaking_connections_since_warning;
+              warn_of_inbound_connections_closed_at_accept();
+            }
             new_peer->get_socket().set_receive_buffer_size(MAX_MESSAGE_SIZE);
             new_peer->get_socket().set_send_buffer_size(MAX_MESSAGE_SIZE);
             idump((new_peer->get_socket().get_no_delay()));
@@ -7745,9 +7826,6 @@ namespace graphene { namespace net {
               accept_connection_task(new_peer);
             }, "accept_connection_task" );
           }
-
-          // limit the rate at which we accept connections to mitigate DOS attacks
-          fc::usleep( fc::milliseconds(10) );
         } FC_CAPTURE_AND_LOG( () )
       }
     } // accept_loop()
@@ -10667,15 +10745,75 @@ namespace graphene { namespace net {
   }
 
   handshaking_connection_verdict judge_handshaking_connection(const handshaking_connection_state& connection, fc::time_point now,
-                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline)
+                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline,
+                                                             fc::microseconds key_exchange_timeout)
   {
     if (connection.initiated < now - deadline)
       return handshaking_connection_verdict::past_deadline;
+    if (connection.awaiting_key && connection.initiated < now - key_exchange_timeout)
+      return handshaking_connection_verdict::no_key;
     const fc::time_point inactive_before = now - inactivity_timeout;
     if (connection.initiated < inactive_before && connection.last_message_received < inactive_before &&
         connection.last_message_sent < inactive_before)
       return handshaking_connection_verdict::inactive;
     return handshaking_connection_verdict::keep;
+  }
+
+  fc::ip::address connection_network_group_of(const fc::ip::address& address)
+  {
+    if (address.is_ipv4() || address.is_ipv4_mapped_ipv6())
+    {
+      const uint32_t ipv4 = address.is_ipv4() ? uint32_t(address) : uint32_t(address.to_ipv4_address());
+      return fc::ip::address(ipv4 & 0xFFFF0000u);
+    }
+    std::array<uint8_t, 16> prefix;
+    std::copy(address.get_ipv6().addr.begin(), address.get_ipv6().addr.end(), prefix.begin());
+    std::fill(prefix.begin() + 4, prefix.end(), uint8_t(0));
+    return fc::ip::address(fc::ip::ipv6_address(prefix));
+  }
+
+  fc::optional<size_t> select_handshaking_connection_to_close(const std::vector<handshaking_inbound_connection>& connections)
+  {
+    struct group_candidates
+    {
+      size_t count = 0;
+      size_t oldest = 0; ///< index in connections
+    };
+    std::map<fc::ip::address, group_candidates> groups;
+    for (size_t i = 0; i < connections.size(); ++i)
+    {
+      if (connections[i].hello_received)
+        continue;
+      group_candidates& group = groups[connection_network_group_of(connections[i].address)];
+      if (group.count == 0 || connections[i].initiated < connections[group.oldest].initiated)
+        group.oldest = i;
+      ++group.count;
+    }
+    fc::optional<size_t> selected;
+    size_t most = 0;
+    for (const auto& group : groups)
+    {
+      const size_t oldest = group.second.oldest;
+      if (group.second.count > most ||
+          (group.second.count == most && (connections[oldest].initiated < connections[*selected].initiated ||
+                                          (connections[oldest].initiated == connections[*selected].initiated && oldest < *selected))))
+      {
+        selected = oldest;
+        most = group.second.count;
+      }
+    }
+    return selected;
+  }
+
+  uint32_t record_accept_failure(accept_failure_log& log, fc::time_point now, fc::microseconds interval)
+  {
+    ++log.unlogged_failures;
+    if (log.last_logged != fc::time_point() && now - log.last_logged < interval)
+      return 0;
+    const uint32_t failures = log.unlogged_failures;
+    log.unlogged_failures = 0;
+    log.last_logged = now;
+    return failures;
   }
 
   namespace

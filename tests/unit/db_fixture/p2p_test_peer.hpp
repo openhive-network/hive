@@ -842,11 +842,16 @@ public:
     } ).wait();
   }
 
-  /// Connects and does the key exchange, after which writes are encrypted
-  void connect_secure( const fc::ip::endpoint& node_endpoint )
+  /**
+   * Connects and does the key exchange, after which writes are encrypted. Another loopback @p local_address
+   * (127.0.0.2, ...) stands in for another host.
+   */
+  void connect_secure( const fc::ip::endpoint& node_endpoint, const std::string& local_address = "" )
   {
     _thread.async( [&]()
     {
+      if( !local_address.empty() )
+        _socket.bind( fc::ip::endpoint( fc::ip::address( local_address ), 0 ) );
       _socket.connect_to( node_endpoint );
       start_reading( true );
     } ).wait();

@@ -121,24 +121,44 @@
  */
 #define GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC                  15
 /**
- * How many inbound connections whose hello we haven't accepted the node holds at once; one accepted past it is
- * closed at once.  Such connections hold no connection slot (they don't count toward the desired or maximum number
- * of connections), so peers that never send a hello can't keep the node from dialing or from accepting hellos.
+ * An inbound connection whose key exchange hasn't completed this many seconds after it was accepted is closed: a peer
+ * sends its key as soon as it is connected, so this needn't wait for the inactivity timeout above.  The check runs
+ * once a second, so such a connection is closed 1 to 2 s after it was accepted.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC                1
+/**
+ * How many inbound connections whose hello we haven't accepted the node holds at once, counting those it is closing
+ * until their socket is closed; an address exempt from the per-host limit (node_configuration::
+ * host_limit_exempt_subnets) is neither counted nor limited.  Such connections hold no connection slot (they don't
+ * count toward the desired or maximum number of connections), so peers that never send a hello can't keep the node
+ * from dialing or from accepting hellos.  A connection accepted past the limit closes the oldest held one that has
+ * sent no hello, from the network group (connection_network_group_of()) most of those come from; one is refused only
+ * when every held one has sent its hello (select_handshaking_connection_to_close()).
  * Basis: unvalidated.
  */
 #define GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS 32
 /**
  * How many of those may come from one host (connection_host_of()) at once, unless its address is exempt from the
- * per-host limit or the limit is 0.  A host that already holds as many connections whose hello we accepted as a
- * hard per-host limit allows (node_configuration::relax_per_host_limit false) may have one, to be told so in the
- * rejection of its hello.
+ * per-host limit or the limit is 0; one past it is closed at accept, before the node-wide limit closes anything for
+ * it.  A host that already holds as many connections whose hello we accepted as a hard per-host limit allows
+ * (node_configuration::relax_per_host_limit false) may have one, to be told so in the rejection of its hello.
  * Basis: unvalidated.
  */
 #define GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST 2
 /**
- * How often, at most, a node closing inbound connections at accept (see above) warns that it does, with their count
+ * How often, at most, a node closing inbound connections at accept, or handshaking ones to take on new ones (see above),
+ * warns that it does, with their count
  */
 #define GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC  60
+/**
+ * How long the accept loop waits after accepting a connection failed (out of file descriptors, say) before it tries
+ * again, so that a failure that persists doesn't keep the node's thread busy
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS                 100
+/// How often, at most, the accept loop logs that accepting failed, with how many times it did since it last logged
+#define GRAPHENE_NET_ACCEPT_FAILURE_LOG_INTERVAL_SEC         60
 /**
  * Until we accept a peer's hello, a message it announces as larger than this ends the connection before anything is
  * allocated for it.  The messages allowed before a hello are small; an address message is the largest, about 70 bytes
