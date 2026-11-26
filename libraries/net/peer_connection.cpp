@@ -50,6 +50,12 @@
 
 namespace graphene { namespace net
   {
+    // a transaction is at most the voted maximum_block_size - 256 bytes, and no witness vote exceeds HIVE_MAX_BLOCK_SIZE:
+    // the largest one a peer may ask for fits in one message and may wait for room in its send queue
+    static_assert(HIVE_MAX_BLOCK_SIZE - 256 <= MAX_MESSAGE_SIZE, "the largest transaction must fit in a message");
+    static_assert(HIVE_MAX_BLOCK_SIZE - 256 <= GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER,
+                  "the largest transaction must be able to wait for room in the send queue");
+
     namespace
     {
       /// whether @p m, an item_ids_inventory_message or a fetch_items_message, lists items of @p item_type
@@ -87,10 +93,11 @@ namespace graphene { namespace net
         return m.msg_type == item_ids_inventory_message_type && lists_items_of_type(m, block_message_type);
       }
 
-      /// the size in the send queue of an item_ids_inventory_message listing @p count items
+      /// the size in the send queue of an item_ids_inventory_message listing @p count items, its overhead included
       size_t inventory_size_in_queue(size_t count)
       {
-        return sizeof(uint32_t) + fc::raw::pack_size(fc::unsigned_int(static_cast<uint32_t>(count))) + count * sizeof(item_hash_t);
+        return GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + sizeof(uint32_t) +
+               fc::raw::pack_size(fc::unsigned_int(static_cast<uint32_t>(count))) + count * sizeof(item_hash_t);
       }
 
       /// how many items, up to @p at_most, an item_ids_inventory_message may list to take no more than @p room in the send queue
@@ -212,7 +219,18 @@ namespace graphene { namespace net
 
     size_t peer_connection::virtual_queued_block_message::get_size_in_queue()
     {
-      return sizeof(*this);
+      // the object itself is the queue's per-message overhead
+      return sizeof(requested_item);
+    }
+
+    size_t peer_connection::counted_size_in_queue(queued_message& queued)
+    {
+      // a queued message's own object, a heap block header and its slot in the queue
+      constexpr size_t outside_the_object = sizeof(std::unique_ptr<queued_message>) + 2 * sizeof(void*);
+      static_assert(sizeof(real_queued_message) + outside_the_object <= GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, "the overhead must cover a queued message");
+      static_assert(sizeof(queued_transaction_message) + outside_the_object <= GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, "the overhead must cover a queued message");
+      static_assert(sizeof(virtual_queued_block_message) + outside_the_object <= GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, "the overhead must cover a queued message");
+      return GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + queued.get_size_in_queue();
     }
 
     peer_connection::peer_connection(peer_connection_delegate* delegate) :
@@ -440,6 +458,9 @@ namespace graphene { namespace net
         queue_deferred_transaction_replies();
         queue_deferred_transaction_inventory();
         wait_for_transaction_batch_to_grow();
+        // the loop runs while anything is queued, but the body takes nothing from an empty queue however it got here
+        if (_queued_messages.empty())
+          continue;
 
         // start the lookups (and the worker-thread compression) of the next few queued blocks before their turn;
         // only this task removes messages from the queue, so the ones prepared here are still queued or in the batch
@@ -456,7 +477,7 @@ namespace graphene { namespace net
         BOOST_SCOPE_EXIT(this_, &batch) {
           for (const std::unique_ptr<queued_message>& popped_message : batch)
           {
-            this_->_total_queued_messages_size -= popped_message->get_size_in_queue();
+            this_->_total_queued_messages_size -= counted_size_in_queue(*popped_message);
             if (popped_message->outside_queue_limit)
               this_->_queued_outside_limit_size = 0;
           }
@@ -581,7 +602,7 @@ namespace graphene { namespace net
 
     void peer_connection::wait_for_transaction_batch_to_grow()
     {
-      if (_send_flush_delay.count() <= 0 || send_flush_wait_is_over())
+      if (_queued_messages.empty() || _send_flush_delay.count() <= 0 || send_flush_wait_is_over())
         return;
       const fc::time_point flush_deadline = _queued_messages.front()->enqueue_time + _send_flush_delay;
       if (flush_deadline <= fc::time_point::now())
@@ -601,14 +622,14 @@ namespace graphene { namespace net
       }
     }
 
-    void peer_connection::send_queueable_message(std::unique_ptr<queued_message>&& message_to_send)
+    bool peer_connection::send_queueable_message(std::unique_ptr<queued_message>&& message_to_send)
     {
       VERIFY_CORRECT_THREAD();
       // once the queue has reached its limit the connection is closed, so nothing queued after that would ever
       // be sent: it isn't queued at all, however much the peer's last request asked for
       if (_send_queue_limit_exceeded)
-        return;
-      const size_t message_size = message_to_send->get_size_in_queue();
+        return false;
+      const size_t message_size = counted_size_in_queue(*message_to_send);
       // a transaction may be as large as the head block allows (maximum_block_size - 256), which may be more than the
       // limit, so one message at a time is queued outside it, whatever its size and whatever is queued with it: one
       // larger than the limit, or one its queuer asks that place for.  The rest of the queue is held to the limit
@@ -633,7 +654,7 @@ namespace graphene { namespace net
         {
           elog("Caught error while closing connection: ${exception}", ("exception", e));
         }
-        return;
+        return false;
       }
       if (_queued_messages.empty() && !_write_in_progress)
         _send_pending_since = fc::time_point::now();
@@ -669,6 +690,7 @@ namespace graphene { namespace net
       }
       //else
       //  dlog("peer_connection::send_message() doesn't need to fire up send_queued_message_task, it's already running");
+      return true;
     }
 
     void peer_connection::send_message(const message& message_to_send, size_t message_send_time_field_offset)
@@ -770,16 +792,18 @@ namespace graphene { namespace net
       while (!_deferred_transaction_replies.empty() && !_send_queue_limit_exceeded)
       {
         const size_t reply_size = _deferred_transaction_replies.front()->get_transaction_size();
-        const bool larger_than_budget = reply_size > GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES;
+        const size_t reply_size_in_queue = GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + reply_size;
+        const bool larger_than_budget = reply_size_in_queue > GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES;
         if (larger_than_budget ? _queued_outside_limit_size != 0
-                               : _total_queued_messages_size - _queued_outside_limit_size + reply_size >
+                               : _total_queued_messages_size - _queued_outside_limit_size + reply_size_in_queue >
                                    GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES)
           break;
         std::unique_ptr<queued_message> reply = std::make_unique<queued_transaction_message>(_deferred_transaction_replies.front());
         _deferred_transaction_replies.pop_front();
         _deferred_transaction_reply_bytes -= reply_size;
         reply->outside_queue_limit = larger_than_budget;
-        send_queueable_message(std::move(reply));
+        if (!send_queueable_message(std::move(reply)))
+          break;
         queued_any = true;
       }
       return queued_any;
@@ -821,7 +845,8 @@ namespace graphene { namespace net
           continue;
         std::unique_ptr<queued_message> inventory(new real_queued_message(message(item_ids_inventory_message(trx_message_type, ids))));
         inventory->may_wait_for_batch = true;
-        send_queueable_message(std::move(inventory));
+        if (!send_queueable_message(std::move(inventory)))
+          break;
         queued_any = true;
       }
       // the count left from the last burst that dropped some is logged once the ones that waited are on their way

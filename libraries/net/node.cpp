@@ -3747,6 +3747,15 @@ namespace graphene { namespace net {
     void node_impl::on_connection_accepted_message(peer_connection* originating_peer, const connection_accepted_message& connection_accepted_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      // only the answer to our hello: none is waiting for one before we sent it, nor once it was accepted or rejected
+      if (originating_peer->our_state != peer_connection::our_connection_state::just_connected ||
+          originating_peer->negotiation_status != peer_connection::connection_negotiation_status::hello_sent)
+      {
+        dlog("ignoring a connection_accepted from ${peer} that answers no hello of ours (our state ${our_state}, negotiation ${status})",
+             ("peer", originating_peer->get_remote_endpoint())("our_state", originating_peer->our_state)
+             ("status", originating_peer->negotiation_status));
+        return;
+      }
       dlog("Received a connection_accepted in response to my \"hello\" from ${peer}", ("peer", originating_peer->get_remote_endpoint()));
       originating_peer->negotiation_status = peer_connection::connection_negotiation_status::peer_connection_accepted;
       originating_peer->our_state = peer_connection::our_connection_state::connection_accepted;
@@ -4691,6 +4700,7 @@ namespace graphene { namespace net {
               originating_peer->send_message(item_not_available_message(item));
           }
         // a peer that asks for more than it reads gets this answer to every request, so the warning is per interval
+        originating_peer->transaction_replies_refused += refused;
         if (refused > 0)
         {
           originating_peer->not_available_answers_since_warning += refused;
@@ -8778,6 +8788,7 @@ namespace graphene { namespace net {
         peer_details["withholding_strikes"] = peer->unavailable_item_strikes.count(fc::time_point::now());
         peer_details["block_fetching_deprioritized"] = peer->is_block_fetching_deprioritized();
         peer_details["transaction_replies_backlogged"] = peer->transaction_replies_backlogged;
+        peer_details["transaction_replies_refused"] = peer->transaction_replies_refused;
         peer_details["transaction_fetching_demoted"] = peer->transaction_fetching_inhibited_until > fc::time_point::now();
 
         this_peer_status.info = peer_details;
