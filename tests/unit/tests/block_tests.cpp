@@ -88,6 +88,8 @@
 
 #include <fc/bitutil.hpp>
 #include <fc/crypto/digest.hpp>
+#include <fc/log/appender.hpp>
+#include <fc/log/log_message.hpp>
 #include <fc/scoped_exit.hpp>
 
 #include <atomic>
@@ -2200,6 +2202,128 @@ BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
           BOOST_CHECK( other_db.head_block_id() == longer.back()->get_block_id() );
         }
       }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Of two heads of equal height that both make a block irreversible, one checked and one unchecked, the head to switch
+/// to is the checked one, whichever of them comes first by block id.
+BOOST_FIXTURE_TEST_CASE( checked_head_preferred_to_unchecked_head_of_equal_height, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const witness_schedule_object& wso = db->get_witness_schedule_object();
+    // eight of them vote, a ninth produces the checked head without its block counting
+    BOOST_REQUIRE_GE( wso.num_scheduled_witnesses, 9u );
+    std::vector< const witness_object* > scheduled_witnesses;
+    for( uint32_t i = 0; i < 8; ++i )
+      scheduled_witnesses.push_back( &db->get_witness( wso.current_shuffled_witnesses[ i ] ) );
+    const account_name_type head_producer = wso.current_shuffled_witnesses[ 8 ];
+    const unsigned witnesses_required = 8;
+    // two of the eight approve the block, the branch on it makes it eight
+    const auto root = signed_block_on( block_id_type(), HIVE_INIT_MINER_NAME, fc::time_point_sec( 3 ), init_account_priv_key );
+    const auto voted = signed_block_on( root->get_block_id(), "nobody", fc::time_point_sec( 6 ), init_account_priv_key );
+    const std::map< account_name_type, block_id_type > fast_confirmations = {
+      { scheduled_witnesses[ 6 ]->owner, voted->get_block_id() }, { scheduled_witnesses[ 7 ]->owner, voted->get_block_id() } };
+    std::vector< std::shared_ptr< full_block_type > > branch = { root, voted };
+    for( uint32_t i = 0; i < 6; ++i )
+      branch.push_back( signed_block_on( branch.back()->get_block_id(), scheduled_witnesses[ i ]->owner,
+                                         fc::time_point_sec( 9 + 3 * i ), init_account_priv_key ) );
+    const fc::time_point_sec head_time( 27 );
+    const auto checked_head = signed_block_on( branch.back()->get_block_id(), head_producer, head_time, init_account_priv_key );
+
+    auto block_storage = block_storage_i::create_storage( LEGACY_SINGLE_FILE_BLOCK_LOG, theApp, *thread_pool );
+    for( const bool unchecked_first : { true, false } )
+      BOOST_TEST_CONTEXT( ( unchecked_first ? "the unchecked head first by id" : "the checked head first by id" ) )
+      {
+        std::shared_ptr< full_block_type > unchecked_head;
+        do
+          unchecked_head = signed_block_on( branch.back()->get_block_id(), "nobody", head_time, fc::ecc::private_key::generate() );
+        while( ( unchecked_head->get_block_id() < checked_head->get_block_id() ) != unchecked_first );
+
+        sync_block_writer writer( *block_storage, *db, theApp );
+        std::vector< std::shared_ptr< full_block_type > > blocks = branch;
+        blocks.push_back( checked_head );
+        blocks.push_back( unchecked_head );
+        for( const auto& block : blocks )
+        {
+          // a state head above every block keeps them all in the fork database without applying any
+          existing_block_flow_control block_ctrl( block );
+          writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), block_id_type(),
+                             database::skip_merkle_check, nullptr, nullptr );
+          BOOST_REQUIRE( block_ctrl.ignored() );
+        }
+        BOOST_REQUIRE( !writer.is_unchecked_block( checked_head->get_block_id() ) );
+        BOOST_REQUIRE( writer.is_unchecked_block( unchecked_head->get_block_id() ) );
+
+        const auto result = writer.find_new_last_irreversible_block( scheduled_witnesses, fast_confirmations, witnesses_required, 1 );
+        BOOST_REQUIRE( result );
+        BOOST_CHECK_EQUAL( result->new_last_irreversible_block_num, 2u );
+        BOOST_REQUIRE( result->new_head_block );
+        BOOST_CHECK( result->new_head_block->get_block_id() == checked_head->get_block_id() );
+      }
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// Any number of blocks may come at one height, so the block number collision and the refused block are logged once
+/// per height: blocks of the head's height on its parent make one collision line, blocks on the head whose producer
+/// signature doesn't match make one refused-block line. At the next height, one more of each.
+BOOST_FIXTURE_TEST_CASE( fork_block_logs_written_once_per_height, clean_database_fixture )
+{
+  try {
+    struct line_counter : public fc::appender
+    {
+      virtual void log( const fc::log_message& m ) override
+      {
+        const std::string& format = m.get_format();
+        if( format.rfind( "Encountered block num collision", 0 ) == 0 )
+          ++collisions;
+        else if( format.rfind( "Not applying block", 0 ) == 0 )
+          ++refused;
+      }
+      std::atomic< uint32_t > collisions = 0;
+      std::atomic< uint32_t > refused = 0;
+    };
+
+    generate_blocks( 3 );
+    hive::plugins::chain::chain_plugin& chain = get_chain_plugin();
+    BOOST_REQUIRE( fc::logger::get( DEFAULT_LOGGER ).is_enabled( fc::log_level::info ) );
+    auto counter = fc::shared_ptr< line_counter >( new line_counter() );
+    autoscope remove_counter( [&]() { fc::logger::get( DEFAULT_LOGGER ).remove_appender( counter ); } );
+    fc::logger::get( DEFAULT_LOGGER ).add_appender( counter );
+
+    const uint32_t blocks_per_height = 5;
+    for( uint32_t height = 1; height <= 2; ++height )
+    {
+      const auto head = get_block_reader().head_block();
+      const block_header& head_header = head->get_block_header();
+      const std::string scheduled = db->get_witness_schedule_object().current_shuffled_witnesses[ 0 ];
+      for( uint32_t i = 1; i <= blocks_per_height; ++i )
+      {
+        const auto sibling = signed_block_on( head_header.previous, scheduled, head_header.timestamp + i, init_account_priv_key );
+        existing_block_flow_control block_ctrl( sibling );
+        chain.push_block( block_ctrl );
+        BOOST_REQUIRE( block_ctrl.ignored() );
+        BOOST_REQUIRE( get_block_reader().is_known_block( sibling->get_block_id() ) );
+      }
+      BOOST_CHECK_EQUAL( counter->collisions.load(), height );
+
+      for( uint32_t i = 0; i < blocks_per_height; ++i )
+      {
+        const auto mismatched = signed_block_on( head->get_block_id(), scheduled, head_header.timestamp + HIVE_BLOCK_INTERVAL,
+                                                 fc::ecc::private_key::generate() );
+        p2p_block_flow_control block_ctrl( mismatched, database::skip_nothing );
+        chain.push_block( block_ctrl );
+        BOOST_REQUIRE( block_ctrl.refused() );
+      }
+      BOOST_CHECK_EQUAL( counter->refused.load(), height );
+
+      generate_block();
+      BOOST_REQUIRE( db->head_block_id() != head->get_block_id() );
+    }
   }
   FC_LOG_AND_RETHROW()
 }
