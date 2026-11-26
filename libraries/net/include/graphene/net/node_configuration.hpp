@@ -63,7 +63,7 @@ struct node_configuration
    uint32_t peer_inactivity_timeout = GRAPHENE_NET_PEER_HANDSHAKE_INACTIVITY_TIMEOUT;
    /**
     * peer expansion, N seconds (default 90; 0 = never):
-    * 1. When it starts: our head is behind (older than GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) and no peer has
+    * 1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has
     *    delivered us a block that we push for N s.
     * 2. The trial: every current peer is kept, and the node dials up to GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS
     *    extra peers, preferring new hosts.  They get N s to deliver a block.

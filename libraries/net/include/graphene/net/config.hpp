@@ -796,7 +796,7 @@
 #define GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC                       60
 
 // stall rule 3, peer expansion: default node_configuration::peer_expansion_timeout, N seconds:
-//   1. When it starts: our head is behind (older than GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) and no peer has
+//   1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has
 //      delivered us a block that we pushed for N s.
 //   2. The trial: every current peer is kept, and the node dials up to GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS
 //      extra peers, preferring hosts it holds no connection to.  They get N s to deliver a block.  A peer that dials
@@ -825,18 +825,18 @@
 // a peer expansion starts only while our head block is older than this, and silent-peer replacement runs only
 // while it is not (the gap at which the chain plugin leaves live sync): a node in sync gets its blocks, and most
 // of its peers never deliver or advertise one first, so their silence says nothing about them
-#define GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC                    60
+#define GRAPHENE_NET_HEAD_BEHIND_SEC                               60
 
 // silent-peer replacement leaves at least this many active connections, idle or not, and at least half of
 // node_configuration::desired_number_of_connections
-#define GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST                      2
+#define GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST                    2
 
 // stall rule 4, silent-peer replacement: default node_configuration::silent_peer_disconnect_timeout: while our head is
 // not behind (the opposite of peer expansion's condition), a peer that for this long relayed us no block and no block
 // or transaction inventory, and asked us for no block ids and no items, is disconnected if the connect loop dials a
 // candidate in its place (we hold no more connections than desired), and may not take a slot again for as long.  Silence
 // counts from when our head became current at the earliest.  A peer syncing from us or downstream of us only asks, so
-// asking counts; keepalives and addresses don't.  It leaves GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST peers, or half the
+// asking counts; keepalives and addresses don't.  It leaves GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST peers, or half the
 // desired ones, and never replaces a peer the operator configured.
 // 0 disables it.
 // Basis: unvalidated.

@@ -5451,7 +5451,7 @@ namespace graphene { namespace net {
         return;
       refresh_cached_chain_state();
       const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
-      const bool head_behind = head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC);
+      const bool head_behind = head_block_time < now - fc::seconds(GRAPHENE_NET_HEAD_BEHIND_SEC);
       const bool chain_held = get_number_of_handle_message_calls_in_progress() != 0 &&
                               now - _last_head_advance_time >= fc::seconds(_recent_block_interval_in_seconds);
       if (!head_behind || chain_held)
@@ -5533,14 +5533,14 @@ namespace graphene { namespace net {
              "expansion is ${timeout}s away at the soonest", (timeout));
       else
       {
-        idle_peer_sweep sweep;
+        silent_peer_sweep sweep;
         sweep.now = now;
         sweep.window = now - _peer_expansion_starved_since;
-        sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
-        std::vector<idle_peer_candidate> candidates;
+        sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
+        std::vector<silent_peer_candidate> candidates;
         for (const peer_connection_ptr& peer : _active_connections)
         {
-          idle_peer_candidate candidate;
+          silent_peer_candidate candidate;
           // a peer that never delivered a block is idle however recently it connected
           candidate.last_useful_data_time = peer->delivered_block ? peer->last_useful_data_time : fc::time_point();
           if (replacing)
@@ -5552,7 +5552,7 @@ namespace graphene { namespace net {
           peers.push_back(peer);
           candidates.push_back(candidate);
         }
-        selected = select_idle_peers_to_disconnect(candidates, sweep);
+        selected = select_silent_peers_to_disconnect(candidates, sweep);
         if (replacing && selected.size() > dialed_peers_delivered)
           selected.resize(dialed_peers_delivered);
         if (replacing)
@@ -5685,7 +5685,7 @@ namespace graphene { namespace net {
     // that only asks keeps its slot; this only clears peers that exchange nothing.  Silence counts only since our head
     // became current: while the chain is halted no peer has anything to relay.  A peer is only replaced when the
     // connect loop will dial a candidate in its place: while we hold no more connections than desired, and only as
-    // many as there are candidates to dial.  At least GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST or half the desired
+    // many as there are candidates to dial.  At least GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST or half the desired
     // connections are kept, and a peer the operator configured is never replaced
     std::vector<peer_connection_ptr> node_impl::find_silent_peers_to_replace()
     {
@@ -5696,7 +5696,7 @@ namespace graphene { namespace net {
       const fc::time_point now = fc::time_point::now();
       refresh_cached_chain_state();
       const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
-      if (head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC))
+      if (head_block_time < now - fc::seconds(GRAPHENE_NET_HEAD_BEHIND_SEC))
       {
         _head_current_since = fc::time_point();
         return silent_peers;
@@ -5707,21 +5707,21 @@ namespace graphene { namespace net {
       if (_active_connections.empty() || get_number_of_connections_holding_slots() > get_desired_number_of_connections())
         return silent_peers;
 
-      idle_peer_sweep sweep;
+      silent_peer_sweep sweep;
       sweep.now = now;
       sweep.window = fc::seconds(_node_configuration.silent_peer_disconnect_timeout);
-      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections / 2);
+      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections / 2);
       std::vector<peer_connection_ptr> peers;
-      std::vector<idle_peer_candidate> candidates;
+      std::vector<silent_peer_candidate> candidates;
       for (const peer_connection_ptr& peer : _active_connections)
       {
-        idle_peer_candidate candidate;
+        silent_peer_candidate candidate;
         candidate.last_useful_data_time = std::max(peer->last_item_exchange_time, _head_current_since);
         candidate.exempt = is_operator_configured_peer(peer.get());
         peers.push_back(peer);
         candidates.push_back(candidate);
       }
-      std::vector<size_t> selected = select_idle_peers_to_disconnect(candidates, sweep);
+      std::vector<size_t> selected = select_silent_peers_to_disconnect(candidates, sweep);
       if (selected.empty())
         return silent_peers;
 
@@ -10648,8 +10648,8 @@ namespace graphene { namespace net {
     return selected;
   }
 
-  std::vector<size_t> select_idle_peers_to_disconnect(const std::vector<idle_peer_candidate>& peers,
-                                                      const idle_peer_sweep& sweep)
+  std::vector<size_t> select_silent_peers_to_disconnect(const std::vector<silent_peer_candidate>& peers,
+                                                        const silent_peer_sweep& sweep)
   {
     std::vector<size_t> idle;
     if (sweep.window.count() <= 0)

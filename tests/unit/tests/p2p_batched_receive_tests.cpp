@@ -11,6 +11,7 @@
 #include <fc/thread/thread.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -381,60 +382,108 @@ BOOST_AUTO_TEST_CASE( connection_closed_during_the_yield_hands_out_no_further_me
 
 /// A peer whose messages are all buffered already can't keep the read loop from letting other tasks run for more
 /// than 256 messages, however many reads they take: the count of messages handled goes on across reads until the loop
-/// yields.
+/// yields, and every task waiting when it yields runs before the loop goes on, however many there are.
 BOOST_AUTO_TEST_CASE( buffered_messages_over_many_reads_still_yield_every_256 )
 {
   synchronous_reading_hooks hooks( 64 );
   raw_sender_pair pair;
   // a read the loop may be waiting in already takes the first message, the reads after it go through the hooks
   pair.receiver->get_socket().set_io_hooks( &hooks );
+
   std::vector<char> first;
   append_message( first, make_message( 4999, 0, 'f' ) );
-  pair.write( first.data(), first.size() );
-  pair.wait_until( [&]() { return pair.receiver_delegate.received.size() == 1; } );
-  BOOST_REQUIRE_EQUAL( pair.receiver_delegate.received.size(), 1u );
-
   std::vector<char> stream;
   const size_t count = 2000;
   for( size_t i = 0; i < count; ++i )
     append_message( stream, make_message( 5000 + i, i % 9, char( 'a' + i % 26 ) ) );
   BOOST_REQUIRE_LE( stream.size(), 64u * 1024u );
 
-  // a task that every handled message makes ready, so it runs whenever the loop lets others run, and records how
-  // many messages the loop had handled by then
-  bool stop = false;
-  std::vector<size_t> handled_when_others_ran;
-  fc::promise<void>::ptr wake;
-  bool woken = false;
-  const auto wake_other = [&]() {
-    if( wake && !woken )
+  // tasks that every handled message makes ready, so they run whenever the loop lets others run, and record how many
+  // messages the loop had handled by then; two, so that one of them running first leaves the other one waiting
+  struct waiting_task
+  {
+    std::vector<size_t> handled_when_ran;
+    fc::promise<void>::ptr wake;
+    bool woken = false;
+    fc::promise<void>::ptr started = fc::promise<void>::create( "batched_receive_test started" );
+    fc::future<void> done;
+
+    void wake_up()
     {
-      woken = true;
-      wake->set_value();
+      if( wake && !woken )
+      {
+        woken = true;
+        wake->set_value();
+      }
     }
   };
-  pair.receiver_delegate.after_message = wake_other;
-  fc::future<void> other = fc::async( [&]() {
-    while( !stop )
+  bool stop = false;
+  std::array<waiting_task, 2> waiting;
+  // the test waits on promises rather than polling: fc::usleep() of under 10 ms yields, and a yield changes the order
+  // in which the tasks run
+  fc::promise<void>::ptr first_received = fc::promise<void>::create( "batched_receive_test first" );
+  fc::promise<void>::ptr stream_written = fc::promise<void>::create( "batched_receive_test written" );
+  fc::promise<void>::ptr all_received = fc::promise<void>::create( "batched_receive_test received" );
+  const auto wait_for = []( const fc::promise<void>::ptr& promise ) {
+    try
     {
-      handled_when_others_ran.push_back( pair.receiver_delegate.received.size() );
-      woken = false;
-      wake = fc::promise<void>::create( "batched_receive_test wake" );
-      fc::future<void>( wake ).wait();
+      fc::future<void>( promise ).wait( fc::seconds( 30 ) );
     }
-  }, "batched_receive_test other task" );
+    catch( const fc::timeout_exception& )
+    {
+      // what didn't happen is checked below
+    }
+  };
+  pair.receiver_delegate.after_message = [&]() {
+    const size_t received = pair.receiver_delegate.received.size();
+    if( received == 1 )
+      first_received->set_value();
+    // the first message of the stream waits until all of it is written, so no read after it waits for bytes
+    if( received == 2 )
+      fc::future<void>( stream_written ).wait();
+    if( received == count + 1 )
+      all_received->set_value();
+    for( waiting_task& task : waiting )
+      task.wake_up();
+  };
+
+  pair.write( first.data(), first.size() );
+  wait_for( first_received );
+  BOOST_REQUIRE_EQUAL( pair.receiver_delegate.received.size(), 1u );
+  for( waiting_task& task : waiting )
+  {
+    task.done = fc::async( [&]() {
+      while( !stop )
+      {
+        task.handled_when_ran.push_back( pair.receiver_delegate.received.size() );
+        if( !task.started->ready() )
+          task.started->set_value();
+        task.woken = false;
+        task.wake = fc::promise<void>::create( "batched_receive_test wake" );
+        fc::future<void>( task.wake ).wait();
+      }
+    }, "batched_receive_test waiting task" );
+    wait_for( task.started );
+  }
 
   pair.write( stream.data(), stream.size() );
-  pair.wait_until( [&]() { return pair.receiver_delegate.received.size() >= count + 1 || pair.receiver_delegate.closed; } );
+  stream_written->set_value();
+  wait_for( all_received );
   stop = true;
-  wake_other();
-  other.wait();
+  for( waiting_task& task : waiting )
+  {
+    task.wake_up();
+    task.done.wait();
+  }
 
   BOOST_REQUIRE_EQUAL( pair.receiver_delegate.received.size(), count + 1 );
-  size_t longest_run = 0;
-  for( size_t i = 1; i < handled_when_others_ran.size(); ++i )
-    longest_run = std::max( longest_run, handled_when_others_ran[i] - handled_when_others_ran[i - 1] );
-  BOOST_CHECK_LE( longest_run, 256u );
+  for( const waiting_task& task : waiting )
+  {
+    size_t longest_run = 0;
+    for( size_t i = 1; i < task.handled_when_ran.size(); ++i )
+      longest_run = std::max( longest_run, task.handled_when_ran[i] - task.handled_when_ran[i - 1] );
+    BOOST_CHECK_LE( longest_run, 256u );
+  }
   BOOST_CHECK( !pair.receiver_delegate.closed );
 }
 

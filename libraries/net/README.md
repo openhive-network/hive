@@ -220,7 +220,7 @@ order still holds, but the reapply trims the pool below all three, so they engag
    disconnects above. Silent-peer replacement drops a peer that for `silent_peer_disconnect_timeout` (30 min) relayed
    us no block and no block or transaction inventory and asked us for no block ids and no items, only where the
    connect loop dials a candidate in its place (we hold no more connections than desired, and as many peers as there
-   are candidates) and never below its floor (`IDLE_PEERS_KEPT_AT_LEAST`, or half the desired connections);
+   are candidates) and never below its floor (`SILENT_PEERS_KEPT_AT_LEAST`, or half the desired connections);
    keepalives and addresses don't count, requests do, so a peer syncing from us or downstream of us is kept. Silence
    counts only since our head became current, so the first block after a halt finds no peer silent. Seed and
    add-node targets and peers in `host_limit_exempt_subnets` are never replaced. A replaced silent peer may not take
@@ -251,7 +251,7 @@ The first three stall rules share a 60 s interval but don't overlap: the breaker
 the breaker; the sync restart only asks the peers we keep; peer expansion only runs when enabled, with a window that
 must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a peer it
 dialed delivers blocks while none we had does. Silent-peer replacement and peer expansion split on the same 60 s head age
-(`IDLE_PEERS_HEAD_BEHIND_SEC`), so at most one of them starts at a time.
+(`HEAD_BEHIND_SEC`), so at most one of them starts at a time.
 
 The connect loop doesn't dial an address whose node is connected: the node id that answers our hello at each address
 we dial is remembered (for as many addresses as the peer database holds), and while that node is connected, active or
@@ -266,7 +266,7 @@ A node that is behind, with none of its peers delivering it blocks, holds its sl
 connect loop dials nobody while they are full. Peer expansion (`peer_expansion_timeout`) adds peers for that instead
 of dropping them. With `peer_expansion_timeout` N seconds (default 90):
 
-1. **When it starts:** our head is behind, older than `IDLE_PEERS_HEAD_BEHIND_SEC` (60 s), and no peer has delivered
+1. **When it starts:** our head is behind, older than `HEAD_BEHIND_SEC` (60 s), and no peer has delivered
    a block that we pushed onto our chain for N s, counted from when we fell behind, and not while blocks we handed the
    chain wait on it. A head claimed in a hello, offered block ids, advertised blocks and requests count for nothing.
 2. **The trial:** every current peer is kept, and the node dials up to `PEER_EXPANSION_EXTRA_CONNECTIONS` (4) extra
@@ -512,8 +512,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC` | `60` | s | stall rule 2: sync restart | reasoned |
 | `GRAPHENE_NET_DEFAULT_PEER_EXPANSION_TIMEOUT_SEC` | `90` | s | stall rule 3: default peer_expansion_timeout (0 = off) | measured: live check, no peer that delivered blocks closed |
 | `GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS` | `4` | connections | peer expansion dials at most this many past those held | reasoned |
-| `GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC` | `60` | s | peer expansion starts only this far behind, silent-peer replacement only nearer | inherited/reasoned |
-| `GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST` | `2` | connections | silent-peer replacement and expansion settle floor | inherited/reasoned |
+| `GRAPHENE_NET_HEAD_BEHIND_SEC` | `60` | s | peer expansion starts only this far behind, silent-peer replacement only nearer | inherited/reasoned |
+| `GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST` | `2` | connections | silent-peer replacement and expansion settle floor | inherited/reasoned |
 | `GRAPHENE_NET_DEFAULT_SILENT_PEER_DISCONNECT_TIMEOUT_SEC` | `(30 * 60)` | s | stall rule 4: default silent_peer_disconnect_timeout | unvalidated |
 
 #### Caches

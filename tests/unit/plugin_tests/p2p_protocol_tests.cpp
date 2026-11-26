@@ -1724,7 +1724,9 @@ BOOST_AUTO_TEST_CASE( send_queue_limit_test )
 /// though its send queue never overflows. A peer that stops reading as long, less a few seconds, and then reads again
 /// is kept. Each stops reading by not returning from its handler of a reply, and asks for the ids of all 300 blocks
 /// (6 kB a reply) a few at a time until the node has written nothing to it for half a second, which leaves far less
-/// than GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES queued.
+/// than GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES queued. The node's head advances throughout: a sync restart on a
+/// stalled head (GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC) would ask the stalled peer for ids it never answers and close
+/// it for that instead.
 BOOST_AUTO_TEST_CASE( slow_reader_test )
 {
   start_node();
@@ -1758,6 +1760,14 @@ BOOST_AUTO_TEST_CASE( slow_reader_test )
       BOOST_FAIL( "the node does not list the peer" );
       return uint64_t( 0 );
     };
+    fc::time_point last_block_time = fc::time_point::now();
+    const auto advance_head = [&]()
+    {
+      if( fc::time_point::now() - last_block_time < fc::seconds( 10 ) )
+        return;
+      schedule_block();
+      last_block_time = fc::time_point::now();
+    };
     const fetch_blockchain_item_ids_message ids_request( block_message_type, {} );
     std::vector< test_peer* > filling = { stalled.get(), brief.get() };
     std::map< test_peer*, uint64_t > last_sent;
@@ -1766,6 +1776,7 @@ BOOST_AUTO_TEST_CASE( slow_reader_test )
     const fc::time_point fill_deadline = fc::time_point::now() + fc::seconds( 60 );
     while( !filling.empty() && fc::time_point::now() < fill_deadline )
     {
+      advance_head();
       for( test_peer* peer : filling )
         for( int i = 0; i < 10; ++i )
           peer->send( ids_request );
@@ -1791,6 +1802,7 @@ BOOST_AUTO_TEST_CASE( slow_reader_test )
     const fc::time_point brief_resumes = stalled_at[ brief.get() ] + fc::seconds( GRAPHENE_NET_SEND_STALL_DISCONNECT_SEC - 10 );
     while( node_lists( *stalled ) && fc::time_point::now() < latest )
     {
+      advance_head();
       stalled->send( current_time_request_message( fc::time_point::now() ) );
       brief->send( current_time_request_message( fc::time_point::now() ) );
       if( fc::time_point::now() >= brief_resumes )
@@ -1799,6 +1811,7 @@ BOOST_AUTO_TEST_CASE( slow_reader_test )
     }
     const fc::time_point dropped_at = fc::time_point::now();
     BOOST_REQUIRE_MESSAGE( !node_lists( *stalled ), "the node kept a peer that doesn't read" );
+    BOOST_CHECK_GT( get_block_num(), 300u );
     BOOST_CHECK_GE( ( dropped_at - stalled_at[ stalled.get() ] ).count(), fc::seconds( GRAPHENE_NET_SEND_STALL_DISCONNECT_SEC - 5 ).count() );
     stalled_reads = true;
     BOOST_CHECK( stalled->wait_closed( reply_timeout ) );
@@ -6633,8 +6646,8 @@ BOOST_AUTO_TEST_CASE( silent_peer_not_found_at_first_block_after_halt_test )
       db->with_read_lock( [&]() { time = db->head_block_time(); } );
       return fc::time_point( time );
     };
-    BOOST_REQUIRE( wait_until( [&]() { return head_time() < fc::time_point::now() - fc::seconds( GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC + 2 ); },
-                               fc::seconds( GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC + 30 ) ) );
+    BOOST_REQUIRE( wait_until( [&]() { return head_time() < fc::time_point::now() - fc::seconds( GRAPHENE_NET_HEAD_BEHIND_SEC + 2 ); },
+                               fc::seconds( GRAPHENE_NET_HEAD_BEHIND_SEC + 30 ) ) );
     // named only now: with a candidate, peers silent while the head was still current would be replaced
     auto candidate = make_peer( "candidate" );
     name_candidate( *peers.front(), *candidate, candidate->listen() );
