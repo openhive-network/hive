@@ -1,0 +1,80 @@
+# Hive 1.28.10 release notes: what operators should know
+
+This release changes the peer-to-peer layer of `hived`. It needs no hardfork and no replay. Nodes of 1.28.8 and
+1.28.9-rc2 stay peers of 1.28.10 nodes. The points below are what an operator may notice, or may have to change in
+their configuration. `libraries/net/README.md` describes the p2p layer in full.
+
+## Block requests are capped at 200 blocks
+
+A 1.28.10 node answers a request for at most 200 blocks (`GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST`). It disconnects
+a peer that asks for more in one request. Released nodes stay under the cap with their default
+`maximum_blocks_per_peer_during_syncing` of 200. A released node that sets it higher in `p2p-parameters` loses its
+connections to 1.28.10 nodes whenever it syncs. Set it to 200 or less, or upgrade it. A 1.28.10 node keeps its own
+requests within the cap whatever the setting says.
+
+## Released nodes that are refused redial every 30 seconds
+
+A 1.28.10 node that refuses a connection (because it is full, the peer's host is at the per-host limit, or the peer is
+incompatible) tells the dialer why. A 1.28.10 dialer counts the refusal as a failed attempt and waits longer before
+each new attempt. For a per-host refusal the wait stops growing at three times `peer_connection_retry_timeout`. Nodes
+of 1.28.8 and 1.28.9-rc2 do not back off. They redial a node that refuses them every `peer_connection_retry_timeout`
+(30 s by default) for as long as the refusal lasts. Each redial costs only a handshake, but expect such attempts in
+the logs until those nodes upgrade.
+
+## The per-host limit behind a proxy
+
+A 1.28.10 node holds at most 2 connections to one host (an IPv4 address or an IPv6 /48) by default
+(`p2p-max-connections-per-host`). Some proxies rewrite the source address of every inbound connection, for example
+docker-proxy, or rootless Docker with its default port forwarding. Behind such a proxy every inbound peer seems to
+come from the proxy's address. The node then refuses inbound peers past the limit. It also closes inbound connections
+past the limit to make room for peers it dials on other hosts. The node logs a warning when most of its inbound peers
+come from one host. The warning names that host, `p2p-host-limit-exempt` and `host_limit_exempt_subnets`. To fix
+this, do one of the following:
+
+- exempt the proxy's address: `p2p-host-limit-exempt = 172.17.0.1`, or `host_limit_exempt_subnets` in
+  `p2p-parameters`, which replaces the default list, so list loopback there again;
+- publish the p2p port without the proxy, for example with host networking;
+- turn the limit off with `p2p-max-connections-per-host = 0`.
+
+Seed nodes and `add_node` targets are dialed past the limit. Their connections still count toward their host's limit.
+
+## Approvals are no longer passed on when they change nothing
+
+A fast-confirm (a transaction holding one `witness_block_approve_operation`) is no longer relayed when the node
+ignored it. The node ignores it when its witness is not on the schedule, when its block is already irreversible, or
+when an approval at least as new from that witness is already recorded. The node decides this before checking the
+signature. Approvals that can still help their block are relayed as before.
+
+## The transaction fetch gate is off by default
+
+While its pending transactions are larger than a threshold, the fetch gate lets the node request only a small, fixed
+number of transactions at a time from all its peers together. Blocks are fetched as always. In 1.28.10 the gate is
+off by default. To turn it on, set `p2p-transaction-fetch-gate-threshold` to a size (for example `300M`). The value it is best set to, and how it interacts with
+`max-mempool-size`, `rc-flood-level` and `rc-flood-relay-percent`, are given in `hived --help` and under "Relaying and
+the fetch gate" in `libraries/net/README.md`.
+
+With the gate off, a flood of transactions costs a node more CPU and memory. The figures below were measured on the
+p2p load harness, on two hosts, under a transaction flood. They do not describe normal traffic. Figures in
+parentheses are with the gate on.
+
+| Layout | Node | CPU | Peak RSS | Other |
+|---|---|---|---|---|
+| 64 KiB blocks (c48) | hub | 12-19 % (9 %) | about 3 GB (1.2 GB) | fast confirms delivered: 100 % either way |
+| 2 MiB blocks behind a relay (ch24) | relay | 264-297 % (67-78 %) | 6.4-6.6 GB (3.4-3.5 GB) | 2.6-2.9 million transactions dropped from its pool |
+| 2 MiB blocks, the flooded hub is the producer (c48) | hub | 122-130 % (103-106 %) | - | fast confirms delivered best with the gate off (98-100 %) |
+
+A node that may be flooded and is short of CPU or memory, such as a relay with large blocks, can turn the gate on. A
+producer that is flooded directly delivers its fast confirms best with the gate off.
+
+## node_config.json keeps only what the operator set
+
+`node_config.json` in the p2p data directory used to hold the whole p2p configuration of the build that first wrote
+it. That froze the build's defaults: a default changed in a later release did not reach the node. Now the file keeps
+the node's key, the listening settings, and any field the operator wrote into it. Every other field takes the default
+of the build that runs. Values given in `p2p-parameters` apply to the run they are given for and are not saved.
+
+A file written by 1.28.8 or 1.28.9-rc2 still loads. Its values equal to those releases' defaults are taken as
+defaults. The other values are kept as the operator's. At start the node rewrites the file in the new form.
+
+`hived` now logs a warning for each key of `p2p-parameters` it does not know, such as the removed
+`idle_peer_disconnect_timeout`, and goes on without it.

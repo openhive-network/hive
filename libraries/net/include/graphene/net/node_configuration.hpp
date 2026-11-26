@@ -39,8 +39,8 @@ struct node_configuration
     * whether maximum_connections_per_host gives way, host_limit_relax_delay after start, to connections we dial while
     * other hosts can't fill desired_number_of_connections, and to peers that dial us while we hold fewer than that, up
     * to their host's share of it and half of it at most; false keeps it a hard limit.  Defaults to true, except that
-    * advanced node parameters that set maximum_connections_per_host and not this make it false, so a limit the
-    * operator chose stays hard unless the operator relaxes it.  A value saved in node_config.json is not used
+    * advanced node parameters or a node_config.json that set maximum_connections_per_host and not this make it false,
+    * so a limit the operator chose stays hard unless the operator relaxes it
     */
    bool relax_per_host_limit = true;
    /**
