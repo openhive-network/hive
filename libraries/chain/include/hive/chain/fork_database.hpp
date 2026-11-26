@@ -99,10 +99,11 @@ namespace hive { namespace chain {
       /// removed with discard_branch()
       void                             remove(block_id_type b);
       /// Makes @p new_head the head, then removes the block @p first_block_id and every block built on it, linked or
-      /// not, and remembers their ids (see is_discarded_block()); @p new_head must be stored and not one of them
-      void                             discard_branch(const block_id_type& first_block_id, item_ptr new_head);
-      /// whether the block @p id is one of the last MAX_DISCARDED_BLOCK_IDS blocks discard_branch() removed, and was
-      /// not stored again since
+      /// not; @p new_head must be stored and not one of them. With @p lasting (the blocks can never be applied, not
+      /// only failed on this node) their ids are remembered (see is_discarded_block())
+      void                             discard_branch(const block_id_type& first_block_id, item_ptr new_head, bool lasting);
+      /// whether the block @p id is one of the last MAX_DISCARDED_BLOCK_IDS blocks discard_branch() removed as lasting,
+      /// and was not stored again since
       bool                             is_discarded_block(const block_id_type& id)const;
       void                             set_head(item_ptr h);
       const item_ptr                   get_head() const;

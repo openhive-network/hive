@@ -12,6 +12,25 @@
 
 namespace hive { namespace chain {
 
+namespace {
+
+/// whether a block that failed with @p e to be applied can never be applied: a failed check of the block itself.  A
+/// failure of a plugin, of the node's storage, of a hardfork the node doesn't know, or of a copy of the body that
+/// doesn't match the header may not happen to the same block again
+bool is_lasting_failure( const fc::exception& e )
+{
+  if( dynamic_cast< const plugin_exception* >( &e ) != nullptr )
+    return dynamic_cast< const not_enough_rc_exception* >( &e ) != nullptr;
+  if( dynamic_cast< const unknown_hardfork_exception* >( &e ) != nullptr ||
+      dynamic_cast< const undo_database_exception* >( &e ) != nullptr ||
+      dynamic_cast< const block_log_exception* >( &e ) != nullptr ||
+      dynamic_cast< const block_body_mismatch_exception* >( &e ) != nullptr )
+    return false;
+  return dynamic_cast< const fc::assert_exception* >( &e ) != nullptr;
+}
+
+} // namespace
+
 sync_block_writer::sync_block_writer( block_storage_i& bs,
                                       database& db, application& app )
   : _block_storage( bs ), _reader( _fork_db, _block_storage ),
@@ -300,7 +319,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
         // its parent is no longer stored, so the branch can't be followed down to the head
         log_refused_switch( new_head->get_block_id(), new_head->get_block_num(),
                             "block #" + std::to_string( block->get_block_num() ) + " of it builds on a block no longer stored" );
-        _fork_db.discard_branch( block->get_block_id(), _fork_db.fetch_block( state_head_block_id, true ) );
+        _fork_db.discard_branch( block->get_block_id(), _fork_db.fetch_block( state_head_block_id, true ), true );
         block_ctrl.on_fork_refuse();
         return false;
       }
@@ -342,7 +361,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
     {
       log_refused_block( **iter );
       // its parent was applied last
-      _fork_db.discard_branch( (*iter)->get_block_id(), _fork_db.fetch_block( (*iter)->get_block_header().previous, true ) );
+      _fork_db.discard_branch( (*iter)->get_block_id(), _fork_db.fetch_block( (*iter)->get_block_header().previous, true ), true );
       break;
     }
     try
@@ -370,7 +389,8 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
     {
       elog("Failed to push new block:\n${e}", ("e", e.to_detail_string()));
       // remove the failed block, and every block built on it, from the fork database; its parent was applied last
-      _fork_db.discard_branch( (*iter)->get_block_id(), _fork_db.fetch_block( (*iter)->get_block_header().previous, true ) );
+      _fork_db.discard_branch( (*iter)->get_block_id(), _fork_db.fetch_block( (*iter)->get_block_header().previous, true ),
+                               is_lasting_failure( e ) );
       throw;
     }
   }
@@ -398,7 +418,7 @@ bool sync_block_writer::refuse_switch( const block_id_type& new_head_block_id, u
 {
   log_refused_switch( new_head_block_id, new_head_block_num, reason );
   // fork_database::push_block() may already have made the new branch's tip the head
-  _fork_db.discard_branch( first_block_id, _fork_db.fetch_block( original_head_block_id, true ) );
+  _fork_db.discard_branch( first_block_id, _fork_db.fetch_block( original_head_block_id, true ), true );
   return false;
 }
 
@@ -466,6 +486,14 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
   // see fork_item::release_pending) if they stay applied
   std::vector< item_ptr > checked_blocks;
   bool pushed_block_applied = false;
+  // the pushed block, if checked as it was applied; relayed by whoever pushed it, so its release mark is only cleared
+  // once it stays applied
+  item_ptr checked_pushed_block;
+  const auto clear_pushed_block_release_mark = [&]()
+  {
+    if( checked_pushed_block )
+      _fork_db.mark_released( checked_pushed_block->get_block_id() );
+  };
   // push all blocks on the new fork
   for (auto ritr = new_branch.crbegin(); ritr != new_branch.crend(); ++ritr)
   {
@@ -485,9 +513,8 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       pushed_block_applied = pushed_block_applied || is_pushed_block;
       if( mark_checked( *ritr, skip ) )
       {
-        // the pushed block is relayed by whoever pushed it
         if( is_pushed_block )
-          _fork_db.mark_released( ( *ritr )->get_block_id() );
+          checked_pushed_block = *ritr;
         else
           checked_blocks.push_back( *ritr );
       }
@@ -506,7 +533,8 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       const bool refuse_quietly = !is_pushed_block && _fork_db.is_unchecked_block( failed_block->get_block_id() );
       // remove the failed block, and every block built on it (of new_branch or not), from the fork_db: they can't be
       // applied. Its parent was applied last
-      _fork_db.discard_branch( failed_block->get_block_id(), _fork_db.fetch_block( failed_block->previous_id(), true ) );
+      _fork_db.discard_branch( failed_block->get_block_id(), _fork_db.fetch_block( failed_block->previous_id(), true ),
+                               is_lasting_failure( *delayed_exception_to_avoid_yield_in_catch ) );
 
       // our fork switch has failed.  That could mean that we are now on a shorter fork than we started on,
       // and we should switch back to the original fork because longer == good.  But it's also possible that
@@ -539,6 +567,7 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
         }
         // none of them stayed applied; they keep their release mark for a switch that applies them again
         checked_blocks.clear();
+        checked_pushed_block.reset();
         pushed_block_applied = false;
       }
       release_blocks( checked_blocks );
@@ -546,7 +575,10 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       {
         // as in a linked run, a block above the pushed one that fails doesn't undo the pushed block
         if( pushed_block_applied )
+        {
+          clear_pushed_block_release_mark();
           return true;
+        }
         log_refused_switch( new_head_block_id, new_head_block_num,
                             "its block #" + std::to_string( failed_block->get_block_num() ) + ", kept unchecked, failed" );
         return false;
@@ -556,6 +588,7 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
   }
   ilog("done pushing blocks from new fork");
   release_blocks( checked_blocks );
+  clear_pushed_block_release_mark();
   return true;
 } // switch_forks
 

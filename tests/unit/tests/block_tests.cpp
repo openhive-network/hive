@@ -33,6 +33,7 @@
 #include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/sync_block_writer.hpp>
 #include <hive/chain/index.hpp>
+#include <hive/chain/notifications.hpp>
 #include <hive/chain/irreversible_block_data.hpp>
 #include <hive/chain/shared_db_merkle.hpp>
 
@@ -1947,6 +1948,23 @@ namespace
     database::signal_connection_ptr _connection;
   };
 
+  /// Makes a plugin fail, with a plugin_exception, as the block @p failing_id is applied, while it exists
+  class failing_plugin
+  {
+  public:
+    failing_plugin( database& db, hive::plugins::chain::chain_plugin& chain, const block_id_type& failing_id )
+    {
+      _connection = db.add_pre_apply_block_handler( [failing_id]( const block_notification& note )
+      {
+        HIVE_ASSERT( note.block_id != failing_id, plugin_exception, "Plugin failed on block ${id}", ( "id", failing_id ) );
+      }, chain, 0 );
+    }
+    ~failing_plugin() { hive::utilities::disconnect_signal( _connection ); }
+
+  private:
+    database::signal_connection_ptr _connection;
+  };
+
   /// Pushes to @p chain the blocks of @p from up to block @p last
   void copy_chain( hived_fixture& from, hive::plugins::chain::chain_plugin& chain, database& db, uint32_t last )
   {
@@ -2480,6 +2498,131 @@ BOOST_AUTO_TEST_CASE( unchecked_blocks_checked_and_released_by_fork_switch )
           BOOST_CHECK( other_db.head_block_id() == longer.back()->get_block_id() );
         }
       }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A pushed block kept unchecked links unchecked blocks stored before it and makes the node switch to their branch.
+/// It applies, the block above it fails, and the node switches back, so the pushed block is refused and not
+/// released. It stays stored, and when a later switch applies it again it is released, once.
+BOOST_AUTO_TEST_CASE( pushed_block_of_reverted_fork_switch_released_by_later_switch )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    const auto init_key = fixture1.init_account_priv_key;
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    released_blocks released1( chain_plugin1 );
+
+    // the witness of the third slot from now changes its key on db2's branch, in the block of the second slot
+    const account_name_type changing = db2.get_scheduled_witness( 3 );
+    BOOST_REQUIRE( changing != db2.get_scheduled_witness( 2 ) );
+    const fc::ecc::private_key new_key = fixture2.generate_private_key( "new signing key" );
+    witness_update_operation key_change;
+    key_change.owner = changing;
+    key_change.url = "url";
+    key_change.block_signing_key = new_key.get_public_key();
+    key_change.fee = asset( 0, HIVE_SYMBOL );
+    fixture2.push_transaction( key_change, init_key );
+
+    fixture1.generate_blocks( 3 );
+    const block_id_type original_head_id = db1.head_block_id();
+    witness::block_producer block_producer2( chain_plugin2 );
+    const auto produce2 = [&]( uint32_t slot )
+    {
+      const account_name_type witness = db2.get_scheduled_witness( slot );
+      return GENERATE_BLOCK( block_producer2, db2.get_slot_time( slot ), witness, witness == changing ? new_key : init_key,
+                             database::skip_nothing );
+    };
+    const auto first = produce2( 2 );
+    const auto pushed = produce2( 1 );
+    BOOST_REQUIRE( pushed->get_block_header().witness == changing );
+
+    PUSH_BLOCK( chain_plugin1, first );
+    // the empty blocks have no timestamp, so the first one fails its header check
+    const auto bad_block = empty_block_on( pushed->get_block_id(), "nobody" );
+    const auto branch_tip = empty_block_on( bad_block->get_block_id(), "nobody" );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin1, bad_block ), unlinkable_block_exception );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin1, branch_tip ), unlinkable_block_exception );
+    {
+      existing_block_flow_control block_ctrl( pushed );
+      bool switched = true;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin1.push_block( block_ctrl ) );
+      BOOST_CHECK( !switched );
+      BOOST_CHECK( block_ctrl.refused() );
+    }
+    BOOST_CHECK( db1.head_block_id() == original_head_id );
+    BOOST_CHECK( fixture1.get_block_reader().is_known_block( pushed->get_block_id() ) );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( bad_block->get_block_id() ) );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( branch_tip->get_block_id() ) );
+    BOOST_CHECK( released1.ids.empty() );
+    fixture1.validate_database();
+
+    for( uint32_t i = 0; i < 2; ++i )
+      PUSH_BLOCK( chain_plugin1, produce2( 1 ) );
+    BOOST_CHECK( db1.head_block_id() == db2.head_block_id() );
+    BOOST_CHECK( released1.ids == std::vector< block_id_type >{ pushed->get_block_id() } );
+    PUSH_BLOCK( chain_plugin1, produce2( 1 ) );
+    BOOST_CHECK( released1.ids == std::vector< block_id_type >{ pushed->get_block_id() } );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A block that fails to apply only on this node (a plugin fails) is removed, but not as one that can never be
+/// applied: a block built on it is reported unlinkable as any block whose parent isn't stored, not refused, and once
+/// the failed block is pushed again and applies, the block built on it links and applies too. A block built on a block
+/// removed because its producer signature doesn't match is still refused.
+BOOST_AUTO_TEST_CASE( block_built_on_block_failed_on_this_node_is_not_refused )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    fixture1.generate_blocks( 63 );
+    const auto head = fixture1.get_block_reader().head_block();
+    const uint32_t parent_num = head->get_block_num() - 1;
+    const auto parent = fixture1.get_block_reader().get_block_by_number( parent_num );
+
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, parent_num - 1 );
+    {
+      failing_plugin failing( db2, chain_plugin2, parent->get_block_id() );
+      BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin2, parent ), plugin_exception );
+    }
+    BOOST_CHECK_EQUAL( db2.head_block_num(), parent_num - 1 );
+    BOOST_CHECK( !fixture2.get_block_reader().is_known_block( parent->get_block_id() ) );
+    {
+      existing_block_flow_control block_ctrl( head );
+      BOOST_CHECK_THROW( chain_plugin2.push_block( block_ctrl ), unlinkable_block_exception );
+      BOOST_CHECK( !block_ctrl.refused() );
+    }
+    PUSH_BLOCK( chain_plugin2, parent );
+    BOOST_CHECK( db2.head_block_id() == head->get_block_id() );
+    fixture2.validate_database();
+
+    const fc::time_point_sec head_time = head->get_block_header().timestamp;
+    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), parent_num );
+    // signed with a key its witness doesn't have, so applying it fails
+    const auto mismatched = signed_block_on( head->get_block_header().previous, head->get_block_header().witness, head_time,
+                                             fc::ecc::private_key::generate() );
+    const auto child = signed_block_on( mismatched->get_block_id(), "nobody", head_time + HIVE_BLOCK_INTERVAL,
+                                        fixture1.init_account_priv_key );
+    BOOST_REQUIRE_THROW( PUSH_BLOCK( chain_plugin1, child ), unlinkable_block_exception );
+    BOOST_CHECK_THROW( PUSH_BLOCK( chain_plugin1, mismatched ), fc::exception );
+    BOOST_CHECK( db1.head_block_id() == head->get_block_id() );
+    const auto later = signed_block_on( mismatched->get_block_id(), "nobody", head_time + 2 * HIVE_BLOCK_INTERVAL,
+                                        fixture1.init_account_priv_key );
+    existing_block_flow_control block_ctrl( later );
+    BOOST_CHECK_NO_THROW( chain_plugin1.push_block( block_ctrl ) );
+    BOOST_CHECK( block_ctrl.refused() );
+    BOOST_CHECK( !fixture1.get_block_reader().is_known_block( later->get_block_id() ) );
   }
   FC_LOG_AND_RETHROW()
 }
