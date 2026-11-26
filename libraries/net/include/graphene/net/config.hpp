@@ -486,6 +486,17 @@
 #define GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER  (2 * GRAPHENE_NET_MAX_TRANSACTIONS_PER_PEER_DURING_NORMAL_OPERATION)
 
 /**
+ * How many transactions one peer may have submitted for validation and not yet judged, together with those requested
+ * from it and not received yet.  A peer at it is asked for no more transactions (it is kept, and its blocks are
+ * fetched as always) until validation results bring it below.  The node-wide maximum_transactions_in_flight
+ * (p2p-max-transactions-in-flight, default 10000) bounds the same count over all peers; this bounds the share of it
+ * one peer takes, so that one delivering faster than validation keeps up cannot fill it alone.  Twice the item window,
+ * so a peer whose earlier deliveries wait for validation can still be asked for a full window.
+ * Basis: derived (2 * GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER).
+ */
+#define GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER  (2 * GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER)
+
+/**
  * How many bytes of transactions we expect all the requests outstanding with one peer to bring back, at
  * most, unless one full request (see GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH) expects more.  The
  * expectation is the peer's mean transaction size, which learns of larger transactions only as their replies

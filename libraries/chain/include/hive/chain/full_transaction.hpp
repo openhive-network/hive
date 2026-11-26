@@ -192,6 +192,25 @@ bool has_acceptable_fast_confirm_shape(const full_transaction_type& full_transac
 /// Throws fc::assert_exception, naming only the counts and the size, unless has_acceptable_fast_confirm_shape()
 void require_acceptable_fast_confirm_shape(const full_transaction_type& full_transaction);
 
+/**
+ * The most signatures this node takes in @p full_transaction while it is not in a block: as many as the authority check
+ * can match keys for.  It checks the authorities the operations require (posting, active, owner and other) and at most
+ * HIVE_MAX_SIG_CHECK_ACCOUNTS account authorities nested in them, HIVE_MAX_SIG_CHECK_DEPTH levels deep at most; each
+ * fails once HIVE_MAX_AUTHORITY_MEMBERSHIP members did not satisfy it, so it matches at most that many keys; a required
+ * witness matches its one signing key.  So (required authorities + HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP
+ * + required witnesses, 126 * 40 = 5040 for a transaction signed for one account: no multisig the check accepts needs
+ * more.  Counts the required authorities, computing them from the operations if not done yet, and recovers no key.
+ * Node-local, not consensus: a transaction in a block is judged by the authority check alone
+ */
+size_t max_pending_transaction_signatures(const full_transaction_type& full_transaction);
+
+/// Whether @p full_transaction carries no more signatures than max_pending_transaction_signatures(); counts its required
+/// authorities only if it carries more than HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP
+bool has_acceptable_pending_signature_count(const full_transaction_type& full_transaction);
+
+/// Throws fc::assert_exception, naming only the counts, unless has_acceptable_pending_signature_count()
+void require_acceptable_pending_signature_count(const full_transaction_type& full_transaction);
+
 class full_transaction_cache
 {
   struct impl;

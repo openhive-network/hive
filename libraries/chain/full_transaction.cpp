@@ -1,6 +1,7 @@
 #include <hive/chain/full_transaction.hpp>
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/rc/resource_user.hpp>
+#include <hive/protocol/config.hpp>
 #include <hive/protocol/exceptions.hpp>
 #include <hive/protocol/hardfork.hpp>
 #include <hive/protocol/transaction_util.hpp>
@@ -476,6 +477,32 @@ void require_acceptable_fast_confirm_shape(const full_transaction_type& full_tra
             "${signatures} signatures and ${size} bytes",
             ("max", max_fast_confirm_transaction_size)("operations", transaction.operations.size())
             ("signatures", transaction.signatures.size())("size", full_transaction.get_transaction_size()));
+}
+
+size_t max_pending_transaction_signatures(const full_transaction_type& full_transaction)
+{
+  const hive::protocol::required_authorities_type& required = full_transaction.get_required_authorities();
+  const size_t authorities = required.required_posting.size() + required.required_active.size() +
+                             required.required_owner.size() + required.other.size() + HIVE_MAX_SIG_CHECK_ACCOUNTS;
+  return authorities * HIVE_MAX_AUTHORITY_MEMBERSHIP + required.required_witness.size();
+}
+
+bool has_acceptable_pending_signature_count(const full_transaction_type& full_transaction)
+{
+  // the bound is never below HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP, so only a transaction with
+  // more signatures has its required authorities counted
+  const size_t signatures = full_transaction.get_transaction().signatures.size();
+  return signatures <= size_t(HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP ||
+         signatures <= max_pending_transaction_signatures(full_transaction);
+}
+
+void require_acceptable_pending_signature_count(const full_transaction_type& full_transaction)
+{
+  // only the counts: an exception carrying the transaction would be as large as it is
+  FC_ASSERT(has_acceptable_pending_signature_count(full_transaction),
+            "A transaction not in a block takes at most ${max} signatures for the authorities it requires; this one has ${signatures}",
+            ("max", max_pending_transaction_signatures(full_transaction))
+            ("signatures", full_transaction.get_transaction().signatures.size()));
 }
 
 // tl;dr Over the lifetime of the hive blockchain, we have had three different rules for how to validate

@@ -48,6 +48,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <queue>
+#include <map>
+#include <optional>
+#include <string>
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -78,6 +81,8 @@ typedef fc::static_variant<
 struct write_context
 {
   write_request_ptr             req_ptr;
+  // set for a fast-confirm queued in its own lane: the sender it counts against there
+  std::optional< std::string >  fast_confirm_sender;
 };
 
 namespace detail {
@@ -243,14 +248,23 @@ class chain_plugin_impl
 
     std::shared_ptr< std::thread >   write_processor_thread;
 
-    // `priority_write_queue`, `write_queue` and `running` are guarded by the queue_mutex
+    // the queues, `queued_fast_confirms` and `running` are guarded by the queue_mutex
     std::mutex                       queue_mutex;
     std::condition_variable          queue_condition_variable;
 
     typedef std::shared_ptr<write_context> t_write_context_ptr;
     typedef std::queue<t_write_context_ptr> t_write_queue;
+    // the writer serves blocks first, then fast-confirms, then the other transactions, each queue in order
     t_write_queue                    priority_write_queue;
+    t_write_queue                    fast_confirm_write_queue;
     t_write_queue                    write_queue;
+    // how many fast-confirms each sender has in fast_confirm_write_queue
+    std::map< std::string, uint32_t > queued_fast_confirms;
+    // A sender's fast-confirms past this many take write_queue, so that the lane holds a bounded number per sender and
+    // one sender's do not delay another's.  A peer relays one approval per witness and block, and the lane is served
+    // before any other transaction, so its approvals drain as fast as they come; this admits two blocks' worth from
+    // every witness at once
+    static constexpr uint32_t max_queued_fast_confirms_per_sender = 2 * HIVE_MAX_WITNESSES;
 
     void add_to_any_queue( t_write_queue& any_queue, const t_write_context_ptr& ctx )
     {
@@ -265,9 +279,53 @@ class chain_plugin_impl
       add_to_any_queue( priority_write_queue, ctx );
     }
 
-    void add_to_write_queue( const t_write_context_ptr& ctx )
+    /// queues @p ctx, a request for @p tx_ctrl, in fast_confirm_write_queue if it is a fast-confirm of the shape the
+    /// node takes and its sender has room there, in write_queue otherwise
+    void add_to_transaction_write_queue( const t_write_context_ptr& ctx, const transaction_flow_control& tx_ctrl )
     {
-      add_to_any_queue( write_queue, ctx );
+      const std::shared_ptr< full_transaction_type >& full_transaction = tx_ctrl.get_full_transaction();
+      const bool fast_confirm = db.is_fast_confirm_transaction( full_transaction ) &&
+                                hive::chain::has_acceptable_fast_confirm_shape( *full_transaction );
+      std::lock_guard<std::mutex> lock( queue_mutex );
+      uint32_t* queued = fast_confirm ? &queued_fast_confirms[ tx_ctrl.get_sender() ] : nullptr;
+      if( queued != nullptr && *queued < max_queued_fast_confirms_per_sender )
+      {
+        ++*queued;
+        ctx->fast_confirm_sender = tx_ctrl.get_sender();
+        fast_confirm_write_queue.push( ctx );
+      }
+      else
+        write_queue.push( ctx );
+      queue_condition_variable.notify_one();
+    }
+
+    /// requires queue_mutex held
+    bool write_queues_empty() const
+    {
+      return priority_write_queue.empty() && fast_confirm_write_queue.empty() && write_queue.empty();
+    }
+
+    /// requires queue_mutex held
+    size_t write_queues_size() const
+    {
+      return priority_write_queue.size() + fast_confirm_write_queue.size() + write_queue.size();
+    }
+
+    /// takes the request the writer serves next; requires queue_mutex held and a queue not empty
+    t_write_context_ptr pop_write_request()
+    {
+      t_write_queue& queue = !priority_write_queue.empty() ? priority_write_queue
+                           : !fast_confirm_write_queue.empty() ? fast_confirm_write_queue
+                           : write_queue;
+      t_write_context_ptr cxt = queue.front();
+      queue.pop();
+      if( cxt->fast_confirm_sender )
+      {
+        auto queued = queued_fast_confirms.find( *cxt->fast_confirm_sender );
+        if( --queued->second == 0 )
+          queued_fast_confirms.erase( queued );
+      }
+      return cxt;
     }
 
     bool                             running = true;
@@ -606,11 +664,11 @@ void chain_plugin_impl::start_write_processing()
 
           //divide `max_time_to_wait` into smaller fragments (~500ms) in order to check faster `is_running` status
           int64_t chunk_time = max_time_to_wait.count() / time_fragments;
-          while (is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out)
+          while (is_running() && write_queues_empty() && !wait_timed_out)
           {
             size_t cnt = 0;
             size_t wait_timed_out_cnt = 0;
-            while( cnt < time_fragments && is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out )
+            while( cnt < time_fragments && is_running() && write_queues_empty() && !wait_timed_out )
             {
               if( queue_condition_variable.wait_for(lock, std::chrono::microseconds(chunk_time)) == std::cv_status::timeout )
               {
@@ -626,22 +684,13 @@ void chain_plugin_impl::start_write_processing()
           {
             std::lock_guard<std::mutex> _guard(finish.mtx);
             finish.status = true;
-            if( priority_write_queue.empty() && write_queue.empty() )
+            if( write_queues_empty() )
               break;
           }
           if (wait_timed_out) // we timed out, restart the while loop to print a "No P2P data" message
             continue;
-          // otherwise, we woke because the priority_write_queue or write_queue is non-empty
-          if( not priority_write_queue.empty() )
-          {
-            cxt = priority_write_queue.front();
-            priority_write_queue.pop();
-          }
-          else
-          {
-            cxt = write_queue.front();
-            write_queue.pop();
-          }
+          // otherwise, we woke because a write queue is non-empty
+          cxt = pop_write_request();
         }
 
         cumulative_time_waiting_for_work += fc::time_point::now() - wait_start_time;
@@ -707,7 +756,7 @@ void chain_plugin_impl::start_write_processing()
                   "held lock for ${write_lock_held_duration}us, ${i} items left in queue",
                   (write_lock_hold_time)
                   ("write_lock_held_duration", write_lock_held_duration.count())
-                  ("i", priority_write_queue.size() + write_queue.size()));
+                  ("i", write_queues_size()));
 
                 if ( is_running() ) {
                   break;
@@ -730,7 +779,7 @@ void chain_plugin_impl::start_write_processing()
 
             {
               std::unique_lock<std::mutex> lock(queue_mutex);
-              if (!running || (priority_write_queue.empty() && write_queue.empty()))
+              if (!running || write_queues_empty())
               {
                 fc::microseconds write_queue_processed_duration = fc::time_point::now() - write_lock_acquired_time;
                 //if (write_queue_processed_duration > fc::milliseconds(500))
@@ -739,20 +788,11 @@ void chain_plugin_impl::start_write_processing()
                           ("per_item", write_queue_processed_duration.count() / write_queue_items_processed));
                 break;
               }
-              if( not priority_write_queue.empty() )
-              {
-                cxt = priority_write_queue.front();
-                priority_write_queue.pop();
-              }
-              else
-              {
-                cxt = write_queue.front();
-                write_queue.pop();
-              }
+              cxt = pop_write_request();
             }
 
             last_popped_item_time = fc::time_point::now();
-          } // while items in priority_write_queue or write_queue and time limit not exceeded for live sync
+          } // while items in a write queue and time limit not exceeded for live sync
           head_block_time = db.head_block_time();
         }); // with_write_lock
 
@@ -1159,6 +1199,7 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
 {
   // outside the rethrow below, which captures the whole transaction
   hive::chain::require_acceptable_fast_confirm_shape( *full_transaction );
+  hive::chain::require_acceptable_pending_signature_count( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {
@@ -2405,7 +2446,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     std::shared_ptr<boost::promise<void>> accept_transaction_promise = std::make_shared<boost::promise<void>>();
     boost::unique_future<void> accept_transaction_future(accept_transaction_promise->get_future());
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2417,7 +2458,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     fc::promise<void>::ptr accept_transaction_promise = fc::promise<void>::create("accept_transaction");
     fc::future<void> accept_transaction_future(accept_transaction_promise);
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2436,13 +2477,13 @@ void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_con
   {
     std::shared_ptr<boost::promise<void>> queue_transaction_promise = std::make_shared<boost::promise<void>>();
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
   else
   {
     fc::promise<void>::ptr queue_transaction_promise = fc::promise<void>::create( "queue_transaction" );
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
 }
 
@@ -2451,10 +2492,12 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
 { try {
   // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json.
   // A fast-confirm is refused by its shape before anything recovers a key, and is not given to the worker pool: its
-  // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction())
+  // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction()).
+  // A transaction with more signatures than its authorities can use is refused before that too
   const bool fast_confirm = hive::chain::holds_block_approval( trx );
   result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, true /* cache this transaction */);
   hive::chain::require_acceptable_fast_confirm_shape( *result );
+  hive::chain::require_acceptable_pending_signature_count( *result );
   on_full_trx( false );
   if( !fast_confirm )
     get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);

@@ -5,12 +5,16 @@
 #include "../db_fixture/p2p_test_peer.hpp"
 
 #include <hive/chain/block_compression_dictionaries.hpp>
+#include <hive/chain/block_flow_control.hpp>
+#include <hive/chain/detail/state/global_property_object_multiindex.hpp>
+#include <hive/chain/transaction_flow_control.hpp>
 #include <hive/chain/notifications.hpp>
 #include <hive/plugins/p2p/p2p_plugin.hpp>
 #include <hive/utilities/tempdir.hpp>
 
 #include <graphene/net/config.hpp>
 #include <graphene/net/core_messages.hpp>
+#include <graphene/net/node_configuration.hpp>
 
 #include <fc/bitutil.hpp>
 #include <fc/filesystem.hpp>
@@ -712,6 +716,67 @@ struct second_node : public witness_fixture
     db->with_read_lock( [&]() { head = db->head_block_id(); } );
     return head;
   }
+};
+
+/// The labels of the write requests the chain's writer served, in the order it served them
+class write_order
+{
+public:
+  void record( const std::string& label ) { std::lock_guard< std::mutex > guard( _mutex ); _served.push_back( label ); }
+
+  size_t size() const { std::lock_guard< std::mutex > guard( _mutex ); return _served.size(); }
+
+  /// where among the served requests @p label is; requires that it was served
+  size_t position( const std::string& label ) const
+  {
+    std::lock_guard< std::mutex > guard( _mutex );
+    const auto found = std::find( _served.begin(), _served.end(), label );
+    BOOST_REQUIRE_MESSAGE( found != _served.end(), label << " was not served" );
+    return size_t( found - _served.begin() );
+  }
+
+private:
+  mutable std::mutex _mutex;
+  std::vector< std::string > _served;
+};
+
+/// A transaction handed to the chain's write queue from @p sender, recorded in a write_order as @p label when served
+class recorded_transaction : public hive::chain::transaction_flow_control
+{
+public:
+  recorded_transaction( const full_transaction_ptr& transaction, const std::string& sender, const std::string& label, write_order& order )
+    : transaction_flow_control( transaction ), _label( label ), _order( order )
+  {
+    set_sender( sender );
+  }
+
+  void on_worker_done( appbase::application& app ) const override
+  {
+    _order.record( _label );
+    transaction_flow_control::on_worker_done( app );
+  }
+
+private:
+  const std::string _label;
+  write_order& _order;
+};
+
+/// A block generation request, recorded in a write_order as "block" when served, whether or not it produced a block
+class recorded_block_request : public hive::chain::generate_block_flow_control
+{
+public:
+  recorded_block_request( fc::time_point_sec timestamp, const hive::protocol::account_name_type& witness,
+                          const fc::ecc::private_key& key, write_order& order )
+    : generate_block_flow_control( timestamp, witness, key, 0 ), _order( order ) {}
+
+  void on_worker_done( appbase::application& app ) const override
+  {
+    _order.record( "block" );
+    generate_block_flow_control::on_worker_done( app );
+  }
+
+private:
+  write_order& _order;
 };
 
 /// Whether a compressed_block_message names a compression dictionary (see core_messages.cpp)
@@ -3771,6 +3836,184 @@ BOOST_AUTO_TEST_CASE( malformed_fast_confirm_refused_at_the_api_test )
     BOOST_REQUIRE_EQUAL( tx.signatures.size(), 2u );
 
     const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    bool thrown = false;
+    try
+    {
+      full_transaction_ptr result;
+      get_chain_plugin().determine_encoding_and_accept_transaction( result, tx, []( bool ) {},
+                                                                    hive::plugins::chain::chain_plugin::lock_type::fc );
+    }
+    catch( const fc::exception& e )
+    {
+      thrown = true;
+      const std::string signature = fc::json::to_string( fc::variant( tx.signatures.front() ) );
+      BOOST_CHECK( e.to_detail_string().find( signature.substr( 1, signature.size() - 2 ) ) == std::string::npos );
+    }
+    BOOST_CHECK( thrown );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+  } );
+}
+
+/// The chain's writer serves the blocks first, then the fast-confirms, then the other transactions, each in the order
+/// they were queued.  With the writer held inside a block: transfers, then a block, then more fast-confirms from one sender
+/// than its lane takes, then one from another sender.  The block is served first, the second sender's fast-confirm before
+/// the transfers and before the first sender's last ones, which took the ordinary queue
+BOOST_AUTO_TEST_CASE( fast_confirms_served_before_other_transactions_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    const size_t transfer_count = 5;
+    // more than the lane holds for one sender (two blocks' worth from every witness)
+    const size_t flooding_count = 4 * HIVE_MAX_WITNESSES;
+    const std::vector< full_transaction_ptr > transfers_queued = transfers( "queued before the fast-confirms", transfer_count );
+    witness_block_approve_operation approve;
+    approve.witness = HIVE_INIT_MINER_NAME;
+    approve.block_id = head_block_id();
+    std::vector< full_transaction_ptr > flooding;
+    for( size_t i = 0; i < flooding_count; ++i )
+      flooding.push_back( build_transaction( approve, get_default_expiration() - i ) );
+    const full_transaction_ptr other = build_transaction( approve, get_default_expiration() - flooding_count );
+    fc::time_point_sec block_time;
+    hive::protocol::account_name_type block_witness;
+    const uint32_t stall_at = get_block_num() + 1;
+    db->with_read_lock( [&]()
+    {
+      block_time = db->get_slot_time( 2 );
+      block_witness = db->get_scheduled_witness( 2 );
+    } );
+
+    write_order order;
+    {
+      chain_stall stall( *db, get_chain_plugin(), stall_at );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+      for( size_t i = 0; i < transfer_count; ++i )
+        get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( transfers_queued[ i ], "", "t" + std::to_string( i ), order ) );
+      get_chain_plugin().queue_generate_block_request( std::make_shared< recorded_block_request >( block_time, block_witness, init_account_priv_key, order ) );
+      for( size_t i = 0; i < flooding_count; ++i )
+        get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( flooding[ i ], "flooding sender", "x" + std::to_string( i ), order ) );
+      get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( other, "other sender", "y", order ) );
+      fc::usleep( fc::milliseconds( 200 ) );
+      BOOST_REQUIRE_EQUAL( order.size(), 0u );
+    }
+    BOOST_REQUIRE( wait_until( [&]() { return order.size() == transfer_count + flooding_count + 2; }, reply_timeout ) );
+
+    BOOST_CHECK_EQUAL( order.position( "block" ), 0u );
+    BOOST_CHECK_LT( order.position( "x0" ), order.position( "t0" ) );
+    BOOST_CHECK_LT( order.position( "y" ), order.position( "t0" ) );
+    BOOST_CHECK_LT( order.position( "y" ), order.position( "x" + std::to_string( flooding_count - 1 ) ) );
+    for( size_t i = 1; i < transfer_count; ++i )
+      BOOST_CHECK_LT( order.position( "t" + std::to_string( i - 1 ) ), order.position( "t" + std::to_string( i ) ) );
+    for( size_t i = 1; i < flooding_count; ++i )
+      BOOST_CHECK_LT( order.position( "x" + std::to_string( i - 1 ) ), order.position( "x" + std::to_string( i ) ) );
+  } );
+}
+
+/// A peer that delivered GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER transactions that wait for validation is asked
+/// for no more while the chain is held, although it advertised more, and is kept; once the chain judges some, the node
+/// asks it for the rest
+BOOST_AUTO_TEST_CASE( unjudged_transactions_bounded_per_peer_test )
+{
+  start_node( "", true, { config_line_t( { "p2p-transaction-fetch-gate-threshold", { "0" } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    const size_t bound = GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER;
+    BOOST_REQUIRE_LT( bound, size_t( graphene::net::node_configuration().maximum_transactions_in_flight ) );
+    const std::vector< full_transaction_ptr > flood = transfers( "unjudged", bound + 200 );
+    auto source = make_peer( "flooding peer" );
+    source->hello().defers_transaction_replies = true;
+    connect_in_sync( *source );
+    source->provide( flood );
+    const uint32_t stall_at = get_block_num() + 1;
+    {
+      chain_stall stall( *db, get_chain_plugin(), stall_at );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+      source->advertise( hashes_of( flood ) );
+      BOOST_REQUIRE( wait_until( [&]() { return transactions_requested( *source, fc::time_point() ) >= bound; }, reply_timeout ) );
+      fc::usleep( quiet_period );
+      BOOST_CHECK_EQUAL( transactions_requested( *source, fc::time_point() ), bound );
+      BOOST_CHECK( !source->closed() );
+      BOOST_REQUIRE( stall.holding() );
+    }
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return transactions_requested( *source, fc::time_point() ) == flood.size(); }, reply_timeout ),
+                           "requested " << transactions_requested( *source, fc::time_point() ) << " of " << flood.size() );
+    require_kept( *source );
+  } );
+}
+
+/// A transaction with more signatures than the authorities it requires can use (max_pending_transaction_signatures())
+/// is refused before any key is recovered from it, from a peer and at the API: it is not advertised, it is recorded as
+/// failed (another peer advertising it is not asked for it), the peer that delivered it is kept, and the API's exception
+/// doesn't carry it
+BOOST_AUTO_TEST_CASE( transaction_over_the_signature_bound_refused_before_key_recovery_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    // room for a transaction of a few thousand signatures, published with the next block; production then stops so no
+    // witness schedule update sets it back
+    schedule_debug_update( []( hive::chain::database& db )
+    {
+      db.modify( db.get_dynamic_global_properties(), []( hive::chain::dynamic_global_property_object& gpo )
+      {
+        gpo.set_maximum_block_size( HIVE_MAX_BLOCK_SIZE );
+      } );
+    } );
+    wait_for_block_num( get_block_num() + 1 );
+    stop_block_production();
+    BOOST_REQUIRE_EQUAL( get_chain_plugin().get_published_maximum_block_size(), uint32_t( HIVE_MAX_BLOCK_SIZE ) );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto other_source = make_peer( "other source" );
+    connect_in_sync( *other_source );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    transfer_operation transfer;
+    transfer.from = HIVE_INIT_MINER_NAME;
+    transfer.to = HIVE_NULL_ACCOUNT;
+    transfer.amount = ASSET( "0.001 TESTS" );
+    signed_transaction unsigned_tx;
+    db->with_read_lock( [&]()
+    {
+      unsigned_tx.set_expiration( db->head_block_time() + get_default_expiration() );
+      unsigned_tx.set_reference_block( db->head_block_id() );
+    } );
+    unsigned_tx.operations.emplace_back( transfer );
+    const full_transaction_ptr over_bound =
+      hive::chain::full_transaction_type::create_from_signed_transaction( unsigned_tx, hive::protocol::pack_type::hf26, false );
+    const size_t bound = hive::chain::max_pending_transaction_signatures( *over_bound );
+    std::vector< fc::ecc::private_key > keys{ init_account_priv_key };
+    for( size_t i = 0; i < bound; ++i )
+      keys.push_back( fc::ecc::private_key::regenerate( fc::sha256::hash( "redundant signer " + std::to_string( i ) ) ) );
+    over_bound->sign_transaction( keys, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+    BOOST_REQUIRE_EQUAL( over_bound->get_transaction().signatures.size(), bound + 1 );
+    const item_hash_t hash = over_bound->get_legacy_transaction_message_hash();
+
+    source->provide( { over_bound } );
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    source->advertise( { hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return source->was_requested( hash ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    other_source->provide( { over_bound } );
+    other_source->advertise( { hash } );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+    BOOST_CHECK( !observer->was_advertised( hash ) );
+    BOOST_CHECK_EQUAL( times_requested( *other_source, hash ), 0u );
+    require_kept( *source );
+
+    const signed_transaction tx = over_bound->get_transaction();
     bool thrown = false;
     try
     {
