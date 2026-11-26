@@ -1631,16 +1631,16 @@ namespace graphene { namespace net {
   fc::optional<size_t> select_connection_over_host_limit(const std::vector<host_limited_connection>& connections,
                                                          uint32_t maximum_connections_per_host);
 
-  /// What the idle-peer sweep knows about one active peer
-  struct idle_peer_candidate
+  /// What the silent-peer sweep knows about one active peer
+  struct silent_peer_candidate
   {
     /// when the peer last gave us what the sweep counts (an exchange of items, a delivered block); earlier the longer idle
     fc::time_point last_useful_data_time;
     bool exempt = false; ///< never picked
   };
 
-  /// The node-wide state the idle-peer sweep judges peers in
-  struct idle_peer_sweep
+  /// The node-wide state the silent-peer sweep judges peers in
+  struct silent_peer_sweep
   {
     fc::time_point now;
     fc::microseconds window;  ///< how long a peer may give nothing; 0 picks nobody
@@ -1657,8 +1657,8 @@ namespace graphene { namespace net {
    * for sync blocks from or that sync from us, peers that advertised a block pushed during it and the peers the
    * operator configured; otherwise every peer but those it dialed.
    */
-  std::vector<size_t> select_idle_peers_to_disconnect(const std::vector<idle_peer_candidate>& peers,
-                                                      const idle_peer_sweep& sweep);
+  std::vector<size_t> select_silent_peers_to_disconnect(const std::vector<silent_peer_candidate>& peers,
+                                                        const silent_peer_sweep& sweep);
 
   /// What the inactive connections check does with a connection still handshaking
   enum class handshaking_connection_verdict

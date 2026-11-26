@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #ifdef DEFAULT_LOGGER
@@ -163,6 +164,13 @@ namespace graphene { namespace net {
       // other tasks get to run: a read whose bytes are already there may return without letting them run, so
       // the count goes on across reads until the loop yields
       const size_t messages_between_yields = 256;
+      // The loop yields by waiting for a task of the lowest priority: fc runs it only when no context is ready and no
+      // other task is queued, so every task ready when the loop yields runs before it goes on.  fc::yield() switches
+      // to the most urgent ready context only and lowers that one's priority for good, so a task ready behind it can
+      // lose to the rescheduled loop for another run of messages
+      const auto let_ready_tasks_run = []() {
+        fc::async([](){}, "message_oriented_connection yield", fc::priority(std::numeric_limits<int>::min())).wait();
+      };
       static_assert(GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE % 16 == 0 && GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0,
                     "reads must be whole AES blocks");
       static_assert(sizeof(message_header) <= 16, "a message header must fit in the first AES block");
@@ -278,7 +286,7 @@ namespace graphene { namespace net {
 
           if (!_closed_locally && ++messages_since_last_yield >= messages_between_yields)
           {
-            fc::yield();
+            let_ready_tasks_run();
             messages_since_last_yield = 0;
           }
           // a connection closed by the handler, or by another task while this one yielded, gets no more

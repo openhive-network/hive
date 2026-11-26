@@ -568,7 +568,7 @@ void p2p_plugin::set_program_options( bpo::options_description& cli, bpo::option
      "connections p2p-max-connections-per-host does not limit, such as a proxy that rewrites the source address of inbound peers. "
      "May be given more than once. Added to host_limit_exempt_subnets in p2p-parameters, which lists loopback by default.")
     ("p2p-parameters", bpo::value<string>(), ("P2P network parameters. peer_expansion_timeout, N seconds, adds peers when none delivers blocks: "
-     "1. It starts when this node's head is more than " BOOST_PP_STRINGIZE(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) " s old "
+     "1. It starts when this node's head is more than " BOOST_PP_STRINGIZE(GRAPHENE_NET_HEAD_BEHIND_SEC) " s old "
      "and no peer has delivered a block for N s. "
      "2. It keeps every current peer and dials up to " BOOST_PP_STRINGIZE(GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS) " extra peers, "
      "preferring new hosts; they get N s to deliver a block. "
