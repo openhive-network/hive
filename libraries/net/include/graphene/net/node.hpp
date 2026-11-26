@@ -1167,6 +1167,12 @@ namespace graphene { namespace net {
      * the request waited in our send queue doesn't count against the peer
      */
     std::optional<fc::time_point> block_request_sent(const item_id& item) const;
+    /**
+     * The block requested first among those whose request was written to the peer's socket and not yet erased (the
+     * first of a request for several, as they were inserted), if any: the one a block message arriving from the peer
+     * answers, as the peer answers our requests in order
+     */
+    std::optional<item_id> oldest_written_block_request() const;
     const_iterator find(const item_id& item) const { return _items.find(item); }
     const_iterator begin() const { return _items.begin(); }
     const_iterator end() const { return _items.end(); }
@@ -1196,9 +1202,12 @@ namespace graphene { namespace net {
       fc::microseconds deadline;
       /// when the request was written to the socket; fc::time_point() until it is
       fc::time_point written;
+      /// the order the blocks were requested in
+      uint64_t sequence = 0;
     };
     map_type _items;
     std::unordered_map<item_id, block_request, p2p_item_hash> _block_requests;
+    uint64_t _next_block_request_sequence = 0;
     size_t _transactions = 0;
     fc::time_point _last_transaction_delivery;
   };
@@ -1548,6 +1557,16 @@ namespace graphene { namespace net {
   bool exceeds_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
                                     uint32_t maximum_connections_per_host);
 
+  /**
+   * Whether one more handshaking inbound connection from @p address would exceed
+   * @p maximum_handshaking_connections_per_host (GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST, more than 0),
+   * given the remote addresses of those held (@p handshaking_addresses, not including the new one).  They are counted
+   * as connection_host_of() counts them, but with an IPv6 prefix of GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH
+   * (64): each machine's own block, not the /48 the per-host limit takes for one host.
+   */
+  bool exceeds_handshaking_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& handshaking_addresses,
+                                                uint32_t maximum_handshaking_connections_per_host);
+
   /// An address block, e.g. 10.0.0.0/8 or 2001:db8::/32; one address is a block of its full length
   struct address_subnet
   {
@@ -1744,9 +1763,18 @@ namespace graphene { namespace net {
    */
   fc::ip::address connection_network_group_of(const fc::ip::address& address);
 
-  /// How many connections whose hello we accepted one network group may hold for an inbound hello to be accepted:
-  /// GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT of @p maximum_connections, rounded up
+  /// How many inbound connections whose hello we accepted one network group may hold for an inbound hello to be
+  /// accepted: GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT of @p maximum_connections, rounded up
   uint32_t get_maximum_connections_per_group(uint32_t maximum_connections);
+
+  /**
+   * get_maximum_connections_per_group(@p maximum_connections), or more when @p addresses (those of the connections
+   * held and of the candidates to dial, and the one asking, that count against the group limits) span fewer network
+   * groups (connection_network_group_of()) than it takes to fill @p maximum_connections under it: then
+   * @p maximum_connections divided by the groups they span, rounded up, so the groups there are can fill the slots.
+   * @p addresses are looked at only until enough groups are found
+   */
+  uint32_t get_relaxed_connections_per_group(const std::vector<fc::ip::address>& addresses, uint32_t maximum_connections);
 
   /**
    * Whether one more connection to @p address would exceed @p maximum_connections_per_group, given the remote addresses

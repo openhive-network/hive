@@ -5989,6 +5989,39 @@ BOOST_AUTO_TEST_CASE( slow_copy_still_arriving_fetched_once_test )
   } );
 }
 
+/// A peer on the node's slow link asked for two blocks in one request sends the first slowly (its bytes coming over 4 s):
+/// that copy holds the first block only, so the second is asked of the other advertiser at its first deadline, 1 s,
+/// while the first is still arriving, not once the copy of the first is complete
+BOOST_AUTO_TEST_CASE( block_arriving_holds_only_the_first_written_request_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 8 );
+  const fc::microseconds download_time = fc::seconds( 4 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    throttling_relay link( peer_thread, node_endpoint() );
+    auto slow = connect_proven_peer_through( link, "peer on the node's slow link", chain, 6 );
+    auto other = connect_live_peer( "other advertiser", chain );
+
+    stream_through( link, chain[ 6 ], download_time );
+    slow->advertise( block_message_type, { id( 7 ), id( 8 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *slow, id( 7 ) ) != 0 && times_requested( *slow, id( 8 ) ) != 0; },
+                               reply_timeout ) );
+    BOOST_REQUIRE( first_request_time( *slow, id( 7 ) ) == first_request_time( *slow, id( 8 ) ) );
+    other->advertise( block_message_type, { id( 8 ) } );
+    const fc::time_point asked = first_request_time( *slow, id( 8 ) );
+    BOOST_CHECK_MESSAGE( wait_until( [&]() { return times_requested( *other, id( 8 ) ) != 0; },
+                                     fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1500 ) ),
+                         "block 8 was not asked of the other advertiser while block 7 was arriving" );
+    if( times_requested( *other, id( 8 ) ) != 0 )
+      BOOST_CHECK_LT( ( first_request_time( *other, id( 8 ) ) - asked ).count(), download_time.count() / 2 );
+    BOOST_CHECK_EQUAL( get_block_num(), 6u );
+    BOOST_CHECK_EQUAL( times_requested( *other, id( 7 ) ), 0u );
+  } );
+}
+
 /// A busy answer (item_busy_message) from a peer that doesn't defer its replies (no
 /// GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES in its hello) can't mean its replies to the node are backed up: it is
 /// taken as item_not_available, a demotion, and the transaction is asked of the other advertiser; it is a strike once

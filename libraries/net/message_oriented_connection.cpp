@@ -164,12 +164,22 @@ namespace graphene { namespace net {
       // other tasks get to run: a read whose bytes are already there may return without letting them run, so
       // the count goes on across reads until the loop yields
       const size_t messages_between_yields = 256;
-      // The loop yields by waiting for a task of the lowest priority: fc runs it only when no context is ready and no
-      // other task is queued, so every task ready when the loop yields runs before it goes on.  fc::yield() switches
-      // to the most urgent ready context only and lowers that one's priority for good, so a task ready behind it can
-      // lose to the rescheduled loop for another run of messages
+      // The loop yields by waiting for a task it posts: fc runs tasks and ready contexts in the order they became
+      // ready (it doesn't apply a task's priority), so every task ready when the loop yields runs before it goes on.
+      // fc::yield() switches to the most urgent ready context only and lowers that one's priority for good, so a task
+      // ready behind it can lose to the rescheduled loop for another run of messages.  The task asks for the lowest
+      // priority; a scheduler that applied it would run it only once no other task were ready, so the wait ends after
+      // GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS at the latest and the loop goes on in its turn
       const auto let_ready_tasks_run = []() {
-        fc::async([](){}, "message_oriented_connection yield", fc::priority(std::numeric_limits<int>::min())).wait();
+        try
+        {
+          fc::async([](){}, "message_oriented_connection yield", fc::priority(std::numeric_limits<int>::min()))
+            .wait(fc::milliseconds(GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS));
+        }
+        catch (const fc::timeout_exception&)
+        {
+          // the other tasks had that long
+        }
       };
       static_assert(GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE % 16 == 0 && GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0,
                     "reads must be whole AES blocks");

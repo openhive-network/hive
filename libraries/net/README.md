@@ -64,7 +64,8 @@ advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`:
 send queue is not overdue, and none is longer than the request timeout; only requests younger than the request timeout
 count, towards the outstanding ones and towards the next request's deadline. While a copy is arriving at a rate that
 completes it within the request timeout of the block's first request, the block is not re-asked before then; a copy
-arriving slower holds nothing. A copy that completes past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
+arriving slower holds nothing. A block message arriving from a peer is taken for the copy of the first of its written
+block requests (`requested_items::oldest_written_block_request()`), so it holds no block requested after that one. A copy that completes past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
 `BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time. A slow peer is asked later, not punished. Strikes
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
 replies), and only once another peer delivered that item and it passed validation within
@@ -357,7 +358,10 @@ Inbound connections are admitted at accept (`node_impl::get_inbound_connection_r
 `host_limit_exempt_subnets` is always taken on and is neither counted nor closed below. The others that hold no slot,
 those handshaking and those whose hello we didn't accept that are closing, until their socket is closed, are bounded
 per host (`MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST`, unless `maximum_connections_per_host` is 0) and then node-wide
-(`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`). One past the per-host bound is closed at once. Past the node-wide bound,
+(`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`). One past the per-host bound is closed at once. That bound counts an IPv6
+/64 (`IPV6_HANDSHAKING_HOST_PREFIX_LENGTH`) as one host, not the /48 of the per-host limit, so nodes in one provider
+/48 that redial us at once are taken on; a host already holding the per-host limit of accepted connections has one
+handshaking at a time, its /48 counted. Past the node-wide bound,
 one of those held that sent no hello is closed for it (`select_handshaking_connection_to_close()`): the oldest of the
 network group (IPv4 /16, IPv6 /32, `connection_network_group_of()`) that holds the most of them. Key exchange and time
 or address requests don't count, a hello does: the new connection is closed at once only when every one held sent its
@@ -390,7 +394,8 @@ before.
 ## The peer database
 
 `peer_database` holds at most `MAX_PEERDB_SIZE` records (1000), in memory as in `peers.json`. A new endpoint past it
-takes the place of the record seen least recently (`last_seen_time`), but never that of an endpoint we hold a
+takes the place of the record seen least recently (`last_seen_time`, never later than now: a time a peer gives that
+lies ahead is stored, and loaded from the file, as now), but never that of an endpoint we hold a
 connection to (active, handshaking or closing) or one the operator configured (seed, add-node), and that of an endpoint
 that answered our dial only for another one that did; with no such place an endpoint only heard of is not stored, and
 a kept one is stored anyway. Its endpoint index is keyed with `p2p_endpoint_hash` (SipHash under the per-process key of
@@ -504,8 +509,12 @@ limit connections beyond the host, while the per-host cap is not 0:
   one more at a time, so with one group available every slot can be filled from it;
 * inbound: a hello from a peer dialing us is rejected with `too_many_connections_from_host` ("nodes on your network")
   when its group holds `MAXIMUM_GROUP_SHARE_PERCENT` (25 %) of `maximum_number_of_connections`, rounded up, of the
-  connections whose hello we accepted, inbound and outbound (50 of the default 200), and a connection from such a
-  group is closed at accept.
+  inbound connections whose hello we accepted (50 of the default 200; the connections we dialed don't count), and a
+  connection from such a group is closed at accept. With `relax_per_host_limit` set, the share gives way when the
+  connections held and the peer database's candidates span fewer groups than it takes to fill
+  `maximum_number_of_connections` under it: a group may then hold `maximum_number_of_connections` divided by the
+  groups there are, rounded up (`get_relaxed_connections_per_group()`), so a testnet or a private network in one /16
+  takes inbound peers up to its maximum.
 
 Addresses in `host_limit_exempt_subnets` and loopback are outside both and don't count. Seed and add-node targets are
 not refused by either when the node dials them, and aren't counted in the network groups, but a connection to one
@@ -631,7 +640,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC` | `15` | s | handshake must finish within it | reasoned |
 | `GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC` | `1` | s | inbound key exchange must finish within it (checked once a second) | reasoned |
 | `GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS` | `32` | connections | inbound connections before hello (closing ones too), node-wide; past it the oldest without a hello of the largest network group gives way | unvalidated |
-| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host; past it the new one is closed | unvalidated |
+| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host (an IPv6 /64); past it the new one is closed | unvalidated |
+| `GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH` | `64` | bits | IPv6 prefix counted as one host by the handshaking per-host bound | reasoned |
 | `GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC` | `60` | s | log rate | n/a |
 | `GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS` | `100` | ms | wait after a failed accept (over 10 ms, which fc::usleep only yields for) | reasoned |
 | `GRAPHENE_NET_ACCEPT_FAILURE_LOG_INTERVAL_SEC` | `60` | s | log rate | n/a |
@@ -641,11 +651,12 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH` | `512` | bytes | closing reason kept and logged; its exception is not decoded | reasoned |
 | `GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE` | `(2 * 1024)` | bytes | buffers before hello | measured: heap per handshaking connection about 62 KB against 211-232 KB with the full buffers |
 | `GRAPHENE_NET_CONNECTION_BUFFER_SIZE` | `(64 * 1024)` | bytes | buffers after hello | reasoned |
+| `GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS` | `10` | ms | longest a read loop waits for the task it posts when it yields (every 256 messages); fc runs that task in posting order, so this only bounds a scheduler that would apply its lowest priority | reasoned |
 | `GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH` | `48` | bits | IPv6 prefix counted as one host | reasoned |
 | `GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS_PER_HOST` | `2` | connections | default maximum_connections_per_host | unvalidated |
 | `GRAPHENE_NET_DEFAULT_RESERVED_ADDRESS_FAMILY_PERCENT` | `25` | % of desired | default reserved_address_family_percent | unvalidated |
 | `GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP` | `2` | connections | dialed connections per network group while other groups have candidates | reasoned |
-| `GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT` | `25` | % of maximum | accepted connections one network group may hold for an inbound hello | reasoned: 50 of the default 200 |
+| `GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT` | `25` | % of maximum | accepted inbound connections one network group may hold for an inbound hello, more when too few groups exist | reasoned: 50 of the default 200 |
 | `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC` | `60` | s | wait before redialing a peer whose address pair is still in use | reasoned: Linux TIME_WAIT |
 | `GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_HOST_LIMIT_RELAXED_LOG_INTERVAL_SEC` | `600` | s | log rate | n/a |
