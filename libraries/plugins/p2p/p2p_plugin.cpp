@@ -97,6 +97,7 @@ public:
 
   // node_delegate interface
   virtual bool has_item( const graphene::net::item_id& ) override;
+  virtual bool is_unchecked_block( const graphene::net::item_hash_t& block_id ) override;
   virtual graphene::net::block_handling_result handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool) override;
   virtual void submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
                                   graphene::net::transaction_validated_callback on_validated) override;
@@ -170,6 +171,11 @@ bool p2p_plugin_impl::has_item( const graphene::net::item_id& id )
   FC_CAPTURE_LOG_AND_RETHROW( (id) )
 }
 
+bool p2p_plugin_impl::is_unchecked_block( const graphene::net::item_hash_t& block_id )
+{
+  return chain.is_unchecked_block( block_id );
+}
+
 graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool sync_mode)
 { try {
   if( shutdown_helper.is_running() )
@@ -205,7 +211,11 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
         else
           p2p_block_ctrl = std::make_shared<chain::p2p_block_flow_control>(full_block, skip_flags);
         const bool switched_forks = chain.accept_block(p2p_block_ctrl, sync_mode);
-        if (p2p_block_ctrl->ignored())
+        if (p2p_block_ctrl->refused())
+          result = graphene::net::block_handling_result::refused;
+        else if (p2p_block_ctrl->kept_unchecked())
+          result = graphene::net::block_handling_result::kept_unchecked;
+        else if (p2p_block_ctrl->ignored())
           result = graphene::net::block_handling_result::ignored;
         else if (switched_forks)
           result = graphene::net::block_handling_result::switched_forks;
@@ -688,6 +698,11 @@ void p2p_plugin::plugin_finalize_startup()
     }
     my->node->load_configuration(get_app().data_dir() / "p2p");
     my->node->set_node_delegate( &(*my) );
+    // blocks kept unchecked were not relayed; on the writer thread, which the p2p thread may be waiting for
+    my->chain.set_block_release_callback( [this]( const std::shared_ptr<hive::chain::full_block_type>& full_block )
+    {
+      broadcast_block_without_waiting( full_block );
+    } );
 
     if( my->endpoint )
     {
@@ -831,6 +846,8 @@ void p2p_plugin::plugin_pre_shutdown() {
     // exit uncleanly.
     elog("P2P shutdown timed out before all blocks/transactions were processed: ${e}", (e));
   }
+
+  my->chain.set_block_release_callback( {} );
 
   ilog("P2P Plugin: terminating p2p tasks");
   if( my->retry_unresolved_seeds_task.valid() )

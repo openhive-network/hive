@@ -284,6 +284,7 @@ namespace graphene { namespace net {
       hive::protocol::chain_id_type get_new_chain_id() const override;
       hive::protocol::chain_id_type get_chain_id() const override;
       bool has_item( const net::item_id& id ) override;
+      bool is_unchecked_block( const item_hash_t& block_id ) override;
       void handle_message( const message& ) override;
       block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) override;
       void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
@@ -473,6 +474,8 @@ namespace graphene { namespace net {
       std::unordered_set<peer_connection_ptr>                     _terminating_connections;
 
       boost::circular_buffer<item_hash_t> _most_recent_blocks_accepted; // the /n/ most recent blocks we've accepted (currently tuned to the max number of connections)
+      /// ids and legacy message hashes of the blocks the client refused last (GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED)
+      boost::circular_buffer<item_hash_t> _recently_refused_blocks;
       disconnect_breaker _invalid_block_disconnect_breaker{GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_COUNT,
                                                            fc::seconds(GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_WINDOW_SEC)};
       disconnect_breaker _block_body_mismatch_disconnect_breaker{GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_COUNT,
@@ -856,9 +859,12 @@ namespace graphene { namespace net {
         known,               // we already have this exact block (main chain or fork database)
         dead_fork,           // at or below our last irreversible block and not ours: can never apply
         fetchable,           // plausible block we don't have
-        implausible_future   // claims a height so far past our head it can't be a real new block
+        implausible_future,  // claims a height so far past our head it can't be a real new block
+        refused              // the client refused it recently (block_handling_result::refused)
       };
       block_id_classification classify_advertised_block_id(const item_hash_t& block_id_hash);
+      bool is_recently_refused_block(const item_hash_t& item_hash) const;
+      void record_refused_block(const std::shared_ptr<full_block_type>& full_block);
       bool stalled_head_resync_due(peer_connection* peer);
       uint32_t highest_block_number_known_for_peer(const peer_connection& peer);
       void restart_sync_if_head_stalled();
@@ -1087,6 +1093,7 @@ namespace graphene { namespace net {
       _recent_block_interval_in_seconds(HIVE_BLOCK_INTERVAL),
       _user_agent_string(user_agent),
       _most_recent_blocks_accepted(GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS),
+      _recently_refused_blocks(2 * GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED),
       _sync_item_type(block_message_type),
       _total_number_of_unfetched_items(0),
       _rate_limiter(0, 0),
@@ -5013,6 +5020,9 @@ namespace graphene { namespace net {
                    ("hash", item_hash)("endpoint", originating_peer->get_remote_endpoint()));
               skip_this_item = true;
               break;
+            case block_id_classification::refused:
+              skip_this_item = true; // we had it and refused it
+              break;
             case block_id_classification::implausible_future:
               if (stalled_head_resync_due(originating_peer))
               {
@@ -5037,7 +5047,7 @@ namespace graphene { namespace net {
           {
             // then it's a legacy_block_message_hash: it has no embedded block number, so the
             // recent-message cache remains the only dedupe available for these peers
-            if (_block_message_cache.contains_item(item_hash))
+            if (_block_message_cache.contains_item(item_hash) || is_recently_refused_block(item_hash))
               continue;
           }
         }
@@ -5387,11 +5397,34 @@ namespace graphene { namespace net {
       refresh_cached_chain_state();
       if (block_num > _cached_head_block_num + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS)
         return block_id_classification::implausible_future;
+      if (is_recently_refused_block(block_id_hash))
+        return block_id_classification::refused;
       if (_delegate->has_item(item_id(block_message_type, block_id_hash)))
         return block_id_classification::known;
       if (block_num <= _cached_last_irreversible_block_num)
         return block_id_classification::dead_fork;
       return block_id_classification::fetchable;
+    }
+
+    bool node_impl::is_recently_refused_block(const item_hash_t& item_hash) const
+    {
+      VERIFY_CORRECT_THREAD();
+      return std::find(_recently_refused_blocks.begin(), _recently_refused_blocks.end(), item_hash) != _recently_refused_blocks.end();
+    }
+
+    // so a block the client refused is not fetched again from the other peers that advertise it, by either of its names
+    void node_impl::record_refused_block(const std::shared_ptr<full_block_type>& full_block)
+    {
+      VERIFY_CORRECT_THREAD();
+      const item_hash_t& block_id = full_block->get_block_id();
+      const item_hash_t& legacy_block_message_hash = full_block->get_legacy_block_message_hash();
+      if (!is_recently_refused_block(block_id))
+      {
+        _recently_refused_blocks.push_back(block_id);
+        _recently_refused_blocks.push_back(legacy_block_message_hash);
+      }
+      _items_to_fetch.get<item_id_index>().erase(item_id(block_message_type, block_id));
+      _items_to_fetch.get<item_id_index>().erase(item_id(block_message_type, legacy_block_message_hash));
     }
 
     // Decide whether an implausible_future advertisement from this peer should restart sync
@@ -6015,13 +6048,16 @@ namespace graphene { namespace net {
       {
         fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
         const block_handling_result result = _delegate->handle_block(full_block, true);
+        const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
+        if (result == block_handling_result::refused)
+          record_refused_block(full_block);
 
         if (block_number % 1000 == 0)
           ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
 
-        // a block only stored on a shorter fork was not validated, so it isn't recorded as accepted
+        // a block only stored on a shorter fork (or not at all) was not validated, so it isn't recorded as accepted
         // (later copies are still recognized as known through has_item())
-        if (result != block_handling_result::ignored)
+        if (validated)
           _most_recent_blocks_accepted.push_back(block_id);
         refresh_cached_chain_state();
 
@@ -6029,13 +6065,13 @@ namespace graphene { namespace net {
         // as in process_block_during_normal_operation(): the delivering peer's copy matched its header, but a block
         // only stored on a shorter fork was not validated, so it says nothing about the peer
         if (const peer_connection_ptr delivering_peer = item.delivering_peer.lock())
-          if (result != block_handling_result::ignored)
+          if (validated)
           {
             delivering_peer->restore_block_fetching_priority();
             record_block_delivered_by(delivering_peer.get());
             record_requested_delivery(delivering_peer.get());
           }
-        if (result != block_handling_result::ignored)
+        if (validated)
         {
           const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
           const node_id_t delivered_by = delivering_peer ? delivering_peer->node_id : node_id_t();
@@ -6572,6 +6608,15 @@ namespace graphene { namespace net {
                   (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())(legacy_block_message_hash));
           const block_handling_result result = _delegate->handle_block(full_block, false);
           message_validated_time = fc::time_point::now();
+          if (result == block_handling_result::refused || result == block_handling_result::kept_unchecked)
+          {
+            // honest peers relay such blocks without checking them, so the peer is neither blamed nor credited, and
+            // the block is neither cached nor advertised
+            if (result == block_handling_result::refused)
+              record_refused_block(full_block);
+            dlog("block ${block_num} (id:${block_id}) was not accepted to be relayed", (block_num)(block_id));
+            return;
+          }
           block_applied = result != block_handling_result::ignored;
           // the peer's copy matched its header, so its earlier bad copy no longer makes it a source of last resort.  A
           // block only stored on a shorter fork was not validated, and is no block we could use: it neither lifts a
@@ -6616,6 +6661,9 @@ namespace graphene { namespace net {
           if (late)
             record_late_block_copy(originating_peer, item_id(block_message_type, block_id));
           if (!block_has_been_accepted) //if we haven't finished processing this block yet, don't talk to peers about it
+            return;
+          // a block kept unchecked is served to peers that ask for it, not advertised
+          if (!block_recently_accepted && _delegate->is_unchecked_block(block_id))
             return;
           // the peer answered our request within its deadline, only later than another peer: that is no withholding,
           // so a good source is not left out of block fetching for the demotion's length, again each time another is
@@ -9566,6 +9614,11 @@ namespace graphene { namespace net {
     bool statistics_gathering_node_delegate_wrapper::has_item( const net::item_id& id )
     {
       INVOKE_AND_COLLECT_STATISTICS(has_item, id);
+    }
+
+    bool statistics_gathering_node_delegate_wrapper::is_unchecked_block( const item_hash_t& block_id )
+    {
+      INVOKE_AND_COLLECT_STATISTICS(is_unchecked_block, block_id);
     }
 
     void statistics_gathering_node_delegate_wrapper::handle_message( const message& message_to_handle )

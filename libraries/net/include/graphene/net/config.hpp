@@ -613,6 +613,11 @@
 // generous clock skew and momentary head lag while rejecting fabricated far-future ids
 #define GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS                 20
 
+// how many blocks the client refused (block_handling_result::refused) are remembered, by block id and by legacy block
+// message hash, so they are not fetched again from every peer that advertises them.  The id covers the producer
+// signature, so no genuine block is ever refused under such an id
+#define GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED                     64
+
 // a block we asked a peer for during normal operation is asked of another peer that advertised it too once
 // every request for it outstanding is past its deadline, and the peers that kept us waiting are asked for blocks
 // only when no other peer has them (see peer_connection::is_block_fetching_deprioritized()).  Their requests stay

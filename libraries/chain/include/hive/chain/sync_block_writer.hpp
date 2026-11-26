@@ -8,6 +8,8 @@
 #include <hive/chain/database.hpp>
 #include <appbase/application.hpp>
 
+#include <mutex>
+
 namespace hive { namespace chain {
 
   class block_storage_i;
@@ -36,6 +38,7 @@ namespace hive { namespace chain {
       const uint32_t old_last_irreversible ) const override;
 
     void set_is_at_live_sync() { _is_at_live_sync = true; }
+    bool is_unchecked_block( const block_id_type& id ) const { return _fork_db.is_unchecked_block( id ); }
     void on_reindex_start();
     void on_reindex_end( const std::shared_ptr<full_block_type>& end_block );
     void close();
@@ -45,11 +48,39 @@ namespace hive { namespace chain {
             uint32_t skip, const block_flow_control* block_ctrl ) >;
     /// Returns number of block on head after popping.
     using pop_block_t = std::function< uint32_t ( const block_id_type end_block ) >;
+    /// Takes a block whose producer signature was checked once it was applied, after it was kept unchecked
+    using block_release_t = std::function< void ( const std::shared_ptr< full_block_type >& full_block ) >;
+
+    /**
+     * Sets what each block kept unchecked (fork_item::unchecked) is handed to once it is applied with its producer
+     * signature checked, other than the pushed block: in a fork switch once the switch succeeded.  Called on the
+     * writer thread; it must not block.  Thread safe
+     */
+    void set_block_release_callback( block_release_t release );
+
+    /**
+     * @brief The part of push_block() that the state with the pending transactions decides as the state of the head
+     *        block would: called before push_block(), it handles a block that doesn't change the state, so that the
+     *        pending transactions needn't be taken out and applied again.  That is a block on the head whose producer
+     *        signature doesn't match, refused as push_block() refuses it, and a block on another branch, not above the
+     *        head and building no stored branch, kept unchecked by push_block().
+     * @return true if the block was handled so, and push_block() is not to be called
+     */
+    bool push_block_without_state_change( const std::shared_ptr<full_block_type>& full_block,
+      const block_flow_control& block_ctrl, uint32_t state_head_block_num,
+      const block_id_type& state_head_block_id, uint32_t skip );
 
     /**
      * @brief A new block arrived and is being pushed into state. Check whether it extends current
      *        fork or creates another (longer one). Switch forks if necessary. Call provided
      *        callbacks to apply or pop any block in the process.
+     *        A block on the head whose producer signature doesn't match the key its witness has in the state is not
+     *        stored: refused (block_flow_control::on_fork_refuse()) when the block control refuses such blocks
+     *        quietly, left to fail when applied otherwise.  A block on another branch, or one that doesn't link,
+     *        unless signed with the key of a witness of the current or the next schedule, is kept unchecked
+     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()).  A block linked by the pushed one
+     *        that builds on the head once its parent is applied and doesn't match is removed with the blocks built on
+     *        it, without an exception.  Without skip_witness_signature only.
      * @param full_block the new block
      * @param block_ctrl use to report appropriate events
      * @param state_head_block_num refers to head block as stored in state
@@ -75,7 +106,8 @@ namespace hive { namespace chain {
      * @param original_head_block_number num of current/former (fork) head
      * @param apply_block_extended call when trying to build a fork
      * @param pop_block_extended call when trying to rewind a fork
-     * @return false if the switch was refused because it would pop the last irreversible block: nothing was popped
+     * @return false if the switch was refused because it would pop the last irreversible block, or the new branch
+     *         can't be followed down to the original one (its lower blocks are no longer stored): nothing was popped
      *         or applied, the head of the fork database is the original head again and the blocks of the new branch
      *         (and any built on them) are removed from it. True if the switch was made; a failed switch throws.
      */
@@ -89,11 +121,35 @@ namespace hive { namespace chain {
     /// irreversible block (no undo state is kept for it or below)
     uint32_t get_last_irreversible_block_num() const;
 
+    /// Throws block_body_mismatch_exception if the body of @p full_block doesn't match its header (unless skipped)
+    void check_merkle_root( const full_block_type& full_block, uint32_t skip ) const;
+    /// Whether @p full_block is signed with the key the witness it names has in the state
+    bool is_signed_by_named_witness( const full_block_type& full_block ) const;
+    /// is_signed_by_named_witness(), by a witness of the current or the next witness schedule
+    bool is_signed_by_scheduled_witness( const full_block_type& full_block ) const;
+    /// Logs, once per height, that @p full_block, built on the head, is not applied: its producer signature doesn't match
+    void log_refused_block( const full_block_type& full_block );
+    /// Stores @p full_block in the fork database (see fork_database::push_block()); nothing if it was dropped
+    item_ptr store_in_fork_db( const std::shared_ptr<full_block_type>& full_block, const block_flow_control& block_ctrl,
+                               bool unchecked );
+    /// Refuses the switch to the branch of @p new_head_block_id, making the original head the head again
+    bool refuse_switch( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
+                        const block_id_type& first_block_id, const block_id_type& original_head_block_id,
+                        const std::string& reason );
+    /// Clears the mark of the applied block @p item; true if it was unchecked and its signature was checked now
+    bool mark_checked( const item_ptr& item, uint32_t skip );
+    /// Hands @p full_blocks to the block release callback
+    void release_blocks( const std::vector< std::shared_ptr< full_block_type > >& full_blocks );
+
     block_storage_i&      _block_storage;
     fork_db_block_reader  _reader;
     fork_database         _fork_db;
     bool                  _is_at_live_sync = false;
     uint32_t              _last_refused_switch_head_num = 0; /// so a refused switch is logged once per height
+    uint32_t              _last_refused_block_num = 0; /// so a refused block is logged once per height
+    uint32_t              _last_collision_block_num = 0; /// so a block number collision is logged once per height
+    std::mutex            _block_release_mutex;
+    block_release_t       _block_release;
     database&             _db; /// Needed only for notification purposes.
     application&          _app; /// Needed only for notification purposes.
   };

@@ -402,6 +402,11 @@ namespace chain {
         * max-mempool-size trim), then it is never released.
         */
       bool relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction );
+      /**
+        * Whether a pending transaction updates the witness @p owner (or creates it): only then may its witness object
+        * in the state with the pending transactions differ from the one of the head block
+        */
+      bool is_witness_updated_by_pending_transactions( const account_name_type& owner ) const;
       using transaction_release_callback = std::function< void( const std::shared_ptr<full_transaction_type>& ) >;
       /// Sets what release_held_transactions() hands each released transaction to, oldest first, on the writer thread;
       /// it must not block.  Without one, released transactions are only counted as relayed.  Thread safe

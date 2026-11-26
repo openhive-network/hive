@@ -510,6 +510,14 @@ block_ptr with_bad_signature( const block_ptr& block )
   return hive::chain::full_block_type::create_from_signed_block( copy );
 }
 
+/// A copy of @p block at @p timestamp, signed with @p key (the key of its producer, for a block that only fails when applied)
+block_ptr with_timestamp( const block_ptr& block, fc::time_point_sec timestamp, const fc::ecc::private_key& key )
+{
+  hive::chain::signed_block copy = block->get_block();
+  copy.timestamp = timestamp;
+  return hive::chain::full_block_type::create_from_block_header_and_transactions( copy, block->get_full_transactions(), &key );
+}
+
 /// A copy of @p block with the same header, and so the same id, whose body doesn't match the header's transaction_merkle_root
 block_ptr with_corrupted_body( const block_ptr& block )
 {
@@ -1756,7 +1764,8 @@ BOOST_AUTO_TEST_CASE( rejected_block_of_departed_peer_test )
     staying->advertise( block_message_type, { item_hash_t( chain[ 5 ]->get_block_id() ) } );
     BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
 
-    const block_ptr bad = with_bad_signature( chain[ 6 ] );
+    // not after its parent, so it fails when applied
+    const block_ptr bad = with_timestamp( chain[ 6 ], chain[ 5 ]->get_block_header().timestamp, init_account_priv_key );
     auto leaving = make_peer( "peer that leaves while its block waits for the chain" );
     leaving->provide_blocks( { bad } );
     connect_active( *leaving );
@@ -5109,6 +5118,77 @@ BOOST_AUTO_TEST_CASE( fork_only_block_does_not_clear_strikes_test )
   } );
 }
 
+/// A block on the head whose producer signature doesn't match its witness's key is refused without blaming its
+/// sender: the connection stays, the block is neither advertised to an in-sync peer nor fetched again when another
+/// peer advertises it, and the genuine block of that height applies. Recent blocks, so the node would advertise them.
+BOOST_AUTO_TEST_CASE( block_with_mismatched_signature_refused_quietly_test )
+{
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+    auto observer = make_peer( "in-sync peer" );
+    connect_in_sync( *observer );
+
+    const block_ptr mismatched = with_bad_signature( chain[ 6 ] );
+    const item_hash_t mismatched_id( mismatched->get_block_id() );
+    auto sender = connect_live_peer( "peer relaying the block", { mismatched } );
+    sender->advertise( block_message_type, { mismatched_id } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( mismatched_id ); }, reply_timeout ) );
+    auto second = connect_live_peer( "second peer relaying the block", { mismatched } );
+    second->advertise( block_message_type, { mismatched_id } );
+    require_kept( *sender );
+    BOOST_CHECK_EQUAL( times_requested( *second, mismatched_id ), 0u );
+    BOOST_CHECK( !block_advertised( *observer, mismatched_id ) );
+    BOOST_CHECK( !get_block_reader().is_known_block( mismatched->get_block_id() ) );
+    BOOST_CHECK_EQUAL( get_block_num(), 6u );
+
+    auto holder = connect_live_peer( "peer delivering the chain", chain );
+    holder->advertise( block_message_type, { item_hash_t( chain[ 6 ]->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+    require_kept( *sender );
+  } );
+}
+
+/// A block on another branch signed with a key its witness doesn't have is kept unchecked: it is not advertised to an
+/// in-sync peer, while a block of that branch signed with the witness's key is, as before, and its sender is not
+/// blamed. A peer asking for it gets it. Recent blocks, so the node would advertise them.
+BOOST_AUTO_TEST_CASE( unchecked_block_served_but_not_advertised_test )
+{
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const std::vector< block_ptr > fork = generate_chain( 6, 6 );
+  const std::vector< block_ptr > chain = generate_chain( 6 );
+  BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+    auto observer = make_peer( "in-sync peer" );
+    connect_in_sync( *observer );
+
+    const block_ptr checked = fork[ 5 ];
+    const block_ptr unchecked = with_bad_signature( fork[ 5 ] );
+    auto sender = connect_live_peer( "peer relaying another branch", { checked, unchecked } );
+    sender->advertise( block_message_type, { item_hash_t( checked->get_block_id() ), item_hash_t( unchecked->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( unchecked->get_block_id() ); }, reply_timeout ) );
+    BOOST_REQUIRE( wait_until( [&]() { return block_advertised( *observer, checked->get_block_id() ); }, reply_timeout ) );
+    require_kept( *sender );
+    BOOST_CHECK( !block_advertised( *observer, unchecked->get_block_id() ) );
+    BOOST_CHECK( get_block_reader().is_known_block( unchecked->get_block_id() ) );
+    BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
+
+    observer->send( fetch_items_message( block_message_type, { unchecked->get_block_id() } ) );
+    BOOST_REQUIRE( observer->wait_for( compressed_block_message_type, reply_timeout ) );
+    const compressed_block_message served =
+      observer->received( compressed_block_message_type ).back().msg.as_compressed_block_message( *thread_pool );
+    BOOST_CHECK( served.full_block->get_block_id() == unchecked->get_block_id() );
+    require_kept( *observer );
+  } );
+}
+
 /// Connection limit (category 2): with maximum_number_of_connections connections, the next peer's hello is
 /// rejected with not_accepting_connections
 BOOST_AUTO_TEST_CASE( connection_limit_test )
@@ -5654,8 +5734,10 @@ BOOST_AUTO_TEST_CASE( disconnect_breakers_test )
         {
           senders.push_back( make_peer( "bad block sender" ) );
           test_peer& peer = *senders.back();
-          // each sender gets its own copy, so a bad signature gives each block another id
-          const block_ptr copy = bad ? bad : with_bad_signature( chain[ 5 ] );
+          // each sender gets its own copy, not after its parent (so it fails when applied) and each at another time,
+          // so each block has another id
+          const block_ptr copy = bad ? bad : with_timestamp( chain[ 5 ],
+            chain[ 4 ]->get_block_header().timestamp - HIVE_BLOCK_INTERVAL * i, init_account_priv_key );
           peer.provide_blocks( { copy } );
           connect_active( peer );
           peer.advertise( block_message_type, { copy->get_block_id() } );
