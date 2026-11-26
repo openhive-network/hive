@@ -55,10 +55,15 @@ delegate.
                                             validated: cache, advertise to our peers (the path repeats)
 ```
 
-Blocks are also advertised by id and fetched the same way; a block is asked of an idle, proven advertiser first and
-re-asked of another advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`: at 1, 3 and 7 s,
-at most `MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding), however much of a copy is arriving. A copy that completes
-past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
+Blocks are also advertised by id and fetched the same way; a block is asked of an idle, proven advertiser first (a
+block nobody was asked for yet goes to a peer that never delivered one, or a deprioritized one, only after
+`PROVEN_BLOCK_SOURCE_WAIT_MS`, so a proven peer that advertises it meanwhile is asked instead) and re-asked of another
+advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`: at 1, 3 and 7 s, at most
+`MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding). Deadlines run from when a request was written, so one still in our
+send queue is not overdue, and none is longer than the request timeout; only requests younger than the request timeout
+count, towards the outstanding ones and towards the next request's deadline. While a copy is arriving at a rate that
+completes it within the request timeout of the block's first request, the block is not re-asked before then; a copy
+arriving slower holds nothing. A copy that completes past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
 `BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time. A slow peer is asked later, not punished. Strikes
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
 replies), and only once another peer delivered that item and it passed validation within
@@ -465,6 +470,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS` | `20` | blocks | advertised ids past our head | inherited/reasoned |
 | `GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS` | `1000` | ms | first block request deadline (doubles) | reasoned |
 | `GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK` | `3` | requests | concurrent requests for one block | reasoned |
+| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block waits this long for a proven advertiser | reasoned |
 
 #### Withholding
 

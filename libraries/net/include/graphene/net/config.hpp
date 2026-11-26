@@ -588,20 +588,34 @@
 // only when no other peer has them (see peer_connection::is_block_fetching_deprioritized()).  Their requests stay
 // outstanding, so they may still deliver, and are judged by active_ignored_request_timeout as before.  The first
 // request for a block has this deadline, and each later one twice that of the one before (1 s, 2 s, 4 s, see
-// block_request_deadline()), so a large block on a slow link is not downloaded again every second.  At most
+// block_request_deadline()), so a large block on a slow link is not downloaded again every second; no deadline is
+// longer than active_ignored_request_timeout.  Only requests younger than active_ignored_request_timeout count: they
+// set the next request's deadline, and they are the outstanding ones.  At most
 // GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests for a block are outstanding: then we wait for a copy
-// or until one of them ends.  A block is propagated in well under a second, so k peers that withhold one in a
-// row cost us 1 s, 3 s, 7 s for k = 1, 2, 3; with three, the next is asked once the third one's deadline passes
-// (7 s after the first request) or, if later, when the first one's request is active_ignored_request_timeout old
-// (a request that old takes no place among the outstanding ones, whether or not it timed out).  Deadlines run from
-// when a request was written to the socket, and they pass however much of the block is arriving.  A copy that
-// completes after its request's deadline, whether we push it or have the block already, is late: it is no strike,
-// it only leaves the peer deprioritized for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, so others are asked first next
-// time (see node_impl::record_late_block_copy()).  A slow peer is asked later, not punished: a slow link of ours makes
-// every copy late, and the copies can't be told from withheld ones.
+// or until one of them ends or turns that old.  A block is propagated in well under a second, so k peers that
+// withhold one in a row cost us 1 s, 3 s, 7 s for k = 1, 2, 3; with three, the next is asked once the third one's
+// deadline passes, 7 s after the first request, by when the first request is too old to count (with the default
+// 6 s timeout), and the deadlines start again from the requests that still count.  A request that old no longer
+// keeps the block from being overdue either, however long a download still arriving keeps it alive.  Deadlines run
+// from when a request was written to the socket: one still in our send queue is not overdue.  While a copy from a peer
+// with an outstanding request is arriving at a rate that completes it within active_ignored_request_timeout of the
+// block's first request, the block is not asked of another advertiser before it completes (see
+// node_impl::rerequest_overdue_blocks()): a 2 MiB block on a link of ours slower than about 17 Mbit/s takes longer
+// than the first deadline, and is not fetched two or three times at once.  A copy arriving slower than that holds
+// nothing.  A copy that completes after its request's deadline, whether we push it or have the block already, is
+// late: it is no strike, it only leaves the peer deprioritized for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, so others
+// are asked first next time (see node_impl::record_late_block_copy()).  A slow peer is asked later, not punished: a
+// slow link of ours makes every copy late, and the copies can't be told from withheld ones.
 // Basis: reasoned.
 #define GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS                    1000
 #define GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK            3
+
+// a block nobody was asked for yet is asked of a peer that never delivered us a block on its connection, or that is
+// deprioritized for block fetching, only this long after the block was queued to be fetched (when a peer first
+// advertised it), so a proven peer that advertises it within that time is asked instead (see judge_fetch_candidate()).
+// Advertisements of a new block reach us from our peers within about one hop's latency of each other, well inside it.
+// Basis: reasoned.
+#define GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS                   250
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Withholding: the demotion pair and strikes.  Owner: node_impl::record_withholding_strike(),
@@ -702,8 +716,9 @@
 /**
  * A requested transaction times out (and the peer is dropped) once active_ignored_request_timeout_microseconds have
  * passed both since we asked for it and since the peer last delivered one we asked for, so a peer delivering a large
- * window over a slow link keeps it, but one answering that it doesn't have them does not.  A block times out from its
- * request, whatever the peer delivers meanwhile.  However steadily the peer delivers others, a transaction still
+ * window over a slow link keeps it, but one answering that it doesn't have them does not.  Other items the peer
+ * delivers don't extend a block's request (see GRAPHENE_NET_MAX_BLOCK_REQUEST_TIMEOUTS_WHILE_DOWNLOADING).  However
+ * steadily the peer delivers others, a transaction still
  * outstanding this many timeouts after we asked for it times out too.  With the default 6 s timeout that is 18 s,
  * well within GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES, so the peer is dropped while the records of who else
  * advertised what it held are still there to ask them.  18 s receives what a peer may owe us at the estimated

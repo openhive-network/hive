@@ -372,8 +372,9 @@ BOOST_AUTO_TEST_CASE( block_request_waits_while_its_message_arrives )
   BOOST_CHECK( with_transaction.timed_out( at( 6.1 ), timeout, &arriving ) == transaction );
 }
 
-/// A block request counts as sent from when the request for it was written to the socket, once it was; a request
-/// queued later is not marked written by an earlier one's write
+/// A block request counts as sent from when the request for it was written to the socket, and not before: while it
+/// waits in the send queue it is not sent at all.  A request queued later is not marked written by an earlier one's
+/// write
 BOOST_AUTO_TEST_CASE( block_requests_sent_when_written )
 {
   const fc::time_point start = fc::time_point::now();
@@ -383,17 +384,17 @@ BOOST_AUTO_TEST_CASE( block_requests_sent_when_written )
 
   requested_items requested;
   requested.insert( first, at( 0 ), fc::seconds( 1 ) );
-  BOOST_CHECK( requested.block_request_sent( first ) == at( 0 ) ); // still queued
+  BOOST_CHECK( !requested.block_request_sent( first ) ); // still queued
   requested.insert( second, at( 1 ), fc::seconds( 1 ) );
   // the request for the first, queued at once, is written after half a second in the queue
   requested.record_block_requests_written( at( 0.01 ), at( 0.5 ) );
   BOOST_CHECK( requested.block_request_sent( first ) == at( 0.5 ) );
-  BOOST_CHECK( requested.block_request_sent( second ) == at( 1 ) );
+  BOOST_CHECK( !requested.block_request_sent( second ) );
   requested.record_block_requests_written( at( 1.01 ), at( 2 ) );
   BOOST_CHECK( requested.block_request_sent( first ) == at( 0.5 ) );
   BOOST_CHECK( requested.block_request_sent( second ) == at( 2 ) );
   requested.erase( requested.find( first ) );
-  BOOST_CHECK( requested.block_request_sent( first ) == fc::time_point() );
+  BOOST_CHECK( !requested.block_request_sent( first ) );
 }
 
 /// The requested items count their transactions, which is what the window is judged on, and the blocks apart.

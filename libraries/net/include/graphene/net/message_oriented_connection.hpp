@@ -45,8 +45,8 @@ namespace graphene { namespace net {
   struct message_in_progress
   {
     uint32_t msg_type = 0;
-    /// the size of the payload, from the header
-    uint32_t size = 0;
+    /// the bytes of the message that had arrived when its header was read, the header included
+    uint64_t bytes_with_header = 0;
     /// the bytes of the message read so far, header and padding included
     uint64_t bytes_read = 0;
     /// the size of the message on the wire, header and padding included

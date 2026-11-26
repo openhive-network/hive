@@ -119,6 +119,7 @@ def _format_counters(role: str, counters: dict[str, Any] | None) -> list[str]:
             f"{requests['byte_cap_bound']:.0f} ({_fmt(requests['byte_cap_bound_pct'], 1)}%)"
         ),
         *_format_withholding(counters.get("withholding"), indent),
+        *_format_block_fetching(counters.get("block_fetching"), indent),
     ]
 
 
@@ -128,10 +129,16 @@ def _format_withholding(withholding: dict[str, float] | None, indent: str) -> li
     return [
         (
             f"{indent}withholding {withholding['not_available_answers']:.0f} not available, "
-            f"{withholding['busy_answers']:.0f} busy, {withholding['late_block_copies']:.0f} late block copies, "
+            f"{withholding['busy_answers']:.0f} busy, "
             f"{withholding['strikes']:.0f} strikes, {withholding['disconnects']:.0f} disconnects for strikes"
         )
     ]
+
+
+def _format_block_fetching(block_fetching: dict[str, float] | None, indent: str) -> list[str]:
+    if block_fetching is None:
+        return []
+    return [f"{indent}block fetching {block_fetching['late_block_copies']:.0f} late block copies"]
 
 
 def _format_all_counters(summary: dict[str, Any]) -> list[str]:

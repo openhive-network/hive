@@ -227,8 +227,9 @@ namespace graphene { namespace net {
 
           const size_t size_with_padding = 16 * ((sizeof(message_header) + m.size + 15) / 16);
           // the bytes buffered past the header may already hold part of the message, or all of it
-          _message_in_progress = message_in_progress{m.msg_type, m.size, std::min<uint64_t>(buffer_end - buffer_begin, size_with_padding),
-                                                     size_with_padding, last_read_time, last_read_time};
+          const uint64_t bytes_with_header = std::min<uint64_t>(buffer_end - buffer_begin, size_with_padding);
+          _message_in_progress = message_in_progress{m.msg_type, bytes_with_header, bytes_with_header, size_with_padding,
+                                                     last_read_time, last_read_time};
           if (size_with_padding <= read_buffer_size)
           {
             buffer_at_least(size_with_padding);

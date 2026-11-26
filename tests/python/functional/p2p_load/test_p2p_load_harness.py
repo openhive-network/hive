@@ -401,9 +401,11 @@ def _p2p_statistics(logged_at: int, requested: int, examined: int, completions: 
         "withholding": {
             "not_available_answers": 4,
             "busy_answers": 3,
-            "late_block_copies": 2,
             "strikes": 1,
             "disconnects": 0,
+        },
+        "block_fetching": {
+            "late_block_copies": 2,
         },
     }
     prefix = f"{_log_time(logged_at, 3)} node.cpp:2190                  statistics_report_loop ] "
@@ -527,12 +529,13 @@ def test_report_of_a_finished_run(tmp_path: Path, relay_format: str) -> None:
     assert witness["withholding"] == {
         "not_available_answers": 8,
         "busy_answers": 6,
-        "late_block_copies": 4,
         "strikes": 2,
         "disconnects": 0,
     }
+    assert witness["block_fetching"] == {"late_block_copies": 4}
     assert "p2p stats witness" in report.format_summary(summary)
     assert "2 strikes, 0 disconnects for strikes" in report.format_summary(summary)
+    assert "block fetching 4 late block copies" in report.format_summary(summary)
 
 
 def test_a_report_names_the_colonies_with_their_own_mix_or_start(tmp_path: Path) -> None:
