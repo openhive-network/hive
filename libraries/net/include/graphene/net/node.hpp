@@ -345,13 +345,15 @@ namespace graphene { namespace net {
           *  @brief Called when a new transaction comes in from the network; hands it over for validation
           *         without waiting for the result
           *
-          *  Transactions are validated in the order they are submitted.  Once one is validated, @p on_validated
-          *  is called; if it reports no error, the transaction is safe to broadcast on.
+          *  Transactions are validated in the order they are submitted, but for fast-confirms, which the client may
+          *  validate ahead of the others.  Once one is validated, @p on_validated is called; if it reports no error,
+          *  the transaction is safe to broadcast on.  @p originating_peer is the peer that delivered it
           *
           *  @throws exception if the transaction can't be submitted (e.g. the client is shutting down);
           *          @p on_validated is not called then
           */
          virtual void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                                         const node_id_t& originating_peer,
                                          transaction_validated_callback on_validated) = 0;
 
          /**

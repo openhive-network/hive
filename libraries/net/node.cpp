@@ -302,6 +302,7 @@ namespace graphene { namespace net {
       void handle_message( const message& ) override;
       block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) override;
       void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                              const node_id_t& originating_peer,
                               transaction_validated_callback on_validated) override;
       std::vector<item_hash_t> get_block_ids(const std::vector<item_hash_t>& blockchain_synopsis,
                                              uint32_t& remaining_item_count,
@@ -713,6 +714,8 @@ namespace graphene { namespace net {
       uint64_t expected_transaction_bytes(const peer_connection& peer) const;
       /// the largest transaction the chain accepts now (node_delegate::get_maximum_transaction_size()), no limit while unknown
       size_t largest_transaction_size() const;
+      /// how many more transactions @p peer may be asked for below GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER
+      static size_t unjudged_transaction_room(const peer_connection& peer);
       /**
        * Asks another peer that advertised it for each block whose outstanding requests are all past their deadlines
        * (see block_request_deadline()), while fewer than GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK are, and
@@ -1921,8 +1924,9 @@ namespace graphene { namespace net {
         if (transaction_fetching_inhibited && peer->fetch_candidates.has_transactions() &&
             peer->transaction_fetching_inhibited_until > pass_start)
           next_peer_unblocked_time = std::min(peer->transaction_fetching_inhibited_until, next_peer_unblocked_time);
-        const size_t window = transaction_fetch_window(transaction_fetching_inhibited, in_flight, in_flight_cap,
-                                                       peer->received_transaction_size.transactions_to_request(peer->items_requested_from_peer.transactions()));
+        const size_t window = std::min(transaction_fetch_window(transaction_fetching_inhibited, in_flight, in_flight_cap,
+                                                                peer->received_transaction_size.transactions_to_request(peer->items_requested_from_peer.transactions())),
+                                       unjudged_transaction_room(*peer));
         const size_t max_transactions = gate.transactions_to_request(window, [&]() { return has_transaction_to_fetch(peer); });
         if (max_transactions == 0 && !peer->fetch_candidates.has_blocks())
           continue;
@@ -2084,6 +2088,12 @@ namespace graphene { namespace net {
     uint64_t node_impl::expected_transaction_bytes(const peer_connection& peer) const
     {
       return peer.received_transaction_size.recorded() ? peer.received_transaction_size.mean() : _validated_transaction_size.mean();
+    }
+
+    size_t node_impl::unjudged_transaction_room(const peer_connection& peer)
+    {
+      const size_t unjudged = size_t(peer.transactions_being_validated) + peer.items_requested_from_peer.transactions();
+      return unjudged < GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER ? GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER - unjudged : 0;
     }
 
     size_t node_impl::largest_transaction_size() const
@@ -7165,6 +7175,19 @@ namespace graphene { namespace net {
           _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
           return;
         }
+        // Nor is one with more signatures than the authorities it requires can use (the client refuses it too,
+        // database::process_non_fast_confirm_transaction()).  Quietly: the authority check, not the count, decides
+        // the transaction in a block, and since redundant signatures are allowed extra ones say nothing of the peer
+        if (!hive::chain::has_acceptable_pending_signature_count(*full_transaction))
+        {
+          dlog("refusing transaction ${trx} from peer ${peer}: ${signatures} signatures, at most ${max} usable",
+               ("trx", full_transaction->get_transaction_id())("peer", originating_peer->get_remote_endpoint())
+               ("signatures", full_transaction->get_transaction().signatures.size())
+               ("max", hive::chain::max_pending_transaction_signatures(*full_transaction)));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
         // a fast-confirm's one signature is checked only if the approval can change something, so it is not
         // recovered ahead in the worker threads
         if (!fast_confirm)
@@ -7178,18 +7201,20 @@ namespace graphene { namespace net {
         {
           // a transaction we asked for is submitted at once, whatever is in flight, so the peer's read loop never
           // waits for validation and its blocks are read as they come.  maximum_transactions_in_flight instead stops
-          // the fetch passes from requesting more (transaction_fetch_window()) until enough have been validated
+          // the fetch passes from requesting more (transaction_fetch_window()) until enough have been validated, and
+          // GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER from requesting more of this peer (unjudged_transaction_room())
           _transactions_in_flight.acquire(0);
           const fc::time_point submitted_time = message_receive_time;
           const uint32_t in_flight_cap = _node_configuration.maximum_transactions_in_flight;
           if (in_flight_cap != 0 && _transactions_in_flight.in_flight() >= in_flight_cap && !_in_flight_cap_reached_since)
             _in_flight_cap_reached_since = message_receive_time;
           _statistics.record_submission(_transactions_in_flight.in_flight());
+          ++originating_peer->transactions_being_validated;
           try
           {
             dlog("passing message containing transaction ${trx} to client", ("trx", full_transaction->get_transaction_id()));
             transaction_completion completion{full_transaction, message_hash, message_receive_time, originating_peer->node_id, submitted_time};
-            _delegate->submit_transaction(full_transaction,
+            _delegate->submit_transaction(full_transaction, originating_peer->node_id,
               [completions = _transaction_completions, completion](const fc::exception_ptr& error, bool relay) {
                 transaction_completion validated = completion;
                 validated.validated_time = fc::time_point::now();
@@ -7201,6 +7226,7 @@ namespace graphene { namespace net {
           catch (...)
           {
             _transactions_in_flight.release(1);
+            --originating_peer->transactions_being_validated;
             throw;
           }
         }
@@ -7233,10 +7259,19 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       const std::deque<transaction_completion> completions = _transaction_completions->take_all();
+      bool peer_below_unjudged_bound = false;
       for (const transaction_completion& completion : completions)
       {
         _statistics.record_completion(completion.validated_time - completion.submitted_time);
         _transaction_bytes_being_validated -= completion.full_transaction->get_transaction_size();
+        // a peer that reconnected under the same node id since counts only its new connection's submissions
+        if (const peer_connection_ptr originating_peer = get_peer_by_node_id(completion.originating_peer);
+            originating_peer && originating_peer->transactions_being_validated > 0)
+        {
+          if (unjudged_transaction_room(*originating_peer) == 0)
+            peer_below_unjudged_bound = true;
+          --originating_peer->transactions_being_validated;
+        }
         try
         {
           apply_transaction_completion(completion);
@@ -7264,7 +7299,7 @@ namespace graphene { namespace net {
         _in_flight_cap_reached_since.reset();
         trigger_fetch_items_loop(false);
       }
-      else if (!completions.empty() && std::exchange(_fetch_bound_by_in_flight_cap, false))
+      else if (!completions.empty() && (std::exchange(_fetch_bound_by_in_flight_cap, false) || peer_below_unjudged_bound))
         trigger_fetch_items_loop(false);
     }
 
@@ -9693,7 +9728,7 @@ namespace graphene { namespace net {
                        destination_node->delegate->handle_block(full_block, false);
                      },
                      [&](const std::shared_ptr<full_transaction_type>& full_transaction) {
-                       destination_node->delegate->submit_transaction(full_transaction, [](const fc::exception_ptr&, bool) {});
+                       destination_node->delegate->submit_transaction(full_transaction, node_id_t(), [](const fc::exception_ptr&, bool) {});
                      }
                    }, message_to_deliver);
       }
@@ -9814,9 +9849,10 @@ namespace graphene { namespace net {
     }
 
     void statistics_gathering_node_delegate_wrapper::submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                                                                        const node_id_t& originating_peer,
                                                                         transaction_validated_callback on_validated)
     {
-      INVOKE_AND_COLLECT_STATISTICS(submit_transaction, full_transaction, std::move(on_validated));
+      INVOKE_AND_COLLECT_STATISTICS(submit_transaction, full_transaction, originating_peer, std::move(on_validated));
     }
 
     std::vector<item_hash_t> statistics_gathering_node_delegate_wrapper::get_block_ids(const std::vector<item_hash_t>& blockchain_synopsis,

@@ -152,7 +152,12 @@ waits and its blocks are read as they arrive. A fetch pass counts against the ca
 validation, those requested and not received yet, and those it requests itself: each peer's window is at most the room
 left (`transaction_fetch_window()`), and the pass stops requesting transactions once the room is used up, so the
 count never exceeds the cap however many peers there are. A validation result after a pass that used up the room
-wakes the next one. With the fetch gate off, the default, this cap and the
+wakes the next one. Each peer's share of that count is bounded too: the transactions it delivered that wait for
+validation and those requested from it and not received yet are at most `MAX_UNJUDGED_TRANSACTIONS_PER_PEER` (1,600,
+twice the item window). A peer at it is asked for no more transactions, and is kept, its blocks fetched as always, until
+validation results bring it below; the first such result wakes the fetch loop. With the default cap of 10,000, one
+peer so takes at most about a sixth of it, and the cap is reached only with seven peers at their bound; a cap set
+below 1,600 is reached first. With the fetch gate off, the default, these bounds and the
 per-peer windows bound how much the node takes in ahead of validation. With a gate threshold set, the gate's headroom
 (which counts the bytes being validated) normally keeps the count far below the cap; the cap then matters when
 validation stops while the gated minimum keeps fetching. The statistics
@@ -166,6 +171,20 @@ is refused before any key is recovered: the item is recorded as failed, so it is
 kept, as older nodes relay such messages. Only the bytes a transaction was decoded from count, as only they make its
 message hash; bytes a `trx_message` carries past them are dropped at decoding, neither kept nor relayed, so a padded
 copy of an approval is taken as the approval itself and does not keep the node from it.
+
+Neither is a transaction with more signatures than the authorities it requires can use
+(`hive::chain::max_pending_transaction_signatures()`): the authority check matches keys in the authorities the
+operations require and in at most `HIVE_MAX_SIG_CHECK_ACCOUNTS` (125) account authorities nested in them, each
+matching at most `HIVE_MAX_AUTHORITY_MEMBERSHIP` (40) keys, and one key per required witness, so a transfer takes at
+most (1 + 125) * 40 = 5,040. At 65 bytes a signature, only a voted block size above about 320 KiB makes room for more.
+Such a transaction is recorded as failed and the peer kept; the client refuses it the same way at the API and in its
+pending path, and judges it in a block by the authority check alone. No peer is penalised for a transaction the client
+refuses.
+
+The client's writer serves blocks first, then fast-confirms (one `witness_block_approve_operation` of the shape above),
+then the other transactions, each in the order handed over. Each sender, the peer that delivered them, has at most
+2 * `HIVE_MAX_WITNESSES` fast-confirms in that lane; its further ones take the ordinary queue, so one sender's do not
+delay another's.
 
 ## Relaying and the fetch gate
 
@@ -606,6 +625,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 |---|---|---|---|---|
 | `GRAPHENE_NET_MAX_TRANSACTIONS_PER_PEER_DURING_NORMAL_OPERATION` | `400` | transactions | one request | reasoned |
 | `GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER` | `(2 * MAX_TRANSACTIONS_PER_PEER_DURING_NORMAL_OPERATION)` | transactions | per-peer item window | derived: two requests |
+| `GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER` | `(2 * MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER)` | transactions | per-peer share of the transactions in flight: submitted and not judged, plus requested and not received | derived: 2 * GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER |
 | `GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER` | `TRANSACTION_BUDGET_BYTES` | bytes | per-peer byte window | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
 | `GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH` | `TRANSACTION_BUDGET_BYTES` | bytes | one request | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
 | `GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE` | `(64 * 1024)` | bytes | starting guess of a peer's mean transaction size, not a bound | unvalidated |

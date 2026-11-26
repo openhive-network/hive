@@ -659,6 +659,8 @@ bool database::is_fast_confirm_transaction(const std::shared_ptr<full_transactio
   */
 void database::process_non_fast_confirm_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip )
 {
+  // before any key is recovered, and outside the rethrow below, which captures the whole transaction
+  require_acceptable_pending_signature_count( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {

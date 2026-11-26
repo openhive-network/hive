@@ -100,6 +100,7 @@ public:
   virtual bool is_unchecked_block( const graphene::net::item_hash_t& block_id ) override;
   virtual graphene::net::block_handling_result handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool) override;
   virtual void submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
+                                  const graphene::net::node_id_t& originating_peer,
                                   graphene::net::transaction_validated_callback on_validated) override;
   virtual void handle_message( const graphene::net::message& ) override;
   virtual std::vector< graphene::net::item_hash_t > get_block_ids( const std::vector< graphene::net::item_hash_t >&, uint32_t&, uint32_t ) override;
@@ -277,6 +278,7 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
 } FC_CAPTURE_AND_RETHROW((sync_mode)) }
 
 void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
+                                         const graphene::net::node_id_t& originating_peer,
                                          graphene::net::transaction_validated_callback on_validated)
 {
   if (shutdown_helper.is_running())
@@ -285,8 +287,9 @@ void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full
     {
       action_catcher ac( shutdown_helper, hive_p2p_handler_type::HIVE_P2P_TRANSACTION_HANDLER );
 
-      chain.queue_transaction(std::make_shared<p2p_transaction_flow_control>(full_transaction, std::move(on_validated)),
-                              chain::chain_plugin::lock_type::fc);
+      auto trx_ctrl = std::make_shared<p2p_transaction_flow_control>(full_transaction, std::move(on_validated));
+      trx_ctrl->set_sender(std::string(originating_peer.begin(), originating_peer.end()));
+      chain.queue_transaction(trx_ctrl, chain::chain_plugin::lock_type::fc);
 
     } FC_CAPTURE_AND_RETHROW((full_transaction->get_transaction()))
   }

@@ -6,6 +6,8 @@
 
 #include <boost/thread/future.hpp>
 
+#include <string>
+
 namespace appbase {
   class application;
 }
@@ -35,6 +37,11 @@ public:
   // and released later (database::relay_or_hold()); one broadcast anyway is counted as relayed instead
   virtual bool can_be_held() const { return false; }
 
+  // who handed the transaction over: the peer that delivered it, or empty for one submitted locally (API, plugins).
+  // The chain plugin bounds each sender's fast-confirms in the writer's fast-confirm lane
+  void set_sender( std::string _sender ) { sender = std::move( _sender ); }
+  const std::string& get_sender() const { return sender; }
+
   const std::shared_ptr<full_transaction_type>& get_full_transaction() const { return tx; }
   const fc::exception_ptr& get_exception() const { return except; }
   bool should_relay() const { return relay; }
@@ -44,6 +51,7 @@ private:
   std::shared_ptr<full_transaction_type> tx;
   promise_ptr                            prom_ptr;
   fc::exception_ptr                      except;
+  std::string                            sender;
   bool                                   relay = true;
 };
 

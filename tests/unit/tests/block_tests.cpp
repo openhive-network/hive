@@ -1274,6 +1274,101 @@ BOOST_AUTO_TEST_CASE(fast_confirm_checked_before_key_recovery)
   }
 }
 
+// A transaction not in a block that carries more signatures than the authorities it requires can use
+// (max_pending_transaction_signatures()) is refused before any key is recovered, by an exception that doesn't carry it.
+// One with as many is taken, and so is a multisig of as many keys as one authority holds.  The refused one is accepted in
+// a block: there the authority check alone judges it, and redundant signatures are allowed
+BOOST_FIXTURE_TEST_CASE( pending_signature_count_bounded_before_key_recovery, clean_database_fixture )
+{
+  try
+  {
+    ACTORS( HIVE_asset( 10'000'000 ), (alice) );
+    fund( "alice", HIVE_asset( 10'000 ) );
+    std::vector< fc::ecc::private_key > multisig_keys;
+    authority multisig;
+    multisig.weight_threshold = HIVE_MAX_AUTHORITY_MEMBERSHIP;
+    for( int i = 0; i < HIVE_MAX_AUTHORITY_MEMBERSHIP; ++i )
+    {
+      multisig_keys.push_back( fc::ecc::private_key::regenerate( fc::sha256::hash( "multisig key " + std::to_string( i ) ) ) );
+      multisig.add_authority( multisig_keys.back().get_public_key(), 1 );
+    }
+    account_update_operation update;
+    update.account = "alice";
+    update.active = multisig;
+    update.memo_key = alice_private_key.get_public_key();
+    push_transaction( update, alice_private_key );
+    generate_block();
+    // room for a transaction of a few thousand signatures, set after the last block a witness schedule update could
+    // reset it in, and before pending holds anything that would undo it
+    db->modify( db->get_dynamic_global_properties(), [&]( dynamic_global_property_object& gpo )
+    {
+      gpo.set_maximum_block_size( HIVE_MAX_BLOCK_SIZE );
+    });
+
+    uint32_t transactions_built = 0; // each one expires a second before the one built before it, so they differ
+    const auto transfer = [&]( const account_name_type& from, const std::vector< fc::ecc::private_key >& keys )
+    {
+      transfer_operation op;
+      op.from = from;
+      op.to = HIVE_INIT_MINER_NAME;
+      op.amount = ASSET( "0.001 TESTS" );
+      signed_transaction tx;
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - ++transactions_built );
+      tx.set_reference_block( db->head_block_id() );
+      tx.operations.push_back( op );
+      // signed without keeping the signers' keys, so validation recovers them as for one received
+      full_transaction_ptr full_transaction = full_transaction_type::create_from_signed_transaction( tx, hive::protocol::pack_type::hf26, false );
+      full_transaction->sign_transaction( keys, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+      return full_transaction;
+    };
+    const auto recovered = []() { return full_transaction_type::get_number_of_signatures_recovered(); };
+
+    uint64_t recovered_before = recovered();
+    get_chain_plugin().push_transaction( transfer( "alice", multisig_keys ), 0 );
+    BOOST_CHECK_EQUAL( recovered() - recovered_before, multisig_keys.size() );
+
+    const size_t bound = max_pending_transaction_signatures( *transfer( HIVE_INIT_MINER_NAME, { init_account_priv_key } ) );
+    BOOST_REQUIRE_EQUAL( bound, size_t( ( 1 + HIVE_MAX_SIG_CHECK_ACCOUNTS ) * HIVE_MAX_AUTHORITY_MEMBERSHIP ) );
+    std::vector< fc::ecc::private_key > keys{ init_account_priv_key };
+    for( size_t i = 1; i < bound; ++i )
+      keys.push_back( fc::ecc::private_key::regenerate( fc::sha256::hash( "redundant signer " + std::to_string( i ) ) ) );
+    recovered_before = recovered();
+    get_chain_plugin().push_transaction( transfer( HIVE_INIT_MINER_NAME, keys ), 0 );
+    BOOST_CHECK_EQUAL( recovered() - recovered_before, bound );
+
+    keys.push_back( fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "one redundant signer too many" ) ) ) );
+    const full_transaction_ptr over_bound = transfer( HIVE_INIT_MINER_NAME, keys );
+    BOOST_REQUIRE_EQUAL( over_bound->get_transaction().signatures.size(), bound + 1 );
+    BOOST_REQUIRE( !has_acceptable_pending_signature_count( *over_bound ) );
+    recovered_before = recovered();
+    bool thrown = false;
+    try
+    {
+      get_chain_plugin().push_transaction( over_bound, 0 );
+    }
+    catch( const fc::exception& e )
+    {
+      thrown = true;
+      const std::string signature = fc::json::to_string( fc::variant( over_bound->get_transaction().signatures.front() ) );
+      BOOST_CHECK( e.to_detail_string().find( signature.substr( 1, signature.size() - 2 ) ) == std::string::npos );
+    }
+    BOOST_CHECK( thrown );
+    BOOST_CHECK_EQUAL( recovered(), recovered_before );
+    BOOST_CHECK( !db->is_known_transaction( over_bound->get_transaction_id() ) );
+
+    block_header header;
+    header.previous = db->head_block_id();
+    header.timestamp = db->get_slot_time( 1 );
+    header.witness = db->get_scheduled_witness( 1 );
+    const uint32_t block_num = db->head_block_num() + 1;
+    PUSH_BLOCK( get_chain_plugin(), header, { over_bound }, init_account_priv_key );
+    BOOST_REQUIRE_EQUAL( db->head_block_num(), block_num );
+    BOOST_CHECK( db->is_known_transaction( over_bound->get_transaction_id() ) );
+    BOOST_CHECK_GE( recovered() - recovered_before, bound + 1 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE(fast_confirm_plus_out_of_order_blocks)
 {
   try

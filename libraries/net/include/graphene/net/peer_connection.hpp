@@ -387,6 +387,9 @@ namespace graphene { namespace net
       // how many transactions this peer delivered on this connection that the chain accepted: the gated minimum's turns
       // go by it (see fetch_turn_order, GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS)
       uint64_t transactions_accepted = 0;
+      // transactions this peer delivered that were submitted for validation and whose results are not applied yet
+      // (see GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER)
+      uint32_t transactions_being_validated = 0;
       // item_not_available answers to items this peer advertised and we asked it for (see unavailable_item_strikes)
       graphene::net::unavailable_item_strikes unavailable_item_strikes;
       // "answered as not available" warnings about this peer's requests are logged at most once per
