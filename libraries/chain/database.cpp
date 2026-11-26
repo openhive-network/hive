@@ -693,6 +693,11 @@ uint64_t database::get_relay_limit() const
   return relay_limit( resource_credits::flood_pending_size( get_dynamic_global_properties().get_maximum_block_size() ), _flood_relay_percent );
 }
 
+uint64_t database::held_release_pace( uint32_t maximum_block_size, uint16_t held_release_pace_percent )
+{
+  return uint64_t( maximum_block_size ) * held_release_pace_percent / 100;
+}
+
 bool database::is_worth_relaying( const full_transaction_type& full_transaction ) const
 {
   // checked whatever pending holds: the RC code marks a transaction privileged (full_transaction_type::check_privilege())
@@ -733,7 +738,12 @@ bool database::relay_or_hold( const std::shared_ptr<full_transaction_type>& full
 {
   // one _push_transaction() put in front of pending (full_transaction_type::check_privilege()) is relayed as privileged,
   // and is not in _pending_tx_relayed_size to be held out of it
-  if( _pending_tx.empty() || _pending_tx.back() != full_transaction || is_worth_relaying( *full_transaction ) )
+  if( _pending_tx.empty() || _pending_tx.back() != full_transaction )
+    return true;
+  // while transactions are held, a newer one that is not privileged is held behind them: transactions then go out
+  // only as release_held_transactions() releases them, oldest first, and not as soon as the relayed pending drains
+  // below the relay limit
+  if( _held_tx.empty() ? is_worth_relaying( *full_transaction ) : rc().is_privileged_transaction( *full_transaction ) )
     return true;
   _held_tx.push_back( full_transaction );
   _pending_tx_relayed_size -= full_transaction->get_transaction_size();
@@ -746,11 +756,20 @@ size_t database::release_held_transactions( size_t releasable )
   if( releasable == 0 )
     return 0;
   const uint64_t relay_limit = get_relay_limit();
+  // the pace is per block height, not per reapply: a fork switch or a block that doesn't become head reapplies
+  // pending too
+  if( head_block_num() > _held_release_block_num )
+  {
+    _held_release_block_num = head_block_num();
+    _held_release_budget = held_release_pace( get_dynamic_global_properties().get_maximum_block_size(), _held_release_pace_percent );
+  }
   size_t released = 0;
   std::lock_guard<std::mutex> guard( _transaction_release_mutex );
-  for( ; released < releasable && _pending_tx_relayed_size <= relay_limit; ++released )
+  for( ; released < releasable && _pending_tx_relayed_size <= relay_limit && _held_release_budget > 0; ++released )
   {
-    _pending_tx_relayed_size += _held_tx.front()->get_transaction_size();
+    const size_t size = _held_tx.front()->get_transaction_size();
+    _pending_tx_relayed_size += size;
+    _held_release_budget -= std::min< uint64_t >( size, _held_release_budget );
     if( _transaction_release )
       _transaction_release( _held_tx.front() );
     _held_tx.pop_front();

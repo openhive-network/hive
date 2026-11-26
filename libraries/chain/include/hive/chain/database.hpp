@@ -133,6 +133,15 @@ namespace chain {
   };
 
   /**
+    * The part of a block (of the voted maximum_block_size), in percent, of held transactions a node releases for each
+    * block, see database::held_release_pace().  Below a block a block, so that a node holding a backlog doesn't
+    * advertise to every peer about a block of it each block, as refilling its relayed pending to the relay limit as
+    * blocks drain it would; half a block still fills to half the blocks of a producer that gets transactions only
+    * from this node, and drains a held backlog of B bytes in 2 B / maximum_block_size blocks once the inflow stops.
+    */
+  constexpr uint16_t held_transaction_release_pace_percent = 50;
+
+  /**
     *   @class database
     *   @brief tracks the blockchain state in an extensible manner
     */
@@ -387,6 +396,12 @@ namespace chain {
       /// relay_limit() of this node's rc-flood-level, rc-flood-relay-percent and current maximum block size
       uint64_t get_relay_limit() const;
       /**
+        * The bytes of held transactions release_held_transactions() releases for each new head block:
+        * @p held_release_pace_percent of @p maximum_block_size (one transaction more at most, and never none when one
+        * may be released).
+        */
+      static uint64_t held_release_pace( uint32_t maximum_block_size, uint16_t held_release_pace_percent );
+      /**
         * Whether @p full_transaction, just accepted into pending, is worth relaying: a privileged transaction
         * (resource_credits::is_privileged_transaction(), checked whatever the pending pool holds) always is, any other
         * while the relayed pending ahead of it (_pending_tx_relayed_size) holds no more than get_relay_limit().  A
@@ -400,11 +415,12 @@ namespace chain {
       bool is_worth_relaying( const full_transaction_type& full_transaction ) const;
       /**
         * is_worth_relaying() for @p full_transaction, just accepted into pending by a caller that relays it only when
-        * told to; one not worth relaying is held: kept in pending, left out of _pending_tx_relayed_size, and released
-        * (set_transaction_release_callback()) oldest first once the relayed pending falls back to get_relay_limit() as
-        * pending is reapplied, and only once a reapply has validated it again (one the reapply postponed waits for
-        * the next one).  Unless it leaves pending first (included, expired, failed or dropped by the
-        * max-mempool-size trim), then it is never released.
+        * told to, except that while transactions are held only a privileged one is relayed, and any other is held
+        * behind them; one not relayed is held: kept in pending, left out of _pending_tx_relayed_size, and released
+        * (set_transaction_release_callback()) oldest first by release_held_transactions() as pending is reapplied,
+        * and only once a reapply has validated it again (one the reapply postponed waits for the next one).  Unless
+        * it leaves pending first (included, expired, failed or dropped by the max-mempool-size trim), then it is
+        * never released.
         */
       bool relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction );
       /**
@@ -417,7 +433,8 @@ namespace chain {
       /// it must not block.  Without one, released transactions are only counted as relayed.  Thread safe
       void set_transaction_release_callback( transaction_release_callback release );
       /// Releases held transactions from the first @p releasable of _held_tx while the relayed pending ahead of each
-      /// holds no more than get_relay_limit(); returns how many it released
+      /// holds no more than get_relay_limit(), and the ones released since the head block became the highest one
+      /// seen hold less than held_release_pace() of _held_release_pace_percent; returns how many it released
       size_t release_held_transactions( size_t releasable );
       void _push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction );
 
@@ -741,6 +758,11 @@ namespace chain {
       size_t                                                   _max_mempool_size = 0;
       // rc-flood-relay-percent, see relay_limit()
       uint16_t                                                 _flood_relay_percent = 100;
+      // see held_release_pace(); held_transaction_release_pace_percent except in tests
+      uint16_t                                                 _held_release_pace_percent = held_transaction_release_pace_percent;
+      // the highest head block release_held_transactions() released for, and the bytes it may still release for it
+      uint32_t                                                 _held_release_block_num = 0;
+      uint64_t                                                 _held_release_budget = 0;
       // how long reapplying pending may apply transactions before it postpones the rest, see
       // detail::pending_transactions_restorer; none on test-net debug builds, where debugging would trip it
 #if !defined IS_TEST_NET || defined NDEBUG

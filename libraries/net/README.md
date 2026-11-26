@@ -181,12 +181,20 @@ privilege keep working, but it stops fanning out the flood once it relayed about
 limit doesn't depend on `max-mempool-size`, so a node with `max-mempool-size` 0 relays ordinary bursts too.
 
 The client holds the transactions it said not to relay (`database::relay_or_hold()`): they stay in its pending but
-don't count towards the relayed pending, since only this node has them and no producer can include them. Each time a
+don't count towards the relayed pending, since only this node has them and no producer can include them. While it
+holds any, it holds every newer transaction from a peer behind them too, unless it is privileged (fast-confirms are
+not held at all, and transactions from the API or the colony plugin are broadcast whatever it decides). Each time a
 block makes it reapply pending, it releases held transactions, oldest first, while the relayed pending is within the
-relay limit, handing each to the node (`transaction_release_callback`), which advertises them (`handoff.released`)
-and refreshes them in its message cache so peers can still fetch them. A flooded node so forwards
-its backlog about as fast as blocks include what it relayed, and never stops relaying because of transactions only it
-has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
+relay limit and up to the release pace (`database::held_release_pace()`): `held_transaction_release_pace_percent`
+(50) % of `maximum_block_size` for each new head block, one transaction past it at most, and never none while one
+may be released. It hands each to the node (`transaction_release_callback`), which advertises them
+(`handoff.released`) and refreshes them in its message cache so peers can still fetch them. A flooded node so
+advertises to its peers at most half a block of its backlog for each block, rather than about a block, which is what
+refilling the relayed pending to the relay limit as blocks drain it would cost; a producer that gets transactions only
+from it still gets blocks filled to half, and once the inflow stops a backlog of B bytes drains in
+2 B / `maximum_block_size` blocks (with the defaults, a held `max-mempool-size` of 100M in 100 blocks of 2 MiB, or
+3,200 of 64 KiB, less what expires or is included first). The node never stops relaying because of transactions only
+it has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
 of the reapply) are never released, and neither is one the reapply postponed (out of sync, or past the pending
 execution limit) until a later reapply validates it. While a transaction is held, the node keeps its inventory record
 past the inventory window (`transaction_inventory::hold()`, until the transaction expires at the latest), so on
