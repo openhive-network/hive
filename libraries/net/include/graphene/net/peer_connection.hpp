@@ -138,8 +138,9 @@ namespace graphene { namespace net
         fc::time_point transmission_finish_time;
         /// transaction traffic, which may wait up to the send flush delay to share a socket write
         bool may_wait_for_batch = false;
-        /// a block or a block inventory, queued after the block traffic already queued but ahead of the transaction
-        /// traffic queued behind that, so it does not wait for transactions queued before it
+        /// a block, a block inventory or a fast-confirm's inventory (which approves a block), queued after the block
+        /// traffic already queued but ahead of the transaction traffic queued behind that, so it does not wait for
+        /// transactions queued before it
         bool is_block_traffic = false;
         /// a request for blocks, whose write is recorded in items_requested_from_peer (see requested_items::record_block_requests_written())
         bool is_block_request = false;
@@ -252,6 +253,10 @@ namespace graphene { namespace net
       };
       /// oldest first; none is empty
       std::deque<deferred_transaction_inventory> _deferred_transaction_inventory;
+      /// fast-confirm ids waiting for the queue to drain below GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES,
+      /// whatever replies wait; oldest first, none is empty
+      std::deque<deferred_transaction_inventory> _deferred_fast_confirm_inventory;
+      /// the ids in both
       size_t _deferred_transaction_inventory_ids = 0;
       /// waiting transaction ids dropped past GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER since they were last logged
       size_t _transaction_inventory_ids_dropped_since_report = 0;
@@ -260,7 +265,7 @@ namespace graphene { namespace net
       fc::time_point _last_dropped_transaction_inventory_report_time;
       /// requested transactions waiting for the queue to drain below GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES, or,
       /// for one larger than that, for the queue's place outside its limit to be free; oldest first.  Transaction
-      /// inventory isn't queued while any wait
+      /// inventory other than fast-confirms' isn't queued while any wait
       std::deque<std::shared_ptr<full_transaction_type>> _deferred_transaction_replies;
       size_t _deferred_transaction_reply_bytes = 0;
       /// set while the send task writes a batch it took off the queue
@@ -512,9 +517,17 @@ namespace graphene { namespace net
        * advertised after those it depends on.  Waiting ids are dropped once they are older than
        * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS or the delegate no longer has their transaction
        * (peer_connection_delegate::is_transaction_to_advertise()), and the oldest when more than
-       * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER wait
+       * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER wait.  None is queued while a requested
+       * transaction waits (send_transaction_reply())
        */
       void send_transaction_inventory(const std::vector<item_hash_t>& ids);
+      /** advertises the fast-confirm transactions @p ids to the peer as send_transaction_inventory() does, except that
+       * they are queued while replies wait too, within GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES, and
+       * ahead of the transaction traffic already queued (as block traffic is), so a peer whose requested transactions
+       * fill the queue still learns of them at once.  Past GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER
+       * waiting ids, these are dropped only once no other waiting ids are left to drop
+       */
+      void send_fast_confirm_inventory(const std::vector<item_hash_t>& ids);
       void send_item(const item_id& item_to_send);
       /// Lets queued transaction traffic wait up to `delay` (measured from the oldest queued message) so
       /// more of it goes out in one socket write; any other queued message, or a full batch, ends the
@@ -586,11 +599,21 @@ namespace graphene { namespace net
       /// queues the deferred transaction replies the queue has room for, and the oldest whatever its size if the queue
       /// is empty (nothing queued or being written); true only if it queued any, so false when the queue refused the first
       bool queue_deferred_transaction_replies();
-      /// queues inventories of the waiting transaction ids, the newest call's first and each call's in order, while the
-      /// queue has room for any; true only if it queued any
+      /// queues inventories of the waiting fast-confirm ids, and then, while no reply waits, of the other waiting
+      /// transaction ids, as queue_waiting_transaction_inventory() does; true only if it queued any
       bool queue_deferred_transaction_inventory();
-      /// drops the waiting transaction ids that started waiting before @p oldest_to_keep
-      void drop_stale_transaction_inventory(fc::time_point oldest_to_keep);
+      /// queues inventories of the ids in @p waiting, the newest call's first and each call's in order, while the queue
+      /// has room for any: below GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES without its message outside
+      /// the limit and ahead of the queued transaction traffic for @p fast_confirms, else below
+      /// GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES with it, at the back; true only if it queued any
+      bool queue_waiting_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, bool fast_confirms);
+      /// adds @p ids to @p waiting, queues what fits, and drops the oldest waiting ids past
+      /// GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER, the other ids before the fast-confirm ones
+      void defer_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, const std::vector<item_hash_t>& ids);
+      /// drops up to @p count of the oldest ids in @p waiting; returns how many of @p count were left to drop
+      size_t drop_oldest_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, size_t count);
+      /// drops the ids in @p waiting that started waiting before @p oldest_to_keep
+      void drop_stale_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, fc::time_point oldest_to_keep);
       /// logs, at most once per GRAPHENE_NET_DROPPED_TRANSACTION_INVENTORY_REPORT_INTERVAL_SEC, the waiting transaction ids dropped since the last time
       void report_dropped_transaction_inventory();
       bool send_flush_wait_is_over() const;

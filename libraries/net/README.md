@@ -89,7 +89,7 @@ thread with `broadcast()`.
 
 | Structure | Side | Bound | Age bound |
 |---|---|---|---|
-| inventory to advertise, per peer (`peer_connection::_deferred_transaction_inventory`) | sender | `MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER` | `MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS` |
+| inventory to advertise, per peer (`peer_connection::_deferred_transaction_inventory`, fast-confirms in `_deferred_fast_confirm_inventory`) | sender | `MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER`, both together | `MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS` |
 | replies to send, per peer (`peer_connection::_deferred_transaction_replies`) | sender | `MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER`, `MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER` | the slow-reader rule (60 s without a write) |
 | inventory advertised to us that we couldn't record yet (`transaction_inventory_deferred`) | receiver | `MAX_TRANSACTION_INVENTORY_PER_PEER` | `MAX_INVENTORY_SIZE_IN_MINUTES` |
 | fetch candidates, per peer (`fetch_candidate_queue`) | receiver | what the peer advertised | the message cache duration |
@@ -110,9 +110,12 @@ peer (both checked at compile time). A reply larger than the budget takes the qu
 else is queued, once the large message before it is written; what is queued with it is held to the limit without it,
 and the replies behind it to the budget without it. While any reply waits, transaction inventory is not queued, so
 the transaction traffic ahead of it drains: a large reply waits for at most the queue and one large message, and no
-flood of small traffic holds it back. The socket write stages each batch through one 64 KiB buffer instead of a
-private copy of it, so a slow reader holds at most the 1 MiB queue, that one message (a transaction's shared
-serialization) and the buffer.
+flood of small traffic holds it back. Fast-confirms' inventory is the exception: the node tells a fast-confirm by the
+transaction it holds (one `witness_block_approve` operation) and hands its id over with
+`peer_connection::send_fast_confirm_inventory()`, which queues it while replies wait, ahead of the queued transaction
+traffic as block traffic is, within `MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES` (the budget and 16 KiB). A
+fast-confirm that waited for a peer's replies to drain could miss the time it helps its block, and a peer that keeps
+its waiting replies at their bound would hear of none. The other half of the queue covers that 16 KiB.
 
 Every queued message counts `QUEUED_MESSAGE_OVERHEAD_BYTES` (128) beside its body, for its queued object and its slot
 in the queue, in the limit and in every comparison of the queue's size (the budgets, the full-batch flush). No message
@@ -122,6 +125,24 @@ A node asking as this one does keeps at most `MAX_TRANSACTIONS_IN_FLIGHT_PER_PEE
 peer, and a 1.28 node at most 100, asked only once its earlier ones are answered; so the answers to them that are not
 transactions (item_busy, item_not_available, 152 bytes each in the queue) hold at most about 119 KiB, beside the 512 KiB
 reply budget and 200 queued blocks' placeholders (148 bytes each), well inside the limit.
+
+## What a connection holds toward a slow reader
+
+A peer that reads slowly, or not at all, until the slow-reader rule (60 s without a write) disconnects it, keeps
+this much alive on the sending side of its connection:
+
+| What | Bound | Memory |
+|---|---|---|
+| the send queue | `MAXIMUM_QUEUED_MESSAGES_IN_BYTES` (1 MiB), each message counting its body and `QUEUED_MESSAGE_OVERHEAD_BYTES` (128) | the connection's own, but for queued transactions (counted by their serialized size, though shared) |
+| the one message outside the queue's limit | a transaction up to `HIVE_MAX_BLOCK_SIZE - 256` | shared: a transaction's serialization |
+| the batch being written | `MAXIMUM_BATCHED_SEND_BYTES` (64 KiB) of messages and the one crossing it | transactions shared; other messages the connection's own, a block a copy of its (compressed) serialization built at send time |
+| the socket's write buffer | `CONNECTION_BUFFER_SIZE` (64 KiB), which stages each batch instead of a private copy of it | the connection's own |
+| transaction ids waiting to be advertised | `MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER` ids of 20 bytes (512 KiB) | the connection's own |
+| requested transactions waiting for the queue | `MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER` (8 MiB) of serialized transactions, `MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER` pointers | shared with the transaction cache, but kept alive after the cache evicts them |
+| blocks looked up ahead of their turn | `BLOCK_MESSAGES_PREPARED_AHEAD` (4) blocks of up to `HIVE_MAX_BLOCK_SIZE` | shared with the block cache, but kept alive, with the compressed form made for the peer, until written |
+
+So a slow reader holds at most about 1.6 MiB of the connection's own memory beside the built copy of one block, and
+keeps alive up to 8 MiB of waiting transactions, one transaction outside the queue's limit and four blocks.
 
 ## Transactions in flight
 
@@ -457,6 +478,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES` | `128` | bytes | what each queued message counts in the queue beside its body | measured: about 85 bytes a message, rounded up |
 | `GRAPHENE_NET_TRANSACTION_BUDGET_BYTES` | `(MAXIMUM_QUEUED_MESSAGES_IN_BYTES / 2)` | bytes | the one transaction budget | derived: half of GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES |
 | `GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES` | `TRANSACTION_BUDGET_BYTES` | bytes | replies queued only below it, a larger one in the queue's one place outside its limit | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
+| `GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES` | `(TRANSACTION_BUDGET_BYTES + 16 * 1024)` | bytes | fast-confirm inventory queued only below it, also while replies wait | reasoned |
 | `GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES` | `TRANSACTION_BUDGET_BYTES` | bytes | inventory queued only below it | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
 | `GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_IDS_PER_MESSAGE` | `(MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES / 4 / 20)` | ids | ids per inventory we send | derived: 20 bytes an id |
 | `GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER` | `(MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES / 20)` | ids | held-back inventory per peer | derived: 20 bytes an id |

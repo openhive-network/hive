@@ -180,6 +180,14 @@ namespace graphene { namespace net {
       return full_transaction.get_transaction_size() <= GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE;
     }
 
+    // what the chain counts as a fast-confirm (database::is_fast_confirm_transaction())
+    static bool is_fast_confirm(const full_transaction_type& full_transaction)
+    {
+      const hive::protocol::signed_transaction& transaction = full_transaction.get_transaction();
+      return transaction.operations.size() == 1 &&
+             transaction.operations.front().which() == hive::protocol::operation::tag<hive::protocol::witness_block_approve_operation>::value;
+    }
+
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
     class statistics_gathering_node_delegate_wrapper : public node_delegate
     {
@@ -2251,6 +2259,8 @@ namespace graphene { namespace net {
         {
           peer_connection_ptr peer;
           std::map<uint32_t, std::vector<item_hash_t>> items_to_advertise_by_type;
+          /// sent ahead of the other transaction inventory (peer_connection::send_fast_confirm_inventory())
+          std::vector<item_hash_t> fast_confirms_to_advertise;
           unsigned total_items = 0;
         };
         std::vector<peer_and_items_to_advertise> items_by_peer;
@@ -2284,13 +2294,17 @@ namespace graphene { namespace net {
         {
           const item_hash_t& item_hash = full_transaction_to_advertise->get_legacy_transaction_message_hash();
           const transaction_inventory::record& item_record = _transaction_inventory.get(item_hash, now);
+          const bool fast_confirm = is_fast_confirm(*full_transaction_to_advertise);
           for (peer_and_items_to_advertise& peer_and_items : items_by_peer)
           {
             const peer_connection_ptr& peer = peer_and_items.peer;
             const transaction_inventory::slot_type slot = *peer->transaction_inventory_slot;
             if (!item_record.advertised_to_us(slot) && _transaction_inventory.record_advertised_to_peer(item_record, slot, now))
             {
-              peer_and_items.items_to_advertise_by_type[graphene::net::trx_message_type].push_back(item_hash);
+              if (fast_confirm)
+                peer_and_items.fast_confirms_to_advertise.push_back(item_hash);
+              else
+                peer_and_items.items_to_advertise_by_type[graphene::net::trx_message_type].push_back(item_hash);
               ++peer_and_items.total_items;
               testnetlog("advertising transaction ${id} to peer ${endpoint}", ("id", item_hash)("endpoint", peer->get_remote_endpoint()));
               dlog("advertising transaction ${id} to peer ${endpoint}", ("id", item_hash)("endpoint", peer->get_remote_endpoint()));
@@ -2315,6 +2329,8 @@ namespace graphene { namespace net {
 
         // a transaction the peer's send queue has no room to advertise yet stays marked as advertised to it: its id
         // waits for the queue to drain (peer_connection::send_transaction_inventory())
+        for (const peer_and_items_to_advertise& peer_and_items : items_by_peer)
+          peer_and_items.peer->send_fast_confirm_inventory(peer_and_items.fast_confirms_to_advertise);
         for (auto iter = inventory_messages_to_send.begin(); iter != inventory_messages_to_send.end(); ++iter)
           if (iter->second.item_type == graphene::net::trx_message_type)
             iter->first->send_transaction_inventory(iter->second.item_hashes_available);

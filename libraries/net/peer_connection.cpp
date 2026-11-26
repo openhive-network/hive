@@ -714,31 +714,49 @@ namespace graphene { namespace net
     void peer_connection::send_transaction_inventory(const std::vector<item_hash_t>& ids)
     {
       VERIFY_CORRECT_THREAD();
+      defer_transaction_inventory(_deferred_transaction_inventory, ids);
+    }
+
+    void peer_connection::send_fast_confirm_inventory(const std::vector<item_hash_t>& ids)
+    {
+      VERIFY_CORRECT_THREAD();
+      defer_transaction_inventory(_deferred_fast_confirm_inventory, ids);
+    }
+
+    void peer_connection::defer_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, const std::vector<item_hash_t>& ids)
+    {
       // an inventory only tells the peer what it may ask for, so a burst of them toward a peer reading slower than
       // they come waits for the queue rather than closing the connection, and is thinned out only past a bound
       if (_send_queue_limit_exceeded || ids.empty())
         return;
-      _deferred_transaction_inventory.push_back(deferred_transaction_inventory{fc::time_point::now(), ids});
+      waiting.push_back(deferred_transaction_inventory{fc::time_point::now(), ids});
       _deferred_transaction_inventory_ids += ids.size();
       queue_deferred_transaction_inventory();
       if (_deferred_transaction_inventory_ids > GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER)
       {
-        size_t excess = _deferred_transaction_inventory_ids - GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER;
+        const size_t excess = _deferred_transaction_inventory_ids - GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER;
         _transaction_inventory_ids_dropped_since_report += excess;
         _deferred_transaction_inventory_ids -= excess;
-        while (excess > 0)
-        {
-          std::vector<item_hash_t>& oldest = _deferred_transaction_inventory.front().ids;
-          if (oldest.size() > excess)
-          {
-            oldest.erase(oldest.begin(), oldest.begin() + excess);
-            break;
-          }
-          excess -= oldest.size();
-          _deferred_transaction_inventory.pop_front();
-        }
+        drop_oldest_transaction_inventory(_deferred_fast_confirm_inventory,
+                                          drop_oldest_transaction_inventory(_deferred_transaction_inventory, excess));
         report_dropped_transaction_inventory();
       }
+    }
+
+    size_t peer_connection::drop_oldest_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, size_t count)
+    {
+      while (count > 0 && !waiting.empty())
+      {
+        std::vector<item_hash_t>& oldest = waiting.front().ids;
+        if (oldest.size() > count)
+        {
+          oldest.erase(oldest.begin(), oldest.begin() + count);
+          return 0;
+        }
+        count -= oldest.size();
+        waiting.pop_front();
+      }
+      return count;
     }
 
     void peer_connection::set_send_flush_delay(fc::microseconds delay)
@@ -787,7 +805,7 @@ namespace graphene { namespace net
       // larger than the budget, as a transaction may be as large as the head block allows (maximum_block_size - 256),
       // takes the queue's one place outside its limit once that is free: it waits for at most the large message
       // before it, not for the queue to empty.  While any wait the queue holds something, so the send task runs, and
-      // transaction inventory isn't queued, so the transaction traffic ahead of them drains
+      // transaction inventory other than fast-confirms' isn't queued, so the transaction traffic ahead of them drains
       bool queued_any = false;
       while (!_deferred_transaction_replies.empty() && !_send_queue_limit_exceeded)
       {
@@ -811,25 +829,46 @@ namespace graphene { namespace net
 
     bool peer_connection::queue_deferred_transaction_inventory()
     {
-      drop_stale_transaction_inventory(fc::time_point::now() - fc::milliseconds(GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS));
+      const fc::time_point oldest_to_keep = fc::time_point::now() - fc::milliseconds(GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS);
+      drop_stale_transaction_inventory(_deferred_fast_confirm_inventory, oldest_to_keep);
+      drop_stale_transaction_inventory(_deferred_transaction_inventory, oldest_to_keep);
+      // a fast-confirm helps its block become irreversible only while it is new, so it doesn't wait for the replies
+      // to drain, which may take the time it is worth: a peer that keeps the waiting replies at their bound would
+      // otherwise hear of none.  The rest waits for them
+      bool queued_any = queue_waiting_transaction_inventory(_deferred_fast_confirm_inventory, true);
+      if (_deferred_transaction_replies.empty())
+        queued_any = queue_waiting_transaction_inventory(_deferred_transaction_inventory, false) || queued_any;
+      // the count left from the last burst that dropped some is logged once the ones that waited are on their way
+      if (_deferred_transaction_inventory.empty() && _deferred_fast_confirm_inventory.empty())
+        report_dropped_transaction_inventory();
+      return queued_any;
+    }
+
+    bool peer_connection::queue_waiting_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, bool fast_confirms)
+    {
+      const size_t budget = fast_confirms ? GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES
+                                          : GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES;
       bool queued_any = false;
-      // the message outside the queue's limit counts here: inventory waits while one is queued or being written
-      while (!_deferred_transaction_inventory.empty() && _deferred_transaction_replies.empty() && !_send_queue_limit_exceeded &&
-             _total_queued_messages_size < GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES)
+      while (!waiting.empty() && !_send_queue_limit_exceeded)
       {
+        // the message outside the queue's limit counts for the other inventory, which waits while one is queued or
+        // being written; fast-confirms are queued ahead of one that is queued
+        const size_t queued = fast_confirms ? _total_queued_messages_size - _queued_outside_limit_size : _total_queued_messages_size;
+        if (queued >= budget)
+          break;
         // as many as the room left in the budget takes, so the next ids don't wait for room for a whole message
-        const size_t count = inventory_ids_fitting(GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES - _total_queued_messages_size,
+        const size_t count = inventory_ids_fitting(budget - queued,
                                                    std::min<size_t>(_deferred_transaction_inventory_ids, GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_IDS_PER_MESSAGE));
         if (count == 0)
           break;
         // the newest batch first: a burst that waits for the queue to drain doesn't hold up the batches after it,
-        // fast-confirms among them, as each batch drains before any older one.  Within a batch the ids keep their
-        // order, so a transaction is advertised after those it depends on
+        // as each batch drains before any older one.  Within a batch the ids keep their order, so a transaction is
+        // advertised after those it depends on
         std::vector<item_hash_t> ids;
         ids.reserve(count);
-        while (ids.size() < count && !_deferred_transaction_inventory.empty())
+        while (ids.size() < count && !waiting.empty())
         {
-          std::vector<item_hash_t>& newest = _deferred_transaction_inventory.back().ids;
+          std::vector<item_hash_t>& newest = waiting.back().ids;
           const size_t taken = std::min(count - ids.size(), newest.size());
           for (auto id = newest.begin(); id != newest.begin() + taken; ++id)
             if (_node->is_transaction_to_advertise(*id))
@@ -839,30 +878,28 @@ namespace graphene { namespace net
           newest.erase(newest.begin(), newest.begin() + taken);
           _deferred_transaction_inventory_ids -= taken;
           if (newest.empty())
-            _deferred_transaction_inventory.pop_back();
+            waiting.pop_back();
         }
         if (ids.empty())
           continue;
         std::unique_ptr<queued_message> inventory(new real_queued_message(message(item_ids_inventory_message(trx_message_type, ids))));
-        inventory->may_wait_for_batch = true;
+        inventory->may_wait_for_batch = !fast_confirms;
+        inventory->is_block_traffic = fast_confirms;
         if (!send_queueable_message(std::move(inventory)))
           break;
         queued_any = true;
       }
-      // the count left from the last burst that dropped some is logged once the ones that waited are on their way
-      if (_deferred_transaction_inventory.empty())
-        report_dropped_transaction_inventory();
       return queued_any;
     }
 
-    void peer_connection::drop_stale_transaction_inventory(fc::time_point oldest_to_keep)
+    void peer_connection::drop_stale_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, fc::time_point oldest_to_keep)
     {
-      while (!_deferred_transaction_inventory.empty() && _deferred_transaction_inventory.front().deferred_at < oldest_to_keep)
+      while (!waiting.empty() && waiting.front().deferred_at < oldest_to_keep)
       {
-        const size_t stale = _deferred_transaction_inventory.front().ids.size();
+        const size_t stale = waiting.front().ids.size();
         _stale_transaction_inventory_ids_since_report += stale;
         _deferred_transaction_inventory_ids -= stale;
-        _deferred_transaction_inventory.pop_front();
+        waiting.pop_front();
       }
     }
 
