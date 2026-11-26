@@ -219,7 +219,9 @@ order still holds, but the reapply trims the pool below all three, so they engag
 Other disconnects happen where the cause is seen, not in this loop: the send queue passing its 1 MiB limit (besides
 the one message it may hold outside the limit) closes the connection at once; withholding strikes (`MAX_UNAVAILABLE_ITEM_STRIKES` item_not_available answers for advertised
 items another peer then delivered; late or slow block copies are no strike; behind its breaker), invalid blocks and blocks whose body
-doesn't match their header (each behind its breaker), unrequested items, oversized inventory or requests, and the
+doesn't match their header (each behind its breaker; a live block copy with a wrong body that is not above our head
+only demotes its sender as a block source and is fetched again elsewhere, as the sender may hold it on a side branch
+it hasn't validated), unrequested items, oversized inventory or requests, and the
 per-host limit at hello. A sync message (fetch_blockchain_item_ids, blockchain_item_ids_inventory) of an item type
 other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MAX_BLOCK_IDS_PER_INVENTORY`, ends the
 connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
