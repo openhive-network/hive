@@ -13,6 +13,7 @@
 #include <graphene/net/core_messages.hpp>
 
 #include <fc/bitutil.hpp>
+#include <fc/filesystem.hpp>
 #include <fc/io/json.hpp>
 #include <fc/log/appender.hpp>
 #include <fc/log/log_message.hpp>
@@ -41,7 +42,8 @@
  * pool to hold still while they check it stop its block production (stop_block_production()). Blocks an idle node
  * should get in live mode come from a peer that delivers them when asked but doesn't offer them for sync
  * (test_peer::provide_blocks()). A pruned node is an idle node without a block log (block-log-split 0), which
- * keeps only its last irreversible block.
+ * keeps only its last irreversible block. A case that needs a hived peer, not a scripted one, to follow what the node
+ * does starts a second_node connected to the node only.
  *
  * Assertions use what the test peer received (replies, rejection codes, closing reasons) and when its
  * connection closed, then the node's view (connected peers) and its chain, never the logs.
@@ -63,6 +65,14 @@ const fc::microseconds reply_timeout = fc::seconds( 15 );
 /// how long a "nothing else happens" check waits
 const fc::microseconds quiet_period = fc::seconds( 2 );
 
+/// A copy of @p block on @p previous, signed with @p key
+block_ptr block_on( const block_ptr& block, const block_id_type& previous, const fc::ecc::private_key& key )
+{
+  hive::chain::signed_block copy = block->get_block();
+  copy.previous = previous;
+  return hive::chain::full_block_type::create_from_block_header_and_transactions( copy, block->get_full_transactions(), &key );
+}
+
 struct p2p_protocol_fixture : public witness_fixture
 {
   p2p_protocol_fixture() : peer_thread( "test_peers" ) {}
@@ -74,13 +84,8 @@ struct p2p_protocol_fixture : public witness_fixture
    */
   std::vector< block_ptr > generate_chain( uint32_t count, uint32_t fork_at = 0 )
   {
-    choose_past_genesis();
-    std::vector< block_ptr > blocks;
+    return generate_on_source( count, [&]( witness_fixture& source )
     {
-      witness_fixture source;
-      source.set_data_dir( ( hive::utilities::temp_directory_path() / "p2p-protocol-chain-source" ).string() );
-      source.set_genesis_time( get_genesis_time() );
-      source.initialize( 0, {}, {} );
       if( fork_at == 0 )
         source.schedule_blocks( count );
       else
@@ -89,16 +94,39 @@ struct p2p_protocol_fixture : public witness_fixture
         source.db_plugin->debug_generate_blocks( source.init_account_priv_key, 1, source.default_skip, 1, false );
         source.schedule_blocks( count - fork_at );
       }
-      blocks = source.get_block_reader().fetch_block_range( 1, count );
-      const fc::optional< fc::logging_config > logging_config = source.get_logging_config();
-      if( logging_config )
-        _source_logging_config = *logging_config;
-      source.theApp.generate_interrupt_request();
-      source.theApp.wait4interrupt_request();
-      source.theApp.quit( true );
-      source.db = nullptr;
-    }
-    BOOST_REQUIRE_EQUAL( blocks.size(), count );
+    } );
+  }
+
+  /**
+   * As generate_chain(), but the init miner changes its signing key to @p new_key in block @p change_at, which it
+   * signs with its old key, and signs every later block with the new one. So that block and every later one differ
+   * from those of a chain without the change.
+   */
+  std::vector< block_ptr > generate_chain_changing_key( uint32_t count, uint32_t change_at, const fc::ecc::private_key& new_key )
+  {
+    std::vector< block_ptr > blocks = generate_on_source( count, [&]( witness_fixture& source )
+    {
+      source.schedule_blocks( change_at - 1 );
+      witness_update_operation key_change;
+      key_change.owner = HIVE_INIT_MINER_NAME;
+      key_change.url = "url";
+      key_change.block_signing_key = new_key.get_public_key();
+      key_change.fee = asset( 0, HIVE_SYMBOL );
+      source.schedule_transaction( key_change );
+      // the block producer checks the key against the state with the change pending, so the block that makes the
+      // change is produced unsigned, and signed below
+      fc::time_point_sec slot_time;
+      source.db->with_read_lock( [&]() { slot_time = source.db->get_slot_time( 1 ); } );
+      source.get_chain_plugin().push_generate_block_request( std::make_shared< generate_block_flow_control >(
+        slot_time, HIVE_INIT_MINER_NAME, source.init_account_priv_key, source.default_skip | database::skip_witness_signature ) );
+      source.db_plugin->debug_generate_blocks( new_key, count - change_at, source.default_skip, 0, false );
+    } );
+    BOOST_REQUIRE_EQUAL( blocks[ change_at - 1 ]->get_full_transactions().size(), 1u );
+    // signed, that block has another id, which the later blocks are moved onto
+    blocks[ change_at - 1 ] = block_on( blocks[ change_at - 1 ], blocks[ change_at - 1 ]->get_block_header().previous,
+                                        init_account_priv_key );
+    for( uint32_t i = change_at; i < count; ++i )
+      blocks[ i ] = block_on( blocks[ i ], blocks[ i - 1 ]->get_block_id(), new_key );
     return blocks;
   }
 
@@ -431,6 +459,30 @@ struct p2p_protocol_fixture : public witness_fixture
   fc::thread peer_thread;
 
 private:
+  /// The first @p count blocks @p produce makes on a separate node with the genesis the next start_node() will use
+  std::vector< block_ptr > generate_on_source( uint32_t count, const std::function< void( witness_fixture& ) >& produce )
+  {
+    choose_past_genesis();
+    std::vector< block_ptr > blocks;
+    {
+      witness_fixture source;
+      source.set_data_dir( ( hive::utilities::temp_directory_path() / "p2p-protocol-chain-source" ).string() );
+      source.set_genesis_time( get_genesis_time() );
+      source.initialize( 0, {}, {} );
+      produce( source );
+      blocks = source.get_block_reader().fetch_block_range( 1, count );
+      const fc::optional< fc::logging_config > logging_config = source.get_logging_config();
+      if( logging_config )
+        _source_logging_config = *logging_config;
+      source.theApp.generate_interrupt_request();
+      source.theApp.wait4interrupt_request();
+      source.theApp.quit( true );
+      source.db = nullptr;
+    }
+    BOOST_REQUIRE_EQUAL( blocks.size(), count );
+    return blocks;
+  }
+
   void choose_past_genesis()
   {
     // far enough in the past for the blocks a case generates to be in the past too
@@ -625,6 +677,40 @@ private:
   bool _armed = false;
   bool _holding = false;
   bool _open = false;
+};
+
+/**
+ * Another hived node, without a witness, in its own data directory, with the genesis and logging it is given. It
+ * accepts no connection and tells no peer of others, so it reaches only the node it is told to connect to. Stop it with
+ * stop() before its data directory goes.
+ */
+struct second_node : public witness_fixture
+{
+  second_node( const fc::path& data_dir, fc::time_point_sec genesis, const fc::optional< fc::logging_config >& logging )
+  {
+    set_data_dir( data_dir.string() );
+    set_genesis_time( genesis );
+    set_logging_config( logging );
+    initialize( 0, {}, {}, { config_line_t( { "p2p-parameters",
+      { R"({"listen_endpoint":"127.0.0.1:0","accept_incoming_connections":false,"peer_advertising_disabled":true})" } } ) } );
+  }
+
+  void stop()
+  {
+    theApp.generate_interrupt_request();
+    theApp.wait4interrupt_request();
+    theApp.quit( true );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+  }
+
+  p2p_plugin& p2p() { return theApp.get_plugin< p2p_plugin >(); }
+
+  block_id_type head_block_id()
+  {
+    block_id_type head;
+    db->with_read_lock( [&]() { head = db->head_block_id(); } );
+    return head;
+  }
 };
 
 /// Whether a compressed_block_message names a compression dictionary (see core_messages.cpp)
@@ -5538,6 +5624,113 @@ BOOST_AUTO_TEST_CASE( unchecked_block_served_but_not_advertised_test )
       observer->received( compressed_block_message_type ).back().msg.as_compressed_block_message( *thread_pool );
     BOOST_CHECK( served.full_block->get_block_id() == unchecked->get_block_id() );
     require_kept( *observer );
+  } );
+}
+
+/// Two nodes: a peer that reaches only the node under test (a hived node connected to it alone) ends on another branch
+/// once that branch wins, although the node held a block of it unchecked (its producer changed its signing key on that
+/// branch) and didn't advertise it: the peer gets the block through the node's advertisement of it after the switch,
+/// or through its sync restart with the node, whose main branch it is then. Recent blocks, so the node advertises them.
+BOOST_AUTO_TEST_CASE( isolated_peer_follows_switch_to_unchecked_block_test )
+{
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const fc::ecc::private_key new_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "new signing key" ) ) );
+  const std::vector< block_ptr > branch = generate_chain_changing_key( 8, 6, new_key );
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  BOOST_REQUIRE( branch[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  BOOST_REQUIRE( branch[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  BOOST_REQUIRE( branch[ 6 ]->get_signing_key() == public_key_type( new_key.get_public_key() ) );
+  start_node( R"("peer_advertising_disabled":true)" );
+  fc::temp_directory isolated_dir( hive::utilities::temp_directory_path() );
+  second_node isolated( isolated_dir.path(), get_genesis_time(), get_logging_config() );
+  BOOST_SCOPE_EXIT( &isolated ) { isolated.stop(); } BOOST_SCOPE_EXIT_END
+  run( [&]()
+  {
+    sync_node( chain, 7 );
+    isolated.p2p().add_node( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return isolated.head_block_id() == chain[ 6 ]->get_block_id(); }, fc::seconds( 30 ) ),
+                           "the isolated node did not sync from the node, its head is #" << isolated.get_block_num() );
+
+    const block_ptr& parent = branch[ 5 ];
+    const block_ptr& unchecked = branch[ 6 ];
+    const block_ptr& tip = branch[ 7 ];
+    auto sender = connect_live_peer( "peer relaying the other branch", branch );
+    sender->advertise( block_message_type, { item_hash_t( parent->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( parent->get_block_id() ); }, reply_timeout ) );
+    sender->advertise( block_message_type, { item_hash_t( unchecked->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+    BOOST_CHECK( !isolated.get_block_reader().is_known_block( unchecked->get_block_id() ) );
+
+    sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == tip->get_block_id(); }, reply_timeout ),
+                           "the node did not switch to the other branch, its head is #" << get_block_num() );
+    BOOST_CHECK( !get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ) );
+    BOOST_CHECK_MESSAGE( wait_until( [&]() { return isolated.head_block_id() == tip->get_block_id(); }, fc::seconds( 30 ) ),
+                         "the isolated node did not follow the switch, its head is #" << isolated.get_block_num() );
+    require_kept( *sender );
+  } );
+}
+
+/// A switch that applies a block kept unchecked releases it: the node advertises it to an in-sync peer that doesn't
+/// have it, which it didn't while the block was unchecked. A switch that fails before such a block releases none: the
+/// node removes the branch and advertises the block to no peer. Recent blocks, so the node advertises them.
+BOOST_AUTO_TEST_CASE( unchecked_block_advertised_after_switch_applies_it_test )
+{
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const fc::ecc::private_key new_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "new signing key" ) ) );
+  const std::vector< block_ptr > branch = generate_chain_changing_key( 8, 6, new_key );
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  BOOST_REQUIRE( branch[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  BOOST_REQUIRE( branch[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  // a branch that fails at its first block (not after its parent), the blocks above it signed with a key no witness has
+  const block_ptr failing = with_timestamp( chain[ 5 ], chain[ 4 ]->get_block_header().timestamp, init_account_priv_key );
+  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
+  const block_ptr failing_unchecked = block_on( chain[ 6 ], failing->get_block_id(), foreign_key );
+  const block_ptr failing_tip = block_on( branch[ 7 ], failing_unchecked->get_block_id(), foreign_key );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 7 );
+    auto observer = make_peer( "in-sync peer" );
+    connect_in_sync( *observer );
+
+    // each block once the one before it is stored, so none comes before its parent
+    const auto deliver = [&]( test_peer& sender, const block_ptr& block )
+    {
+      sender.advertise( block_message_type, { item_hash_t( block->get_block_id() ) } );
+      BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( block->get_block_id() ); }, reply_timeout ) );
+    };
+
+    {
+      auto sender = connect_live_peer( "peer relaying a branch that fails", { failing, failing_unchecked, failing_tip } );
+      deliver( *sender, failing );
+      deliver( *sender, failing_unchecked );
+      BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( failing_unchecked->get_block_id() ) );
+      sender->advertise( block_message_type, { item_hash_t( failing_tip->get_block_id() ) } );
+      BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( failing_tip->get_block_id() ); }, reply_timeout ) );
+      // the failed switch removes the branch from the fork database
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return !get_block_reader().is_known_block( failing_unchecked->get_block_id() ); }, reply_timeout ),
+                             "the node did not try the switch" );
+      fc::usleep( quiet_period );
+      BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+      BOOST_CHECK( !block_advertised( *observer, failing_unchecked->get_block_id() ) );
+    }
+
+    const block_ptr& unchecked = branch[ 6 ];
+    const block_ptr& tip = branch[ 7 ];
+    auto sender = connect_live_peer( "peer relaying a branch that wins", branch );
+    deliver( *sender, branch[ 5 ] );
+    deliver( *sender, unchecked );
+    BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ) );
+    BOOST_CHECK( !block_advertised( *observer, unchecked->get_block_id() ) );
+    sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == tip->get_block_id(); }, reply_timeout ),
+                           "the node did not switch to the other branch, its head is #" << get_block_num() );
+    BOOST_CHECK( wait_until( [&]() { return block_advertised( *observer, unchecked->get_block_id() ); }, reply_timeout ) );
+    BOOST_CHECK( wait_until( [&]() { return block_advertised( *observer, tip->get_block_id() ); }, reply_timeout ) );
+    require_kept( *sender );
   } );
 }
 
