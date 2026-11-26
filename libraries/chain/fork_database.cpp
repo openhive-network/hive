@@ -597,7 +597,7 @@ void fork_database::remove(block_id_type id)
   });
 }
 
-void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr new_head)
+void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr new_head, bool lasting)
 {
   with_write_lock( [&]() {
     _head = std::move( new_head );
@@ -614,7 +614,8 @@ void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr
           to_remove.push_back( (*itr)->get_block_id() );
         index->get<block_id>().erase( id );
       }
-      remember_discarded_block( id );
+      if( lasting )
+        remember_discarded_block( id );
     }
   });
 }
