@@ -1639,13 +1639,17 @@ namespace graphene { namespace net {
                                              uint32_t desired_connections);
 
   /**
-   * Whether an address a peer at @p relayed_from sent us in an address message goes into the peer database.  A public
-   * address does.  A loopback one only from a peer at a loopback address, and a private or link-local one only from a
-   * peer that is not at a public address itself: such an address names a machine on the relaying peer's own network,
-   * and from a peer elsewhere it would only have us dial into ours (where the per-host limit does not hold for
-   * loopback by default).  Multicast and unspecified addresses never do.
+   * Whether @p endpoint, which a peer at @p relayed_from gave us, is one we take: from an address message, as the
+   * endpoint its hello says it listens at, as the endpoint of a firewall check, or (with @p relayed_from its own
+   * address) as a record of peers.json.  IPv4-mapped forms of both are judged as the IPv4 address they map.  Never
+   * port 0, an unspecified, multicast, 0.0.0.0/8, 100.64.0.0/10 or 240.0.0.0/4 address, an IPv4-compatible one
+   * (::a.b.c.d), nor a NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32) or ISATAP address
+   * whose embedded IPv4 address is loopback, private or one of those.  A loopback address only from a peer at a
+   * loopback address, a private or link-local one only from a peer at a private or link-local address: such an
+   * address names a machine on the relaying peer's own network, and from a peer elsewhere it would only have us dial
+   * into ours.  Any other address is taken.
    */
-  bool accepts_exchanged_address(const fc::ip::address& address, const fc::ip::address& relayed_from);
+  bool accepts_exchanged_address(const fc::ip::endpoint& endpoint, const fc::ip::address& relayed_from);
 
   /// How a set of connections spreads over hosts (connection_host_of) and address families
   struct connection_spread
