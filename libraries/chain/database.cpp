@@ -699,8 +699,11 @@ bool database::is_worth_relaying( const full_transaction_type& full_transaction 
   // only above the flood level, and puts it at the front of pending instead of the back
   if( rc().is_privileged_transaction( full_transaction ) )
     return true;
-  // a transaction that is not privileged was put at the back, and counted as relayed until relay_or_hold() holds it
-  const uint64_t relayed_ahead = _pending_tx_relayed_size - full_transaction.get_transaction_size();
+  // a transaction that is not privileged was put at the back, and counted as relayed until relay_or_hold() holds it;
+  // for one larger than what is counted (should the two privilege checks ever differ) the subtraction saturates
+  // rather than wrapping, which would keep it from being relayed
+  const uint64_t size = full_transaction.get_transaction_size();
+  const uint64_t relayed_ahead = _pending_tx_relayed_size > size ? _pending_tx_relayed_size - size : 0;
   return relayed_ahead <= get_relay_limit();
 }
 

@@ -3248,9 +3248,11 @@ BOOST_AUTO_TEST_CASE( transactions_past_the_relay_limit_not_relayed_test )
   } );
 }
 
-/// With max-mempool-size 0 a quiet node still relays a burst of several blocks: a transfer fetched from a peer while
-/// pending holds three full blocks (below the relay limit of rc-flood-level + 1 of them) is advertised to the peers in
-/// sync.  The pool is filled through the API; there is no fetch gate by default.
+/// With max-mempool-size 0 a quiet node still relays a burst of many blocks: a transfer fetched from a peer while
+/// pending holds all but one block of the relay limit (rc-flood-relay-percent of rc-flood-level + 1 full blocks, about
+/// 15 blocks with the defaults) is advertised to the peers in sync.  So neither the relay limit nor anything else that
+/// keeps a transaction from being fetched or relayed engages below the relay limit because of max-mempool-size.  The
+/// pool is filled through the API; there is no fetch gate by default.
 BOOST_AUTO_TEST_CASE( burst_relayed_with_max_mempool_size_0_test )
 {
   start_node( "", true, { config_line_t( { "max-mempool-size", { "0" } } ) } );
@@ -3271,8 +3273,10 @@ BOOST_AUTO_TEST_CASE( burst_relayed_with_max_mempool_size_0_test )
     for( int attempt = 0; attempt < 3 && !checked_with_the_burst; ++attempt )
     {
       const uint32_t head = get_block_num();
-      const uint64_t burst = 3 * uint64_t( get_chain_plugin().get_published_maximum_block_size() );
-      BOOST_REQUIRE_LT( burst, get_chain_plugin().get_published_relay_limit() );
+      const uint64_t block_size = get_chain_plugin().get_published_maximum_block_size();
+      const uint64_t burst = get_chain_plugin().get_published_relay_limit() - block_size;
+      BOOST_TEST_MESSAGE( "burst " << burst << " bytes" );
+      BOOST_REQUIRE_GT( burst, 10 * block_size );
       for( uint64_t filled = 0; filled <= burst; )
       {
         const full_transaction_ptr filler = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
@@ -4876,7 +4880,8 @@ BOOST_AUTO_TEST_CASE( occasional_misses_of_a_delivering_peer_not_disconnected_te
 /// (item_busy_message): that is no withholding, so it is neither struck nor demoted, and remains an advertiser. The
 /// node asks the other advertiser for the transaction, and asks the busy peer for no more transactions until it
 /// delivers one; then it asks it at once, not a demotion (10 s) later. Three rounds of that leave it without a strike.
-/// Like any node that answers so, the busy peer defers its replies, so the node keeps several requests outstanding with it
+/// Like any node that answers so, the busy peer defers its replies, so the node keeps several requests outstanding with it.
+/// The checks wait on what the peer delivers and what the node receives, not on fixed times, so they hold under load
 BOOST_AUTO_TEST_CASE( busy_answers_not_struck_test )
 {
   start_node( "", true );
@@ -4888,6 +4893,8 @@ BOOST_AUTO_TEST_CASE( busy_answers_not_struck_test )
     const fc::microseconds backlog = fc::seconds( 2 );
     std::mutex busy_mutex;
     std::set< item_hash_t > busy_for;
+    // when the peer sent each transaction it delivered
+    std::map< item_hash_t, fc::time_point > delivered_at;
     auto busy = make_peer( "peer with replies backed up" );
     busy->hello().understands_item_busy = true;
     busy->hello().defers_transaction_replies = true;
@@ -4905,8 +4912,24 @@ BOOST_AUTO_TEST_CASE( busy_answers_not_struck_test )
           delivered.push_back( hash );
       }
       const message rest( fetch_items_message( request.item_type, delivered ) );
-      self.later( backlog, [&self, rest]() { self.answer( rest ); } );
+      self.later( backlog, [&self, &busy_mutex, &delivered_at, delivered, rest]()
+      {
+        {
+          std::lock_guard< std::mutex > guard( busy_mutex );
+          for( const item_hash_t& hash : delivered )
+            delivered_at.emplace( hash, fc::time_point::now() );
+        }
+        self.answer( rest );
+      } );
     } );
+    const auto delivery_time = [&]( const item_hash_t& hash ) -> std::optional< fc::time_point >
+    {
+      std::lock_guard< std::mutex > guard( busy_mutex );
+      const auto found = delivered_at.find( hash );
+      if( found == delivered_at.end() )
+        return std::nullopt;
+      return found->second;
+    };
     connect_active( *busy );
     auto holder = make_peer( "other advertiser" );
     connect_active( *holder );
@@ -4933,19 +4956,30 @@ BOOST_AUTO_TEST_CASE( busy_answers_not_struck_test )
         holder->provide( { refused } );
         busy->advertise( { backlogged_hash } );
         BOOST_REQUIRE( wait_until( [&]() { return times_requested( *busy, backlogged_hash ) != 0; }, reply_timeout ) );
-        const fc::time_point backlog_ends = first_request_time( *busy, backlogged_hash ) + backlog;
         busy->advertise( { refused_hash } );
         BOOST_REQUIRE( wait_until( [&]() { return times_requested( *busy, refused_hash ) != 0; }, reply_timeout ) );
         holder->advertise( { refused_hash } );
         BOOST_REQUIRE( wait_until( [&]() { return holder->was_requested( refused_hash ); }, reply_timeout ) );
-        // while its backlog lasts it is not asked for a transaction only it advertised
         busy->advertise( { next_hash } );
-        fc::usleep( backlog_ends - fc::milliseconds( 500 ) - fc::time_point::now() );
-        BOOST_CHECK( times_requested( *busy, next_hash ) == 0 );
-        // once it delivers, it is asked at once
-        BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return times_requested( *busy, next_hash ) != 0; }, fc::seconds( 3 ) ),
-                               "the busy peer was not asked again after it delivered" );
-        fc::usleep( backlog + fc::milliseconds( 500 ) );
+        BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return times_requested( *busy, next_hash ) != 0; }, backlog + reply_timeout ),
+                               "the busy peer was not asked for a transaction only it advertised" );
+        const std::optional< fc::time_point > backlog_delivered = delivery_time( backlogged_hash );
+        BOOST_REQUIRE( backlog_delivered );
+        const fc::time_point next_requested = first_request_time( *busy, next_hash );
+        // while its backlog lasts it is not asked for a transaction only it advertised
+        BOOST_CHECK( next_requested >= *backlog_delivered );
+        // once it delivers, it is asked at once, not a demotion later
+        BOOST_CHECK_LT( ( next_requested - *backlog_delivered ).count(),
+                        fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC / 2 ).count() );
+        // its answer to that request drains its backlog
+        BOOST_REQUIRE( wait_until( [&]()
+        {
+          if( !delivery_time( next_hash ) )
+            return false;
+          bool received = false;
+          db->with_read_lock( [&]() { received = db->is_known_transaction( next->get_transaction_id() ); } );
+          return received && !peer_info( *busy )[ "transaction_replies_backlogged" ].as_bool();
+        }, backlog + reply_timeout ) );
         const fc::variant_object info = peer_info( *busy );
         BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 0u );
         BOOST_CHECK( !info[ "transaction_replies_backlogged" ].as_bool() );

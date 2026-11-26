@@ -205,10 +205,12 @@ peers together, and below it requests are bounded by the headroom left. The gate
 so fast-confirms and other privileged transactions share that minimum with the rest (the minimum takes each peer's
 newest candidates first, see below). A suggested value is twice the relay limit, at most `max-mempool-size` (a gate
 above it would engage only on more intake than that between two blocks) and at least one block above the relay
-limit, so that it engages after the RC surcharge and not relaying. The relay limit is `rc-flood-relay-percent` % of
-(`rc-flood-level` + 1) x `maximum_block_size`: with the defaults (75 and 20) 1,032,192 bytes on 64 KiB blocks, so a
-threshold of about `2M`, and about 31.5 MiB on 2 MiB blocks, so about `63M`. The statistics report gives how long the
-gate was closed (`transaction_fetch_gate.gated_us`).
+limit, so that it engages after not relaying, and, for the default `rc-flood-relay-percent` and up, after the RC
+surcharge too (see the exceptions below). With `max-mempool-size` below the relay limit plus one block the two bounds
+conflict and the second one wins, so `max-mempool-size` caps the suggested value only from there up. The relay limit
+is `rc-flood-relay-percent` % of (`rc-flood-level` + 1) x `maximum_block_size`: with the defaults (75 and 20)
+1,032,192 bytes on 64 KiB blocks, so a threshold of about `2M`, and about 31.5 MiB on 2 MiB blocks, so about `63M`.
+The statistics report gives how long the gate was closed (`transaction_fetch_gate.gated_us`).
 
 The node expects a peer's transactions to be of its own mean size, which counts only the transactions of the peer
 the chain accepted, each as at most the largest transaction the chain accepts (the voted `maximum_block_size - 256`);
@@ -237,10 +239,35 @@ As the pool grows, the RC surcharge engages first, not relaying next, and a gate
 every block size, `max-mempool-size` and `rc-flood-level`, with these exceptions:
 
 - `rc-flood-relay-percent` below 100, as its default 75 is, starts not relaying before the surcharge;
+- a gate at the suggested value closes before the surcharge when both the relay limit plus one block and the smaller
+  of twice the relay limit and `max-mempool-size` are below the pool at which the surcharge engages
+  (`rc-flood-level` + 1 full blocks). With the default `rc-flood-level` 20 that is so for an `rc-flood-relay-percent`
+  below 50 whatever `max-mempool-size` is (at 50 with a `max-mempool-size` of 21 blocks or more the gate and the
+  surcharge engage together), and for an `rc-flood-relay-percent` below 95 with a `max-mempool-size` below 21 blocks.
+  With `rc-flood-level` 0 it never is;
 - a `p2p-transaction-fetch-gate-threshold` below the relay limit closes the gate before both.
 
 When `max-mempool-size` is below the relay limit (a small `max-mempool-size`, or a high `rc-flood-level`), the
-order still holds, but the reapply trims the pool below all three, so they engage only on intake between two blocks.
+reapply trims the pool below the relay limit and a gate at the suggested value, so they engage only on intake between
+two blocks; when it is below the relay limit plus one block, the suggested value is above `max-mempool-size`.
+
+The suggested value with the default `rc-flood-level` 20 and 64 KiB blocks, where the surcharge engages above
+1,376,256 bytes of pending, in the order the three engage as the pool grows:
+
+| `rc-flood-relay-percent` | `max-mempool-size` | relay limit (bytes) | suggested threshold (bytes) | order |
+|---|---|---|---|---|
+| 10 | 0 | 137,625 | 203,161 (above `max-mempool-size`) | not relaying, gate, surcharge |
+| 10 | 1M | 137,625 | 275,250 | not relaying, gate, surcharge |
+| 10 | 100M | 137,625 | 275,250 | not relaying, gate, surcharge |
+| 50 | 0 | 688,128 | 753,664 (above `max-mempool-size`) | not relaying, gate, surcharge |
+| 50 | 1M | 688,128 | 1,048,576 | not relaying, gate, surcharge |
+| 50 | 100M | 688,128 | 1,376,256 | not relaying, gate and surcharge together |
+| 100 | 0 | 1,376,256 | 1,441,792 (above `max-mempool-size`) | surcharge and not relaying, gate |
+| 100 | 1M | 1,376,256 | 1,441,792 (above `max-mempool-size`) | surcharge and not relaying, gate |
+| 100 | 100M | 1,376,256 | 2,752,512 | surcharge and not relaying, gate |
+| 200 | 0 | 2,752,512 | 2,818,048 (above `max-mempool-size`) | surcharge, not relaying, gate |
+| 200 | 1M | 2,752,512 | 2,818,048 (above `max-mempool-size`) | surcharge, not relaying, gate |
+| 200 | 100M | 2,752,512 | 5,505,024 | surcharge, not relaying, gate |
 
 ## Disconnect reasons, ranked
 

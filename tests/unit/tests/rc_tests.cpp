@@ -1758,13 +1758,11 @@ BOOST_AUTO_TEST_CASE( rc_flood_surcharge_privilege_and_relay )
 
     const uint16_t flood_level = 2;
     resource_credits::set_flood_limiters( flood_level, HIVE_100_PERCENT );
-    const size_t max_mempool_size = db->_max_mempool_size;
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     db->_flood_relay_percent = 100;
-    BOOST_SCOPE_EXIT( this_, max_mempool_size, flood_relay_percent )
+    BOOST_SCOPE_EXIT( this_, flood_relay_percent )
     {
       resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
-      this_->db->_max_mempool_size = max_mempool_size;
       this_->db->_flood_relay_percent = flood_relay_percent;
     } BOOST_SCOPE_EXIT_END
 
@@ -1868,13 +1866,50 @@ BOOST_AUTO_TEST_CASE( rc_flood_surcharge_privilege_and_relay )
     BOOST_REQUIRE( !db->_popped_tx.empty() );
     BOOST_CHECK( db->_popped_tx.front()->check_privilege() );
 
-    BOOST_TEST_MESSAGE( "--- max-mempool-size 0 doesn't change what is relayed" );
-    db->_max_mempool_size = 0;
-    BOOST_CHECK( push( "alice", flood - 1 ).relay );
-    BOOST_CHECK( push( "alice", relay_limit ).relay );
-    BOOST_CHECK( !push( "alice", relay_limit + 1 ).relay );
+    BOOST_TEST_MESSAGE( "--- rc-flood-relay-percent 50: not relaying starts halfway to the flood level, before the surcharge" );
+    db->_flood_relay_percent = 50;
+    const uint64_t half_relay_limit = db->get_relay_limit();
+    BOOST_REQUIRE_EQUAL( half_relay_limit, flood / 2 );
+    BOOST_CHECK( push( "alice", half_relay_limit ).relay );
+    const outcome before_the_surcharge = push( "alice", half_relay_limit + 1 );
+    BOOST_CHECK_EQUAL( before_the_surcharge.charged, before_the_surcharge.cost );
+    BOOST_CHECK( !before_the_surcharge.relay );
+
+    BOOST_TEST_MESSAGE( "--- rc-flood-relay-percent 200: surcharged transactions are relayed up to twice the flood level" );
+    db->_flood_relay_percent = 200;
+    const uint64_t double_relay_limit = db->get_relay_limit();
+    BOOST_REQUIRE_EQUAL( double_relay_limit, 2 * flood );
+    const outcome surcharged = push( "alice", double_relay_limit );
+    BOOST_CHECK_GT( surcharged.charged, surcharged.cost );
+    BOOST_CHECK( surcharged.relay );
+    BOOST_CHECK( !push( "alice", double_relay_limit + 1 ).relay );
 
     generate_block();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( transaction_not_counted_in_relayed_pending_is_worth_relaying )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing that a transaction larger than the relayed pending has nothing relayed ahead of it" );
+
+    generate_block();
+    BOOST_REQUIRE( db->_pending_tx.empty() );
+    BOOST_REQUIRE_EQUAL( db->_pending_tx_relayed_size, 0u );
+
+    transfer_operation transfer;
+    transfer.from = HIVE_INIT_MINER_NAME;
+    transfer.to = HIVE_NULL_ACCOUNT;
+    transfer.amount = ASSET( "0.001 TESTS" );
+    signed_transaction tx;
+    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    tx.operations.push_back( transfer );
+    const full_transaction_ptr full_tx = build_transaction( tx, { init_account_priv_key }, pack_type::hf26 );
+    BOOST_REQUIRE_GT( full_tx->get_transaction_size(), db->_pending_tx_relayed_size );
+    BOOST_REQUIRE( !db->rc().is_privileged_transaction( *full_tx ) );
+    BOOST_CHECK( db->is_worth_relaying( *full_tx ) );
   }
   FC_LOG_AND_RETHROW()
 }
