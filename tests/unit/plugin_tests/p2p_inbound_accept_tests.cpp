@@ -6,6 +6,8 @@
 
 #include <hive/plugins/p2p/p2p_plugin.hpp>
 
+#include <graphene/net/config.hpp>
+
 #include <fc/network/tcp_socket.hpp>
 
 #include <functional>
@@ -17,10 +19,11 @@ namespace {
 using p2p_tests::test_peer;
 
 /// The node listens on loopback only, for the peers the test runs in-process, and has room for one connection.
-/// A peer that sends nothing during its handshake is dropped after peer_inactivity_timeout seconds.
+/// A peer that sends nothing during its handshake would be dropped after peer_inactivity_timeout, here longer than any
+/// case waits.
 const std::string one_slot_p2p_parameters =
   R"({"listen_endpoint":"127.0.0.1:0","accept_incoming_connections":true,)"
-  R"("desired_number_of_connections":1,"maximum_number_of_connections":1,"peer_inactivity_timeout":5})";
+  R"("desired_number_of_connections":1,"maximum_number_of_connections":1,"peer_inactivity_timeout":60})";
 
 bool wait_until( const std::function< bool() >& condition, fc::microseconds timeout )
 {
@@ -177,8 +180,9 @@ BOOST_AUTO_TEST_CASE( failed_inbound_accept_frees_its_slot_at_once )
 
 /// A connection that stays open but sends nothing during the key exchange holds no connection slot, as no inbound
 /// connection does before its hello is accepted: a peer's hello is accepted meanwhile, though the node has room for
-/// one connection. The node drops the silent connection after peer_inactivity_timeout, not before.
-BOOST_AUTO_TEST_CASE( silent_inbound_handshake_is_dropped_after_inactivity_timeout )
+/// one connection. The node drops the silent connection GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC after it was accepted
+/// (it checks once a second), not before, and without waiting for peer_inactivity_timeout.
+BOOST_AUTO_TEST_CASE( silent_inbound_handshake_is_dropped_after_key_exchange_timeout )
 {
   try
   {
@@ -193,11 +197,13 @@ BOOST_AUTO_TEST_CASE( silent_inbound_handshake_is_dropped_after_inactivity_timeo
       test_peer peer( peer_thread, db->get_chain_id(), "peer during silent handshake" );
       BOOST_REQUIRE( connect_and_get_answer( peer ) );
 
-      BOOST_REQUIRE( wait_until( [&]() { return silent.ended(); }, fc::seconds( inactivity_timeout + 10 ) ) );
+      // the slack is for a loaded host
+      BOOST_REQUIRE( wait_until( [&]() { return silent.ended(); }, fc::seconds( GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC + 1 + 10 ) ) );
       const fc::time_point silent_dropped = silent.ended_at();
       BOOST_REQUIRE( silent_dropped != fc::time_point() );
       ilog( "silent handshake dropped ${ms} ms after it opened", ( "ms", ( silent_dropped - silent_opened ).count() / 1000 ) );
-      BOOST_CHECK_GE( ( silent_dropped - silent_opened ).count(), fc::seconds( inactivity_timeout ).count() );
+      BOOST_CHECK_GE( ( silent_dropped - silent_opened ).count(), fc::seconds( GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC ).count() );
+      BOOST_CHECK_LT( ( silent_dropped - silent_opened ).count(), fc::seconds( inactivity_timeout ).count() );
       BOOST_CHECK( !peer.closed() );
     } );
   }

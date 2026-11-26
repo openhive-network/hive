@@ -12,15 +12,18 @@ using graphene::net::accepts_inbound_hello_over_host_limit;
 using graphene::net::address_subnet;
 using graphene::net::connection_candidate;
 using graphene::net::connection_host_of;
+using graphene::net::connection_network_group_of;
 using graphene::net::connection_selection_limits;
 using graphene::net::exceeds_connections_per_host;
 using graphene::net::get_connection_spread;
 using graphene::net::get_relaxed_connections_per_host;
+using graphene::net::handshaking_inbound_connection;
 using graphene::net::host_limited_connection;
 using graphene::net::inbound_connections_share_host;
 using graphene::net::is_in_any_subnet;
 using graphene::net::select_connection_candidates;
 using graphene::net::select_connection_over_host_limit;
+using graphene::net::select_handshaking_connection_to_close;
 
 namespace
 {
@@ -553,6 +556,71 @@ BOOST_AUTO_TEST_CASE( inbound_hello_over_relaxed_limit )
   BOOST_CHECK( accepts_inbound_hello_over_host_limit( address( "2001:db8::3" ), { address( "2001:db8::1" ), address( "2001:db8::2" ) }, 8 ) );
   BOOST_CHECK( !accepts_inbound_hello_over_host_limit( address( "2001:db8::5" ),
     { address( "2001:db8::1" ), address( "2001:db8::2" ), address( "2001:db8::3" ), address( "2001:db8::4" ) }, 8 ) );
+}
+
+/// A network group is the /16 of an IPv4 address (of the IPv4 address an IPv4-mapped one maps) and the /32 of an IPv6 one
+BOOST_AUTO_TEST_CASE( network_groups )
+{
+  BOOST_CHECK( connection_network_group_of( address( "198.51.100.1" ) ) == address( "198.51.0.0" ) );
+  BOOST_CHECK( connection_network_group_of( address( "198.51.7.200" ) ) == connection_network_group_of( address( "198.51.100.1" ) ) );
+  BOOST_CHECK( connection_network_group_of( address( "198.52.100.1" ) ) != connection_network_group_of( address( "198.51.100.1" ) ) );
+  BOOST_CHECK( connection_network_group_of( address( "::ffff:198.51.100.1" ) ) == address( "198.51.0.0" ) );
+  BOOST_CHECK( connection_network_group_of( address( "2001:db8:1:2::1" ) ) == address( "2001:db8::" ) );
+  BOOST_CHECK( connection_network_group_of( address( "2001:db8:ffff:1::1" ) ) == connection_network_group_of( address( "2001:db8:1:2::1" ) ) );
+  BOOST_CHECK( connection_network_group_of( address( "2001:db9::1" ) ) != connection_network_group_of( address( "2001:db8::1" ) ) );
+}
+
+/// The handshaking connection that gives way to a new one: of those that sent no hello, the oldest of the network
+/// group with the most of them; none when all of them sent their hello
+BOOST_AUTO_TEST_CASE( handshaking_connection_to_close )
+{
+  const fc::time_point t = fc::time_point::from_iso_string( "2026-11-22T00:00:00" );
+  const auto at = [&]( int seconds ) { return t + fc::seconds( seconds ); };
+
+  BOOST_CHECK( !select_handshaking_connection_to_close( {} ) );
+  BOOST_CHECK( !select_handshaking_connection_to_close( { { address( "198.51.100.1" ), at( 0 ), true },
+                                                          { address( "203.0.113.1" ), at( 1 ), true } } ) );
+
+  // a hello counts, however old the connection: the oldest of those without one goes
+  fc::optional< size_t > selected = select_handshaking_connection_to_close( { { address( "198.51.100.1" ), at( 0 ), true },
+                                                                             { address( "198.51.100.2" ), at( 3 ) },
+                                                                             { address( "198.51.100.3" ), at( 2 ) } } );
+  BOOST_REQUIRE( selected );
+  BOOST_CHECK_EQUAL( *selected, 2u );
+
+  // the group holding the most goes first, though another holds an older one; IPv4 groups are /16s
+  selected = select_handshaking_connection_to_close( { { address( "203.0.113.1" ), at( 0 ) },
+                                                       { address( "198.51.1.1" ), at( 5 ) },
+                                                       { address( "198.51.2.1" ), at( 4 ) },
+                                                       { address( "198.51.3.1" ), at( 6 ) } } );
+  BOOST_REQUIRE( selected );
+  BOOST_CHECK_EQUAL( *selected, 2u );
+
+  // connections with a hello don't count toward their group
+  selected = select_handshaking_connection_to_close( { { address( "203.0.113.1" ), at( 1 ) },
+                                                       { address( "203.0.113.2" ), at( 2 ) },
+                                                       { address( "198.51.1.1" ), at( 0 ), true },
+                                                       { address( "198.51.2.1" ), at( 0 ), true },
+                                                       { address( "198.51.3.1" ), at( 0 ), true },
+                                                       { address( "198.51.4.1" ), at( 3 ) } } );
+  BOOST_REQUIRE( selected );
+  BOOST_CHECK_EQUAL( *selected, 0u );
+
+  // groups holding as many: the one with the oldest
+  selected = select_handshaking_connection_to_close( { { address( "203.0.113.1" ), at( 2 ) },
+                                                       { address( "198.51.1.1" ), at( 1 ) } } );
+  BOOST_REQUIRE( selected );
+  BOOST_CHECK_EQUAL( *selected, 1u );
+
+  // IPv6 groups are /32s: many hosts of one provider are one group, and an IPv4-mapped address is its IPv4 group
+  selected = select_handshaking_connection_to_close( { { address( "2001:db9::1" ), at( 0 ) },
+                                                       { address( "2001:db8:1::1" ), at( 3 ) },
+                                                       { address( "2001:db8:2::1" ), at( 2 ) },
+                                                       { address( "::ffff:198.51.1.1" ), at( 1 ) },
+                                                       { address( "198.51.2.1" ), at( 1 ) },
+                                                       { address( "2001:db8:3::1" ), at( 4 ) } } );
+  BOOST_REQUIRE( selected );
+  BOOST_CHECK_EQUAL( *selected, 2u );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

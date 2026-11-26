@@ -1673,6 +1673,7 @@ namespace graphene { namespace net {
   {
     keep,
     past_deadline, ///< still handshaking GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC after it started, whatever it sent: closed
+    no_key,        ///< an inbound connection whose key exchange took GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC: closed
     inactive       ///< neither side sent a message for peer_inactivity_timeout: closed
   };
 
@@ -1682,11 +1683,52 @@ namespace graphene { namespace net {
     fc::time_point initiated;
     fc::time_point last_message_received;
     fc::time_point last_message_sent;
+    bool awaiting_key = false; ///< an inbound connection whose key exchange hasn't completed
   };
 
-  /// The verdict on @p connection at @p now; the deadline is checked first
+  /// The verdict on @p connection at @p now: the deadline is checked first, then the key exchange, then inactivity
   handshaking_connection_verdict judge_handshaking_connection(const handshaking_connection_state& connection, fc::time_point now,
-                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline);
+                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline,
+                                                             fc::microseconds key_exchange_timeout);
+
+  /**
+   * The network group a connection from @p address belongs to when handshaking inbound connections give way to a new
+   * one: the /16 of an IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) and the /32 of an
+   * IPv6 one, the blocks a provider is normally given, so that one provider's addresses are one group however many
+   * hosts they are
+   */
+  fc::ip::address connection_network_group_of(const fc::ip::address& address);
+
+  /// What the node-wide limit on handshaking inbound connections knows about one it holds
+  struct handshaking_inbound_connection
+  {
+    fc::ip::address address;
+    fc::time_point initiated;
+    bool hello_received = false; ///< the peer sent its hello: never closed to make room
+  };
+
+  /**
+   * Which of @p connections (its index) to close so that a new inbound connection can be taken on when they are at
+   * GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS, or none when every one of them has sent its hello.  Of those
+   * that haven't, the network group (connection_network_group_of()) with the most of them goes first (with as many,
+   * the one holding the oldest), and of that group the oldest (the first in @p connections among equals).  Key
+   * exchange and time or address requests are not counted for a connection; only its hello is.
+   */
+  fc::optional<size_t> select_handshaking_connection_to_close(const std::vector<handshaking_inbound_connection>& connections);
+
+  /// How the accept loop reports that accepting connections fails
+  struct accept_failure_log
+  {
+    fc::time_point last_logged;       ///< when a failure was last logged; the epoch before the first
+    uint32_t unlogged_failures = 0;   ///< the failures since then
+  };
+
+  /**
+   * Counts a failed accept at @p now in @p log and returns how many failures to log now: this one and those not logged
+   * before it for the first failure and for the first one @p interval after the last logged, 0 for the others.  Whether
+   * it logs or not, the accept loop waits GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS before it accepts again.
+   */
+  uint32_t record_accept_failure(accept_failure_log& log, fc::time_point now, fc::microseconds interval);
 
   /**
    * What the inactive connections check does with an active connection.  The reasons are ranked: they are checked in

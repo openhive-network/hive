@@ -202,8 +202,9 @@ order still holds, but the reapply trims the pool below all three, so they engag
 
 1. **Breaker override** (stall rule 1): peers kept by the invalid-block circuit breaker are disconnected once our
    head has not advanced for `BREAKER_STALL_OVERRIDE_SEC` (`breaker_stall_override_due()`).
-2. **Handshaking connections** (`judge_handshaking_connection()`): past `HANDSHAKE_DEADLINE_SEC`, else neither side
-   sent anything for `peer_inactivity_timeout`.
+2. **Handshaking connections** (`judge_handshaking_connection()`): past `HANDSHAKE_DEADLINE_SEC`, else an inbound
+   connection whose key exchange took `KEY_EXCHANGE_TIMEOUT_SEC` (closed 1 to 2 s after it was accepted), else neither
+   side sent anything for `peer_inactivity_timeout`.
 3. **Active connections** (`judge_active_connection()`), the first that holds:
    1. inactive: no message from the peer for ten block intervals (disconnected with a reason)
    2. sync items ignored: no progress on requested sync blocks for `active_ignored_request_timeout`
@@ -241,6 +242,17 @@ per-host limit at hello. A sync message (fetch_blockchain_item_ids, blockchain_i
 other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MAX_BLOCK_IDS_PER_INVENTORY`, ends the
 connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
 over `MAX_BLOCK_IDS_TO_GET_PER_PEER`.
+
+Inbound connections are admitted at accept (`node_impl::get_inbound_connection_refusal()`). An address in
+`host_limit_exempt_subnets` is always taken on and is neither counted nor closed below. The others that hold no slot,
+those handshaking and those whose hello we didn't accept that are closing, until their socket is closed, are bounded
+per host (`MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST`, unless `maximum_connections_per_host` is 0) and then node-wide
+(`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`). One past the per-host bound is closed at once. Past the node-wide bound,
+one of those held that sent no hello is closed for it (`select_handshaking_connection_to_close()`): the oldest of the
+network group (IPv4 /16, IPv6 /32, `connection_network_group_of()`) that holds the most of them. Key exchange and time
+or address requests don't count, a hello does: the new connection is closed at once only when every one held sent its
+hello. A failed accept (out of file descriptors, say) is retried after `ACCEPT_FAILURE_PAUSE_MS`, and logged at most
+once every `ACCEPT_FAILURE_LOG_INTERVAL_SEC` with the failures since; a successful one is followed by the next at once.
 
 Some messages are checked before they are decoded (`node_impl::on_message()`): a hello or legacy hello is rejected
 undecoded (invalid_hello_message) when `find_hello_payload_problem()` finds it over `MAXIMUM_HELLO_MESSAGE_SIZE`,
@@ -406,9 +418,12 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_ROUTE_PROBE_CACHE_SEC` | `60` | s | route lookup cache | inherited/reasoned |
 | `GRAPHENE_NET_PEER_HANDSHAKE_INACTIVITY_TIMEOUT` | `5` | s | default peer_inactivity_timeout (handshake) | inherited/reasoned |
 | `GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC` | `15` | s | handshake must finish within it | reasoned |
-| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS` | `32` | connections | inbound connections before hello, node-wide | unvalidated |
-| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host | unvalidated |
+| `GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC` | `1` | s | inbound key exchange must finish within it (checked once a second) | reasoned |
+| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS` | `32` | connections | inbound connections before hello (closing ones too), node-wide; past it the oldest without a hello of the largest network group gives way | unvalidated |
+| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host; past it the new one is closed | unvalidated |
 | `GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC` | `60` | s | log rate | n/a |
+| `GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS` | `100` | ms | wait after a failed accept (over 10 ms, which fc::usleep only yields for) | reasoned |
+| `GRAPHENE_NET_ACCEPT_FAILURE_LOG_INTERVAL_SEC` | `60` | s | log rate | n/a |
 | `GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE` | `(64 * 1024)` | bytes | largest message before hello | reasoned |
 | `GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE` | `(8 * 1024)` | bytes | largest hello or legacy hello decoded | reasoned |
 | `GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES` | `64` | entries | most hello user_data entries decoded (scalar values only) | reasoned |
