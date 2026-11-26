@@ -1862,7 +1862,7 @@ namespace graphene { namespace net {
         // Nothing tells the loop when the pending pool drains (by inclusion in blocks, expiry or drops at
         // max-mempool-size), so while live candidates wait for it the gate is checked again at an interval; once
         // they have all expired (trimmed in list_peers_for_fetch_pass()) the loop waits for a trigger.  API submissions may keep the pool
-        // over the threshold for as long as they last (see default_transaction_fetch_gate_threshold()).  Replies that free
+        // over the threshold for as long as they last (see is_transaction_fetching_gated()).  Replies that free
         // the headroom need not open a peer's window, so they may not wake the loop either
         const fetch_loop_wait wait = next_fetch_pass(gate, iteration_start,
                                                      fc::microseconds(_node_configuration.fetch_items_minimum_interval_microseconds),
@@ -10429,18 +10429,6 @@ namespace graphene { namespace net {
     _requests = request_sizing();
     _period_start = now;
     return report;
-  }
-
-  uint64_t default_transaction_fetch_gate_threshold(uint64_t relay_limit_bytes, uint64_t max_mempool_bytes, uint32_t maximum_block_size)
-  {
-    if (max_mempool_bytes == 0)
-      return 0;
-    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
-    const uint64_t scaled = relay_limit_bytes > max / GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT
-                              ? max
-                              : relay_limit_bytes * GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT / 100;
-    const uint64_t above_relay_limit = relay_limit_bytes > max - maximum_block_size ? max : relay_limit_bytes + maximum_block_size;
-    return std::max({std::min(scaled, max_mempool_bytes), above_relay_limit, uint64_t(1)});
   }
 
   bool is_transaction_fetching_gated(const pending_transaction_pool_size& pool)

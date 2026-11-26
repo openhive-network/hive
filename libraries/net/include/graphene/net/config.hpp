@@ -487,18 +487,8 @@
 #define GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE       (64 * 1024)
 
 /**
- * By default the transaction fetch gate (graphene::net::default_transaction_fetch_gate_threshold()) closes while the
- * pending pool holds more than this percentage of the point beyond which the node doesn't relay transactions
- * (rc-flood-relay-percent of rc-flood-level + 1 full blocks), capped at max-mempool-size so that it can engage, so
- * that it engages only after the RC flood surcharge and not relaying, as a backstop for a node whose intake
- * between two blocks outgrows that.
- * Basis: unvalidated (a starting value for the live threshold sweep against the old 33 MiB gate and no gate).
- */
-#define GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT   200
-
-/**
- * While the pending pool holds more than its gate threshold (graphene::net::is_transaction_fetching_gated())
- * the node requests no transactions, and checks again this often whether the pool has drained below that while
+ * While the pending pool holds more than its gate threshold (graphene::net::is_transaction_fetching_gated();
+ * p2p-transaction-fetch-gate-threshold, 0 and so no gate by default) the node requests no transactions, and checks again this often whether the pool has drained below that while
  * transactions wait to be fetched.  The pool drains when a block is applied, so a fraction of the block interval
  * is enough.  Meanwhile arriving inventory and replies wake the fetch loop no more often than this either (blocks
  * still wake it at once), since only the gate's minimum (GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH) could be requested.
@@ -536,9 +526,9 @@
  * expected of the transactions outstanding with it are below this percentage of the gate threshold
  * (graphene::net::transaction_fetch_gate::peer_share()), so a few peers can't hold the headroom the others need.  A
  * peer with nothing outstanding can always be asked for one, and the gate's minimum is not bounded by it.
- * Basis: unvalidated (at the default threshold of 64 KiB blocks, about 2 MiB, it is about one peer's byte window,
- * GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER, so it binds for smaller thresholds and for peers that hold
- * their requests).
+ * Basis: unvalidated (at the threshold libraries/net/README.md suggests for 64 KiB blocks, about 2 MiB, it is about
+ * one peer's byte window, GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER, so it binds for smaller thresholds
+ * and for peers that hold their requests).
  */
 #define GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER  25
 

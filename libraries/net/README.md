@@ -152,9 +152,10 @@ waits and its blocks are read as they arrive. A fetch pass counts against the ca
 validation, those requested and not received yet, and those it requests itself: each peer's window is at most the room
 left (`transaction_fetch_window()`), and the pass stops requesting transactions once the room is used up, so the
 count never exceeds the cap however many peers there are. A validation result after a pass that used up the room
-wakes the next one. Normally the fetch
-gate's headroom (which counts the bytes being validated) keeps the count far below the cap; the cap matters when the
-gate is disabled (`p2p-transaction-fetch-gate-threshold` 0) or validation stops while the gated minimum keeps fetching. The statistics
+wakes the next one. With the fetch gate off, the default, this cap and the
+per-peer windows bound how much the node takes in ahead of validation. With a gate threshold set, the gate's headroom
+(which counts the bytes being validated) normally keeps the count far below the cap; the cap then matters when
+validation stops while the gated minimum keeps fetching. The statistics
 report counts the times the cap was reached and for how long (`handoff.limit_waits`, `handoff.limit_wait_us`).
 
 A transaction is given to the worker threads, which recover its signatures ahead of validation, only once the node
@@ -188,12 +189,23 @@ its backlog about as fast as blocks include what it relayed, and never stops rel
 has. Held transactions that leave pending first (included, expired, or dropped by the `max-mempool-size` trim of the
 reapply) are never released.
 
-The fetch gate is the backstop behind that. By default (`default_transaction_fetch_gate_threshold()`) it closes above
-`GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT` (200%) of the relay limit, capped at `max-mempool-size` (each
-reapply of pending drops the postponed transactions beyond it, so a gate above it would engage only on more intake
-than that between two blocks), but at least one block above the relay limit. With `max-mempool-size` 0 there is no gate by
-default, and the node logs so at startup. `p2p-transaction-fetch-gate-threshold` sets a fixed threshold instead, 0
-disabling the gate. The statistics report gives how long it was closed (`transaction_fetch_gate.gated_us`).
+The fetch gate is an optional backstop behind that, off by default (`p2p-transaction-fetch-gate-threshold` unset or
+0; the statistics report then gives `transaction_fetch_gate.threshold_bytes` and `gated_us` 0). With it off, what
+bounds a node's intake is the per-peer windows (`MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER`,
+`MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER`), the cap on transactions in flight (`maximum_transactions_in_flight`),
+not relaying past the relay limit, so that the node doesn't fan out what it takes in, and `max-mempool-size`, to which
+each reapply of pending trims the postponed transactions. Blocks are fetched as always.
+
+An operator who sets a threshold gets a bound on how fast the pending pool grows past it: above it the node requests
+only the gated minimum (`MIN_TRANSACTIONS_PER_GATED_FETCH` per `TRANSACTION_FETCH_GATE_RECHECK_MS`) from all its
+peers together, and below it requests are bounded by the headroom left. The gate doesn't look inside a transaction,
+so fast-confirms and other privileged transactions share that minimum with the rest (the minimum takes each peer's
+newest candidates first, see below). A suggested value is twice the relay limit, at most `max-mempool-size` (a gate
+above it would engage only on more intake than that between two blocks) and at least one block above the relay
+limit, so that it engages after the RC surcharge and not relaying. The relay limit is `rc-flood-relay-percent` % of
+(`rc-flood-level` + 1) x `maximum_block_size`: with the defaults (75 and 20) 1,032,192 bytes on 64 KiB blocks, so a
+threshold of about `2M`, and about 31.5 MiB on 2 MiB blocks, so about `63M`. The statistics report gives how long the
+gate was closed (`transaction_fetch_gate.gated_us`).
 
 The node expects a peer's transactions to be of its own mean size, which counts only the transactions of the peer
 the chain accepted, each as at most the largest transaction the chain accepts (the voted `maximum_block_size - 256`);
@@ -218,11 +230,11 @@ Validated transactions are advertised in the order they were validated, and a pe
 newest batch first (each batch is what one advertise pass had for the peer), every batch in its own order. A flood
 held back for a slow peer so doesn't delay a newer batch: the next inventory message starts with it.
 
-As the pool grows, the RC surcharge engages first, not relaying next, and the gate last, for every block size,
-`max-mempool-size` (including 0, where there is no gate) and `rc-flood-level`, with these exceptions:
+As the pool grows, the RC surcharge engages first, not relaying next, and a gate set to the suggested value last, for
+every block size, `max-mempool-size` and `rc-flood-level`, with these exceptions:
 
 - `rc-flood-relay-percent` below 100, as its default 75 is, starts not relaying before the surcharge;
-- a fixed `p2p-transaction-fetch-gate-threshold` below the relay limit closes the gate before both.
+- a `p2p-transaction-fetch-gate-threshold` below the relay limit closes the gate before both.
 
 When `max-mempool-size` is below the relay limit (a small `max-mempool-size`, or a high `rc-flood-level`), the
 order still holds, but the reapply trims the pool below all three, so they engage only on intake between two blocks.
@@ -396,7 +408,7 @@ host and must exempt the proxy's address or set the cap to 0.
 | - | `maximum_blocks_per_peer_during_syncing` | 200 | blocks | one sync request |
 | - | `peer_advertising_disabled` | false | bool | don't share peer addresses |
 | - | `accept_incoming_connections`, `wait_if_endpoint_is_busy`, `private_key` | true, true, generated | - | listening and node identity |
-| `p2p-transaction-fetch-gate-threshold` | - | derived | bytes | the fetch gate closes above it; 0 = off; default: see "Relaying and the fetch gate" |
+| `p2p-transaction-fetch-gate-threshold` | - | 0 (off) | bytes | the fetch gate closes above it; 0 = off; suggested value: see "Relaying and the fetch gate" |
 
 `node_config.json` in the p2p data directory saves the whole configuration of the last run and is read at start,
 before `p2p-parameters`; `peer_expansion_timeout`, `silent_peer_disconnect_timeout` and `relax_per_host_limit`
@@ -499,11 +511,10 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER` | `TRANSACTION_BUDGET_BYTES` | bytes | per-peer byte window | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
 | `GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH` | `TRANSACTION_BUDGET_BYTES` | bytes | one request | derived: GRAPHENE_NET_TRANSACTION_BUDGET_BYTES |
 | `GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE` | `(64 * 1024)` | bytes | starting guess of a peer's mean transaction size, not a bound | unvalidated |
-| `GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT` | `200` | % | default gate threshold over the relay limit, capped at max-mempool-size | unvalidated |
 | `GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS` | `100` | ms | gate re-check and minimum interval | unvalidated |
 | `GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH` | `20` | transactions | gated minimum per interval | unvalidated |
 | `GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS` | `5` | transactions | of the minimum per pass, what peers with no accepted delivery take while a peer with one has candidates | unvalidated: a quarter of the minimum |
-| `GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER` | `25` | % of the gate threshold | expected bytes outstanding with one peer past which it gets no more of the headroom | unvalidated: about one byte window at the default threshold |
+| `GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER` | `25` | % of the gate threshold | expected bytes outstanding with one peer past which it gets no more of the headroom | unvalidated: about one byte window at the suggested threshold on 64 KiB blocks |
 | `GRAPHENE_NET_GATED_FETCH_EXPIRY_WARNING_INTERVAL_SEC` | `30` | s | log rate | n/a |
 | `GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES` | `1` | min | advertised-to-us inventory window | inherited/reasoned |
 | `GRAPHENE_NET_MAX_TRX_PER_SECOND` | `1000` | tx/s | assumed network rate | reasoned: inherited from graphene |
