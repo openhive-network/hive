@@ -66,6 +66,9 @@ struct hello_options
   fc::optional< hive::protocol::chain_id_type > chain_id;
   /// user_data.node_id; the public key of the peer's key when empty
   fc::optional< graphene::net::node_id_t > node_id;
+  /// the key whose public key the hello carries and which signs it; one generated for the peer when empty. Test peers
+  /// that stand for connections of one node share it, as they share its node id
+  fc::optional< fc::ecc::private_key > key;
   /// signs the shared secret instead of the peer's key, which makes the signature invalid
   fc::optional< fc::ecc::private_key > signing_key;
   /// user_data.last_known_block_number; the head of the served chain when empty and blocks are served
@@ -152,7 +155,8 @@ public:
 
   /// The hello the peer will send; change it before connect() or listen()
   hello_options& hello() { return _hello; }
-  graphene::net::node_id_t node_id() const { return _hello.node_id ? *_hello.node_id : graphene::net::node_id_t( _key.get_public_key().serialize() ); }
+  const fc::ecc::private_key& key() const { return _hello.key ? *_hello.key : _key; }
+  graphene::net::node_id_t node_id() const { return _hello.node_id ? *_hello.node_id : graphene::net::node_id_t( key().get_public_key().serialize() ); }
 
   /**
    * Connects to the node (an inbound connection for the node) and, after the key exchange, starts the handshake.
@@ -602,9 +606,9 @@ private:
     fc::sha256::encoder shared_secret_encoder;
     const fc::sha512 shared_secret = _connection->get_shared_secret();
     shared_secret_encoder.write( shared_secret.data(), sizeof( shared_secret ) );
-    const node_id_t public_key = _key.get_public_key().serialize();
+    const node_id_t public_key = key().get_public_key().serialize();
     const fc::ecc::compact_signature signature =
-      ( _hello.signing_key ? *_hello.signing_key : _key ).sign_compact( shared_secret_encoder.result() );
+      ( _hello.signing_key ? *_hello.signing_key : key() ).sign_compact( shared_secret_encoder.result() );
 
     fc::mutable_variant_object user_data;
     user_data[ "node_id" ] = node_id();

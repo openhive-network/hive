@@ -303,6 +303,8 @@ namespace graphene { namespace net
       /// the peer sent a hello or legacy hello, whatever we made of it
       bool hello_received = false;
       bool we_have_requested_close = false;
+      /// we sent the peer an address_request_message it has not answered with an address message yet
+      bool addresses_requested = false;
 
       connection_negotiation_status negotiation_status = connection_negotiation_status::disconnected;
       fc::oexception connection_closed_error;
