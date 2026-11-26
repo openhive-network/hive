@@ -5143,6 +5143,41 @@ BOOST_AUTO_TEST_CASE( block_fallback_test )
   } );
 }
 
+/// A copy of a side-branch block at the node's head height whose body doesn't match its header doesn't end the
+/// connection of the peer that sent it: the peer is demoted as a block source, and the block is fetched again from
+/// another peer that advertised it. Above the head such a copy ends the connection (block_fallback_test)
+BOOST_AUTO_TEST_CASE( body_mismatch_at_head_height_demotes_test )
+{
+  const std::vector< block_ptr > fork = generate_chain( 6, 6 );
+  const std::vector< block_ptr > chain = generate_chain( 6 );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+    const block_id_type side_block = fork[ 5 ]->get_block_id();
+    auto backup = connect_live_peer( "backup", fork );
+
+    auto corrupting = make_peer( "relay of a corrupted side-branch block" );
+    corrupting->provide_blocks( { with_corrupted_body( fork[ 5 ] ) } );
+    // the backup advertises the block while the corrupted copy is on its way
+    corrupting->answer_after( fetch_items_message_type, fc::milliseconds( 500 ) );
+    connect_active( *corrupting );
+    corrupting->advertise( block_message_type, { side_block } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *corrupting, side_block ) != 0; }, reply_timeout ) );
+    backup->advertise( block_message_type, { side_block } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *backup, side_block ) != 0; }, reply_timeout ) );
+    BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( side_block ); }, reply_timeout ) );
+    require_kept( *corrupting );
+    BOOST_CHECK( peer_info( *corrupting )[ "block_fetching_deprioritized" ].as_bool() );
+    BOOST_CHECK_EQUAL( times_requested( *corrupting, side_block ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *backup, side_block ), 1u );
+    BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
+    require_kept( *backup );
+  } );
+}
+
 /// D11, category 2 (breakers) (T): a requested block that fails validation ends the sender's connection, and so
 /// does one whose body doesn't match its header, until GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_COUNT and
 /// GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_COUNT (5 each) such disconnects happened within the breaker

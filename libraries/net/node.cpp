@@ -6583,7 +6583,16 @@ namespace graphene { namespace net {
              ("num", block_num)("id", block_id)("peer", originating_peer->get_remote_endpoint()));
         refetch_block_from_other_peers(originating_peer, item_id(block_message_type, block_id));
         refetch_block_from_other_peers(originating_peer, item_id(block_message_type, legacy_block_message_hash));
-        if (block_body_mismatch_disconnect_breaker_tripped())
+        // a block not above our head is one a sender may hold on a side branch it hasn't validated, so its copy only
+        // demotes the sender as a block source: that neither counts toward the breaker nor marks the peer for the
+        // breaker's stall override
+        if (block_num <= _delegate->get_block_number(_delegate->get_head_block_id()))
+        {
+          wlog("keeping peer ${peer} despite rejected block ${num} (id:${id}): the block is not above our head",
+               ("peer", originating_peer->get_remote_endpoint())("num", block_num)("id", block_id));
+          originating_peer->deprioritize_block_fetching();
+        }
+        else if (block_body_mismatch_disconnect_breaker_tripped())
         {
           wlog("block-body-mismatch disconnect circuit breaker tripped: keeping peer ${peer} despite rejected block ${num} (id:${id})",
                ("peer", originating_peer->get_remote_endpoint())("num", block_num)("id", block_id));
