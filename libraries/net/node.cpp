@@ -188,6 +188,71 @@ namespace graphene { namespace net {
              transaction.operations.front().which() == hive::protocol::operation::tag<hive::protocol::witness_block_approve_operation>::value;
     }
 
+    // node_config.json as this build writes it holds this key, its node key and the fields the operator set; without the
+    // key it was written by a build that saved its whole configuration
+    const char* const operator_set_values_only_key = "operator_set_values_only";
+
+    // what the node runs with where neither node_config.json nor the advanced node parameters set a value
+    node_configuration default_node_configuration()
+    {
+      node_configuration configuration;
+#ifdef GRAPHENE_TEST_NETWORK
+      configuration.listen_endpoint.set_port(GRAPHENE_NET_TEST_P2P_PORT + GRAPHENE_TEST_NETWORK_VERSION);
+#else
+      configuration.listen_endpoint.set_port(GRAPHENE_NET_DEFAULT_P2P_PORT);
+#endif
+      configuration.accept_incoming_connections = true;
+      configuration.wait_if_endpoint_is_busy = false;
+      return configuration;
+    }
+
+    // The values a node_config.json saved by a build that wrote its whole configuration holds where the operator set
+    // nothing: for the fields 1.28.8 and 1.28.9-rc2 have, their defaults, kept here as they were whatever this build's
+    // defaults become; for the others, written by development builds only, this build's defaults
+    fc::variant_object whole_configuration_defaults()
+    {
+      fc::mutable_variant_object defaults(fc::variant(default_node_configuration()).get_object());
+      defaults("desired_number_of_connections", 20)
+              ("maximum_number_of_connections", 200)
+              ("peer_connection_retry_timeout", 30)
+              ("peer_inactivity_timeout", 5)
+              ("peer_advertising_disabled", false)
+              ("maximum_number_of_blocks_to_handle_at_one_time", 200)
+              ("maximum_number_of_sync_blocks_to_prefetch", 20000)
+              ("maximum_blocks_per_peer_during_syncing", 200)
+              ("active_ignored_request_timeout_microseconds", 6000000);
+      return defaults;
+    }
+
+    // The fields of node_config.json content @p saved that the operator set: in a file this build wrote, every field it
+    // has; in one with the whole configuration, those whose value differs from whole_configuration_defaults().  The node
+    // key is not among them (it is always saved), nor keys that are no field
+    fc::mutable_variant_object get_operator_set_values(const fc::variant_object& saved)
+    {
+      const fc::variant_object fields = fc::variant(node_configuration()).get_object();
+      const bool whole_configuration = !saved.contains(operator_set_values_only_key);
+      const fc::variant_object defaults = whole_configuration ? whole_configuration_defaults() : fc::variant_object();
+      fc::mutable_variant_object values;
+      for (const fc::variant_object::entry& entry : saved)
+      {
+        const char* const name = entry.key().c_str();
+        if (entry.key() == "private_key" || !fields.contains(name))
+          continue;
+        if (whole_configuration && fc::json::to_string(entry.value()) == fc::json::to_string(defaults[name]))
+          continue;
+        values(entry.key(), entry.value());
+      }
+      return values;
+    }
+
+    // fc::from_variant assigns only the fields params has: a limit set without saying whether it relaxes is hard
+    void assign_node_parameters(const fc::variant_object& params, node_configuration& configuration)
+    {
+      fc::from_variant(params, configuration);
+      if (params.contains("maximum_connections_per_host") && !params.contains("relax_per_host_limit"))
+        configuration.relax_per_host_limit = false;
+    }
+
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
     class statistics_gathering_node_delegate_wrapper : public node_delegate
     {
@@ -340,6 +405,9 @@ namespace graphene { namespace net {
 #define POTENTIAL_PEER_DATABASE_FILENAME "peers.json"
       fc::path             _node_configuration_directory;
       node_configuration   _node_configuration;
+      /// the fields of _node_configuration the operator set, in node_config.json or through the listening API: what
+      /// node_config.json keeps besides the node's key.  The others take the defaults of the build that runs
+      std::set<std::string> _saved_configuration_fields;
 
       /// stores the endpoint we're listening on.  This will be the same as
       // _node_configuration.listen_endpoint, unless that endpoint was already
@@ -785,6 +853,7 @@ namespace graphene { namespace net {
       std::vector<host_limited_connection> get_held_connections();
       bool is_outside_group_limits(const fc::ip::address& address) const;
       bool exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded);
+      bool shares_host_with_most_inbound_connections(const fc::ip::address& address, const peer_connection* excluded);
       void warn_if_inbound_connections_share_host(const fc::ip::address& refused_address);
       bool is_host_limit_relaxed() const;
       bool accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address);
@@ -1201,7 +1270,12 @@ namespace graphene { namespace net {
         fc::path configuration_file_name( _node_configuration_directory / NODE_CONFIGURATION_FILENAME );
         try
         {
-          fc::json::save_to_file( _node_configuration, configuration_file_name );
+          const fc::variant_object configuration = fc::variant(_node_configuration).get_object();
+          fc::mutable_variant_object saved;
+          saved(operator_set_values_only_key, true)("private_key", configuration["private_key"]);
+          for (const std::string& field : _saved_configuration_fields)
+            saved(field, configuration[field.c_str()]);
+          fc::json::save_to_file( saved, configuration_file_name );
         }
         catch (const fc::canceled_exception&)
         {
@@ -3191,9 +3265,19 @@ namespace graphene { namespace net {
       const peer_connection_ptr over_limit = find_active_connection_over_host_limit(new_peer);
       if (!over_limit)
         return;
-      wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
-           ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
-           ("new_peer", new_peer->get_remote_endpoint()));
+      const fc::ip::address over_limit_address = over_limit->get_remote_endpoint()->get_address();
+      if (over_limit->direction == peer_connection_direction::inbound &&
+          shares_host_with_most_inbound_connections(over_limit_address, over_limit.get()))
+        wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot. "
+             "Most inbound peers come from ${host}: if it is a proxy that rewrites source addresses (docker-proxy, rootless "
+             "Docker), add it to p2p-host-limit-exempt (host_limit_exempt_subnets in p2p-parameters) or set "
+             "p2p-max-connections-per-host = 0",
+             ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
+             ("new_peer", new_peer->get_remote_endpoint())("host", connection_host_of(over_limit_address)));
+      else
+        wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
+             ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
+             ("new_peer", new_peer->get_remote_endpoint()));
       // not caused by an error: the peer may dial us again, and we refuse it while we have enough connections
       disconnect_from_peer(over_limit.get(), "I'm making room for a peer on another host than yours");
     }
@@ -3222,6 +3306,20 @@ namespace graphene { namespace net {
       return true;
     }
 
+    // see inbound_connections_share_host(); @p excluded, the connection from @p address itself if we hold it, is not
+    // counted among the inbound ones
+    bool node_impl::shares_host_with_most_inbound_connections(const fc::ip::address& address, const peer_connection* excluded)
+    {
+      VERIFY_CORRECT_THREAD();
+      std::vector<fc::ip::address> inbound_addresses;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+          if (peer.get() != excluded && peer->direction == peer_connection_direction::inbound &&
+              peer->their_state == peer_connection::their_connection_state::connection_accepted && peer->get_remote_endpoint())
+            inbound_addresses.push_back(peer->get_remote_endpoint()->get_address());
+      return inbound_connections_share_host(address, inbound_addresses);
+    }
+
     void node_impl::warn_if_inbound_connections_share_host(const fc::ip::address& refused_address)
     {
       VERIFY_CORRECT_THREAD();
@@ -3229,18 +3327,12 @@ namespace graphene { namespace net {
       if (_last_shared_inbound_host_warning_time != fc::time_point() &&
           now - _last_shared_inbound_host_warning_time < fc::seconds(GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC))
         return;
-      std::vector<fc::ip::address> inbound_addresses;
-      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
-        for (const peer_connection_ptr& peer : *connections)
-          if (peer->direction == peer_connection_direction::inbound &&
-              peer->their_state == peer_connection::their_connection_state::connection_accepted && peer->get_remote_endpoint())
-            inbound_addresses.push_back(peer->get_remote_endpoint()->get_address());
-      if (!inbound_connections_share_host(refused_address, inbound_addresses))
+      if (!shares_host_with_most_inbound_connections(refused_address, nullptr))
         return;
       _last_shared_inbound_host_warning_time = now;
       wlog("Most inbound peers come from ${host}, and the per-host limit of ${limit} refuses more of them. If ${host} is a proxy "
-           "that rewrites source addresses (docker-proxy, rootless Docker), add it to p2p-host-limit-exempt or set "
-           "p2p-max-connections-per-host = 0",
+           "that rewrites source addresses (docker-proxy, rootless Docker), add it to p2p-host-limit-exempt "
+           "(host_limit_exempt_subnets in p2p-parameters) or set p2p-max-connections-per-host = 0",
            ("host", connection_host_of(refused_address))("limit", _node_configuration.maximum_connections_per_host));
     }
 
@@ -8393,59 +8485,56 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration_directory = configuration_directory;
       fc::path configuration_file_name( _node_configuration_directory / NODE_CONFIGURATION_FILENAME );
-      bool node_configuration_loaded = false;
+      _node_configuration = default_node_configuration();
+      _saved_configuration_fields.clear();
+      // rewritten when the file is missing, holds a whole configuration or no node key, so that from now on it keeps
+      // the key and only what the operator set; not when it can't be read, so that the operator can still correct it
+      bool save_configuration = true;
+      bool file_unreadable = false;
       if( fc::exists(configuration_file_name ) )
       {
         try
         {
-          _node_configuration = fc::json::from_file( configuration_file_name, fc::json::format_validation_mode::full ).as<node_configuration>();
-          ilog( "Loaded configuration from file ${filename}", ("filename", configuration_file_name ) );
-
-          if( _node_configuration.private_key == fc::ecc::private_key() )
-          {
-            ilog( "generating new private key for this node" );
-            _node_configuration.private_key = fc::ecc::private_key::generate();
-          }
-
-          // node_config.json holds the whole configuration of the last run, so a value saved there may be a default of
-          // an older build rather than the operator's choice: these are chosen with each run's p2p-parameters
-          // (set_advanced_node_parameters(), called after this)
-          _node_configuration.relax_per_host_limit = node_configuration().relax_per_host_limit;
-          _node_configuration.silent_peer_disconnect_timeout = node_configuration().silent_peer_disconnect_timeout;
-          _node_configuration.peer_expansion_timeout = node_configuration().peer_expansion_timeout;
-
-          node_configuration_loaded = true;
+          const fc::variant_object saved = fc::json::from_file( configuration_file_name, fc::json::format_validation_mode::full ).get_object();
+          const fc::mutable_variant_object operator_set = get_operator_set_values( saved );
+          assign_node_parameters( operator_set, _node_configuration );
+          if( saved.contains( "private_key" ) )
+            fc::from_variant( saved["private_key"], _node_configuration.private_key );
+          for( const fc::variant_object::entry& entry : operator_set )
+            _saved_configuration_fields.insert( entry.key() );
+          save_configuration = !saved.contains( operator_set_values_only_key );
+          ilog( "Loaded configuration from file ${filename}, set there: ${values}",
+                ("filename", configuration_file_name)("values", operator_set) );
         }
         catch ( fc::parse_error_exception& parse_error )
         {
           elog( "malformed node configuration file ${filename}: ${error}",
                ( "filename", configuration_file_name )("error", parse_error.to_detail_string() ) );
+          file_unreadable = true;
         }
         catch ( fc::exception& except )
         {
           elog( "unexpected exception while reading configuration file ${filename}: ${error}",
                ( "filename", configuration_file_name )("error", except.to_detail_string() ) );
+          file_unreadable = true;
+        }
+        if( file_unreadable )
+        {
+          _node_configuration = default_node_configuration();
+          _saved_configuration_fields.clear();
         }
       }
 
-      if( !node_configuration_loaded )
+      if( _node_configuration.private_key == fc::ecc::private_key() )
       {
-        _node_configuration = node_configuration();
-
-#ifdef GRAPHENE_TEST_NETWORK
-        uint32_t port = GRAPHENE_NET_TEST_P2P_PORT + GRAPHENE_TEST_NETWORK_VERSION;
-#else
-        uint32_t port = GRAPHENE_NET_DEFAULT_P2P_PORT;
-#endif
-        _node_configuration.listen_endpoint.set_port( port );
-        _node_configuration.accept_incoming_connections = true;
-        _node_configuration.wait_if_endpoint_is_busy = false;
-
         ilog( "generating new private key for this node" );
         _node_configuration.private_key = fc::ecc::private_key::generate();
+        save_configuration = true;
       }
 
       _node_public_key = _node_configuration.private_key.get_public_key().serialize();
+      if( save_configuration && !file_unreadable )
+        save_node_configuration();
 
       fc::path potential_peer_database_file_name(_node_configuration_directory / POTENTIAL_PEER_DATABASE_FILENAME);
       try
@@ -8470,6 +8559,7 @@ namespace graphene { namespace net {
              ("filename", potential_peer_database_file_name)("error", except.to_detail_string()));
         throw;
       }
+
     }
 
     void node_impl::listen_to_p2p_network(std::function<bool()> break_callback)
@@ -9085,6 +9175,8 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration.listen_endpoint = ep;
       _node_configuration.wait_if_endpoint_is_busy = wait_if_not_available;
+      _saved_configuration_fields.insert("listen_endpoint");
+      _saved_configuration_fields.insert("wait_if_endpoint_is_busy");
       save_node_configuration();
     }
 
@@ -9092,6 +9184,7 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       _node_configuration.accept_incoming_connections = accept;
+      _saved_configuration_fields.insert("accept_incoming_connections");
       save_node_configuration();
     }
 
@@ -9100,6 +9193,8 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration.listen_endpoint = fc::ip::endpoint( fc::ip::address(), port );
       _node_configuration.wait_if_endpoint_is_busy = wait_if_not_available;
+      _saved_configuration_fields.insert("listen_endpoint");
+      _saved_configuration_fields.insert("wait_if_endpoint_is_busy");
       save_node_configuration();
     }
 
@@ -9346,10 +9441,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       ilog( "set_advanced_node_parameters ${params}", ("params", params) );
 
-      fc::from_variant( params, _node_configuration );
-      // fc::from_variant assigns only the fields params has: a limit set without saying whether it relaxes is hard
-      if( params.contains( "maximum_connections_per_host" ) && !params.contains( "relax_per_host_limit" ) )
-        _node_configuration.relax_per_host_limit = false;
+      assign_node_parameters( params, _node_configuration );
 
       std::vector<address_subnet> exempt_subnets;
       for (const std::string& subnet : _node_configuration.host_limit_exempt_subnets)

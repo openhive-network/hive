@@ -365,8 +365,8 @@ payload that doesn't decode, and a get_current_connections_reply_message, which 
 ignored undecoded.
 
 The first three stall rules share a 60 s interval but don't overlap: the breaker override only drops peers flagged by
-the breaker; the sync restart only asks the peers we keep; peer expansion only runs when enabled, with a window that
-must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a peer it
+the breaker; the sync restart only asks the peers we keep; peer expansion, on by default (`peer_expansion_timeout`
+90 s, 0 disables it), has a window that must be longer than the restart's so the restart is tried first, and it disconnects no peer we had unless a peer it
 dialed delivers blocks while none we had does. Silent-peer replacement and peer expansion split on the same 60 s head age
 (`HEAD_BEHIND_SEC`), so at most one of them starts at a time.
 
@@ -419,8 +419,8 @@ of dropping them. With `peer_expansion_timeout` N seconds (default 90):
    get N s to deliver a block. Only the peers the node dials count as taken up for the trial: a peer that dials us
    meanwhile is neither an extra nor an original peer, and decides nothing.
 3. **The outcome:**
-   * an original peer, or one that dialed us meanwhile, delivers: the trial ends, every original peer is kept, and
-     the extra peers that delivered nothing are closed;
+   * an original peer, or one that dialed us meanwhile, delivers: the trial ends and every peer is kept, the extra
+     ones too;
    * otherwise an extra peer delivers: it is kept, and for each extra peer that delivered, one original peer that
      delivered no block since we were starved of them is closed at most, the longest idle first, never below the
      desired connection count ("You gave me nothing I could use while I was behind, and a peer I dialed did"). Never
@@ -428,7 +428,8 @@ of dropping them. With `peer_expansion_timeout` N seconds (default 90):
      advertised a block pushed during the trial (before or after we had it), and seed and add-node targets and peers in
      `host_limit_exempt_subnets`;
    * none delivers: the extra peers that delivered nothing are closed ("I took you up to find blocks, and you gave me
-     none") and every original peer is kept: no net loss.
+     none"), the longest idle first and only down to the desired connection count, so some stay when the node held
+     fewer than desired before the trial; every original peer is kept: no net loss.
 
    A peer closed at the end of a trial is closed as no error: it may connect again at once, and its peer database
    record counts no failed attempt.
@@ -441,9 +442,10 @@ A live check on loopback showed no node losing a peer that delivered it
 blocks: behind with a serving candidate, it dialed the candidate after 90 s, synced and closed only peers that had
 delivered nothing, down to the desired number; on a halted chain it kept every peer and expanded once per 180 s; in
 sync it never expanded. It replaced the
-drop-based idle replacement (`idle_peer_disconnect_timeout`), which is gone: a config that sets
-`idle_peer_disconnect_timeout` in `p2p-parameters` (e.g. `{"idle_peer_disconnect_timeout":0}`) must drop it. The node
-ignores it, as it does any member it doesn't know.
+drop-based idle replacement (`idle_peer_disconnect_timeout`), which is gone. A config that sets
+`idle_peer_disconnect_timeout` in `p2p-parameters` (e.g. `{"idle_peer_disconnect_timeout":0}`) still starts: the node
+ignores it, and logs a warning naming it, as it does for any `p2p-parameters` key it doesn't know. Remove it to
+silence the warning.
 
 The per-host cap (`maximum_connections_per_host`, default 2) limits the connections held to one IPv4 address or IPv6
 /48 (`IPV6_HOST_PREFIX_LENGTH`). Whether it gives way is the explicit switch `relax_per_host_limit` (`p2p-relax-per-host-limit`):
@@ -468,7 +470,10 @@ limit connections beyond the host, while the per-host cap is not 0:
   connections whose hello we accepted, inbound and outbound (50 of the default 200), and a connection from such a
   group is closed at accept.
 
-Addresses in `host_limit_exempt_subnets`, loopback, and seed and add-node targets are outside both and don't count.
+Addresses in `host_limit_exempt_subnets` and loopback are outside both and don't count. Seed and add-node targets are
+not refused by either when the node dials them, and aren't counted in the network groups, but a connection to one
+counts toward its host's per-host cap, so other nodes on a seed's host get one connection fewer under it (with the
+default cap of 2, one besides the seed). List the host in `p2p-host-limit-exempt` to take its peers past the cap.
 The inbound share of 50 leaves a node at the default 200 connections room for the peers of the large hosting
 providers: one provider block reaches it only on a node that accepted over 50 of its peers, more than most nodes hold
 altogether (20 dialed plus the peers dialing in), and a dual-stack peer refused over one family still reaches it over the other.
@@ -486,8 +491,11 @@ For operators running several nodes behind one address (one machine, a NAT or a 
 as one host, so with the default cap at most two of them connect to any one outside node while that node's other
 hosts fill its slots. Nodes of one operator that should connect to each other freely list each other's addresses in
 `p2p-host-limit-exempt` (loopback is exempt by default) or are dialed as seeds or add-node targets, which the cap
-doesn't refuse. A node behind a proxy that rewrites inbound source addresses sees every inbound peer on the proxy's
-host and must exempt the proxy's address or set the cap to 0.
+doesn't refuse. A node behind a proxy that rewrites inbound source addresses (docker-proxy, rootless Docker) sees every
+inbound peer on the proxy's host and must exempt the proxy's address (`p2p-host-limit-exempt`, or
+`host_limit_exempt_subnets` in `p2p-parameters`) or set the cap to 0. Until it does, the node refuses the hellos of
+inbound peers past the cap and closes inbound connections past it to make room for peers it dials on other hosts;
+while most inbound peers come from one host, the warning that reports either names that host and both settings.
 
 ## Operator options
 
@@ -496,7 +504,7 @@ host and must exempt the proxy's address or set the cap to 0.
 | `p2p-endpoint` | `listen_endpoint` | none | address | where to accept connections |
 | `p2p-max-connections` | `maximum_number_of_connections` | 200 | connections | refuse inbound connections past it |
 | - | `desired_number_of_connections` | 20 | connections | dial until this many |
-| `p2p-seed-node` | - | built-in list | address | peers to dial at start; not limited by the per-host cap |
+| `p2p-seed-node` | - | built-in list | address | peers to dial at start; dialing them is not limited by the per-host cap, but they count toward their host's |
 | `p2p-max-connections-per-host` | `maximum_connections_per_host` | 2 | connections | per-host cap; 0 for none, and no network group limits |
 | `p2p-relax-per-host-limit` | `relax_per_host_limit` | true (false when the cap is set without it) | bool | whether the cap gives way |
 | `p2p-host-limit-exempt` | `host_limit_exempt_subnets` | loopback | subnets | not limited by the per-host cap |
@@ -517,9 +525,14 @@ host and must exempt the proxy's address or set the cap to 0.
 | - | `accept_incoming_connections`, `wait_if_endpoint_is_busy`, `private_key` | true, true, generated | - | listening and node identity |
 | `p2p-transaction-fetch-gate-threshold` | - | 0 (off) | bytes | the fetch gate closes above it; 0 = off; suggested value: see "Relaying and the fetch gate" |
 
-`node_config.json` in the p2p data directory saves the whole configuration of the last run and is read at start,
-before `p2p-parameters`; `peer_expansion_timeout`, `silent_peer_disconnect_timeout` and `relax_per_host_limit`
-saved there are ignored.
+`node_config.json` in the p2p data directory keeps the node's key and the values the operator set: the listening
+settings set through the node's API (`p2p-endpoint` sets them at each start) and any field written into the file by
+hand. It is read at start, before `p2p-parameters`, whose values apply to the run they are given for and are not
+saved. Every other field takes the default of the build that runs, so a changed default reaches a node that did not set
+the field. A file is written with `"operator_set_values_only": true`; one without it, as 1.28.8, 1.28.9-rc2 and earlier
+builds wrote it with their whole configuration, is read with the values equal to those builds' defaults taken as
+defaults, and is rewritten in the new form at start. A `maximum_connections_per_host` set in the file without
+`relax_per_host_limit` makes the cap hard, as in `p2p-parameters`.
 
 ## Pending measurement: the flush delay
 

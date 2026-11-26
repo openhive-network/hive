@@ -672,6 +672,10 @@ void p2p_plugin::plugin_initialize(const boost::program_options::variables_map& 
   {
     fc::variant var = fc::json::from_string( options.at("p2p-parameters").as<string>(), fc::json::format_validation_mode::full, fc::json::strict_parser );
     my->config = var.get_object();
+    const fc::variant_object known = fc::variant( graphene::net::node_configuration() ).get_object();
+    for( const fc::mutable_variant_object::entry& parameter : my->config )
+      if( !known.contains( parameter.key().c_str() ) )
+        wlog( "Unknown p2p-parameters key ${key} is ignored", ("key", parameter.key()) );
   }
 }
 

@@ -21,6 +21,7 @@
 #include <fc/io/json.hpp>
 #include <fc/log/appender.hpp>
 #include <fc/log/log_message.hpp>
+#include <fc/log/logger_config.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -6301,8 +6302,164 @@ namespace
   }
 }
 
-/// The node saves its whole configuration to node_config.json, the per-host limit included, and loads it on the next
-/// start. A limit found only there was not set by the operator, so it stays relaxed: as in
+namespace
+{
+  /// A data directory for the node under test, emptied, with a p2p directory holding @p node_config as node_config.json
+  /// unless it is null
+  fc::path node_config_data_dir( const std::string& name, const fc::variant& node_config )
+  {
+    const fc::path data_dir = hive::utilities::temp_directory_path() / name;
+    fc::remove_all( data_dir );
+    fc::create_directories( data_dir / "p2p" );
+    if( !node_config.is_null() )
+      fc::json::save_to_file( node_config, data_dir / "p2p" / "node_config.json" );
+    return data_dir;
+  }
+
+  /// node_config.json in @p data_dir, once it holds operator_set_values_only (as the node writes it); a null variant
+  /// when it doesn't within reply_timeout
+  fc::variant saved_node_config( const fc::path& data_dir )
+  {
+    const fc::path file = data_dir / "p2p" / "node_config.json";
+    fc::variant saved;
+    wait_until( [&]()
+    {
+      if( !fc::exists( file ) )
+        return false;
+      const fc::variant read = fc::json::from_file( file, fc::json::format_validation_mode::full );
+      if( !read.is_object() || !read.get_object().contains( "operator_set_values_only" ) )
+        return false;
+      saved = read;
+      return true;
+    }, reply_timeout );
+    return saved;
+  }
+
+  /// the keys of @p object, sorted
+  std::vector< std::string > keys_of( const fc::variant_object& object )
+  {
+    std::vector< std::string > keys;
+    for( const fc::variant_object::entry& entry : object )
+      keys.push_back( entry.key() );
+    std::sort( keys.begin(), keys.end() );
+    return keys;
+  }
+
+  /// counts the warnings that a p2p-parameters key is unknown, naming the key no_such_parameter
+  class unknown_parameter_catcher : public fc::appender
+  {
+  public:
+    void log( const fc::log_message& m ) override
+    {
+      if( m.get_format().find( "Unknown p2p-parameters key" ) == std::string::npos )
+        return;
+      const fc::variant_object args = m.get_data();
+      if( args.contains( "key" ) && args[ "key" ].as_string() == "no_such_parameter" )
+        ++_count;
+    }
+
+    uint32_t count() const { return _count; }
+
+  private:
+    std::atomic< uint32_t > _count = 0;
+  };
+}
+
+/// On a first start node_config.json gets the node's key and nothing else: the advanced node parameters given in
+/// p2p-parameters apply to the run, and every other field keeps this build's default
+BOOST_AUTO_TEST_CASE( node_config_saves_only_operator_set_values_test )
+{
+  const fc::path data_dir = node_config_data_dir( "p2p-protocol-fresh-node-config", fc::variant() );
+  set_data_dir( data_dir.string() );
+  start_node( R"("desired_number_of_connections":4,"maximum_number_of_connections":6,"host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    // once a peer is taken up, the node has applied its parameters
+    auto peer = make_peer( "peer" );
+    connect_active( *peer );
+    const fc::variant saved = saved_node_config( data_dir );
+    BOOST_REQUIRE_MESSAGE( saved.is_object(), "the node wrote no node_config.json of its own" );
+    BOOST_CHECK( ( keys_of( saved.get_object() ) == std::vector< std::string >{ "operator_set_values_only", "private_key" } ) );
+    BOOST_CHECK( saved[ "private_key" ].as< fc::ecc::private_key >() != fc::ecc::private_key() );
+    BOOST_CHECK_EQUAL( p2p().get_advanced_node_parameters().desired_number_of_connections, 4u );
+  } );
+}
+
+/// A node_config.json as 1.28.8 and 1.28.9-rc2 write it, with their whole configuration: a value equal to their
+/// default is taken as a default, one that differs (maximum_number_of_connections 150 here) as the operator's. The
+/// node rewrites the file with the node key it held and the values the operator set only
+BOOST_AUTO_TEST_CASE( released_node_config_defaults_not_kept_test )
+{
+  const fc::ecc::private_key key = fc::ecc::private_key::generate();
+  fc::mutable_variant_object released;
+  released( "listen_endpoint", "0.0.0.0:2001" )( "accept_incoming_connections", true )( "wait_if_endpoint_is_busy", true )
+          ( "private_key", key )( "desired_number_of_connections", 20 )( "maximum_number_of_connections", 150 )
+          ( "peer_connection_retry_timeout", 30 )( "peer_inactivity_timeout", 5 )( "peer_advertising_disabled", false )
+          ( "maximum_number_of_blocks_to_handle_at_one_time", 200 )( "maximum_number_of_sync_blocks_to_prefetch", 20000 )
+          ( "maximum_blocks_per_peer_during_syncing", 200 )( "active_ignored_request_timeout_microseconds", 6000000 );
+  const fc::path data_dir = node_config_data_dir( "p2p-protocol-released-node-config", fc::variant( released ) );
+  set_data_dir( data_dir.string() );
+  start_node();
+  run( [&]()
+  {
+    auto peer = make_peer( "peer" );
+    connect_active( *peer );
+    const fc::variant saved = saved_node_config( data_dir );
+    BOOST_REQUIRE_MESSAGE( saved.is_object(), "the node did not rewrite node_config.json" );
+    BOOST_CHECK( ( keys_of( saved.get_object() ) == std::vector< std::string >{ "listen_endpoint", "maximum_number_of_connections",
+      "operator_set_values_only", "private_key", "wait_if_endpoint_is_busy" } ) );
+    BOOST_CHECK( saved[ "private_key" ].as< fc::ecc::private_key >() == key );
+    BOOST_CHECK_EQUAL( saved[ "maximum_number_of_connections" ].as_uint64(), 150u );
+    const node_configuration parameters = p2p().get_advanced_node_parameters();
+    BOOST_CHECK_EQUAL( parameters.maximum_number_of_connections, 150u );
+    BOOST_CHECK_EQUAL( parameters.desired_number_of_connections, node_configuration().desired_number_of_connections );
+  } );
+}
+
+/// A per-host limit set in a node_config.json of this build, without relax_per_host_limit, is a hard limit, as one set
+/// in p2p-parameters: in the setup of saved_per_host_limit_stays_relaxed_test, the node dials only 2 of the 5 peers on
+/// 127.0.0.2
+BOOST_AUTO_TEST_CASE( node_config_per_host_limit_is_hard_test )
+{
+  const fc::path data_dir = node_config_data_dir( "p2p-protocol-operator-node-config",
+    fc::variant( fc::mutable_variant_object( "operator_set_values_only", true )( "maximum_connections_per_host", 2 ) ) );
+  set_data_dir( data_dir.string() );
+  start_node( R"("desired_number_of_connections":4,"maximum_number_of_connections":6,"host_limit_exempt_subnets":[],)"
+              R"("host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    auto relay = make_peer( "address relay" );
+    connect_active( *relay );
+    BOOST_REQUIRE( !p2p().get_advanced_node_parameters().relax_per_host_limit );
+    std::vector< fc::ip::endpoint > endpoints;
+    const auto peers = listening_peers( *this, "127.0.0.2", 5, endpoints );
+    relay_addresses( *relay, endpoints );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return count_connected( peers ) == 2; }, reply_timeout ),
+                           "connected to " << count_connected( peers ) << " of the peers" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( count_connected( peers ), 2u );
+  } );
+}
+
+/// A key of p2p-parameters that is no node_configuration field is ignored with a warning naming it
+BOOST_AUTO_TEST_CASE( unknown_p2p_parameter_warned_test )
+{
+  // with a logging config of its own, the fixture doesn't configure logging anew, which would drop the catcher
+  set_logging_config( fc::logging_config() );
+  const auto catcher = fc::shared_ptr< unknown_parameter_catcher >( new unknown_parameter_catcher() );
+  fc::logger logger = fc::logger::get( DEFAULT_LOGGER );
+  const fc::log_level level = logger.get_log_level();
+  if( !logger.is_enabled( fc::log_level::warn ) )
+    logger.set_log_level( fc::log_level::warn );
+  logger.add_appender( catcher );
+  BOOST_SCOPE_EXIT( &logger, &catcher, level ) { logger.remove_appender( catcher ); logger.set_log_level( level ); } BOOST_SCOPE_EXIT_END
+  start_node( R"("no_such_parameter":1)" );
+  BOOST_CHECK_EQUAL( catcher->count(), 1u );
+  run( [&]() {} );
+}
+
+/// A node_config.json written with the whole configuration, as older builds did, holding only the per-host limit at
+/// its default: the value is taken as the default, not as the operator's, so the limit stays relaxed. As in
 /// default_per_host_limit_relaxed_for_few_hosts_test, the node dials 3 of 5 peers on 127.0.0.2 to reach its desired 4
 BOOST_AUTO_TEST_CASE( saved_per_host_limit_stays_relaxed_test )
 {
@@ -6501,6 +6658,72 @@ BOOST_AUTO_TEST_CASE( relaxed_connection_kept_for_inbound_newcomer_test )
     BOOST_CHECK_EQUAL( std::count_if( held.begin(), held.end(), []( const test_peer* peer ) { return peer->closed(); } ), 0 );
     require_kept( *newcomer );
     BOOST_CHECK_EQUAL( number_of_connections(), 5u );
+  } );
+}
+
+namespace
+{
+  /// counts the warnings closing a connection over the per-host limit that name host_limit_exempt_subnets
+  class give_way_hint_catcher : public fc::appender
+  {
+  public:
+    void log( const fc::log_message& m ) override
+    {
+      const std::string format = m.get_format();
+      if( format.find( "a connection over the per-host limit" ) != std::string::npos &&
+          format.find( "host_limit_exempt_subnets" ) != std::string::npos )
+        ++_count;
+    }
+
+    uint32_t count() const { return _count; }
+
+  private:
+    std::atomic< uint32_t > _count = 0;
+  };
+}
+
+/// A connection over the default per-host limit that gives way comes from the host most inbound peers do, as behind a
+/// proxy that rewrites source addresses: the warning that closes it names host_limit_exempt_subnets. 3 peers dial the
+/// node from 127.0.0.1 (one past the limit, accepted while the node holds fewer than its desired 6), the first tells it
+/// of peers on 127.0.0.3 to 127.0.0.5, which it dials, and of one on 127.0.0.6, which it dials past the desired 6; the
+/// third peer from 127.0.0.1 gives way to it
+BOOST_AUTO_TEST_CASE( give_way_on_shared_inbound_host_names_exemption_test )
+{
+  start_node( R"("desired_number_of_connections":6,"maximum_number_of_connections":8,"host_limit_exempt_subnets":[],)"
+              R"("host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    const auto catcher = fc::shared_ptr< give_way_hint_catcher >( new give_way_hint_catcher() );
+    fc::logger logger = fc::logger::get( "p2p" );
+    const fc::log_level level = logger.get_log_level();
+    if( !logger.is_enabled( fc::log_level::warn ) )
+      logger.set_log_level( fc::log_level::warn );
+    logger.add_appender( catcher );
+    BOOST_SCOPE_EXIT( &logger, &catcher, level ) { logger.remove_appender( catcher ); logger.set_log_level( level ); } BOOST_SCOPE_EXIT_END
+
+    std::vector< std::unique_ptr< test_peer > > inbound;
+    for( int i = 0; i < 3; ++i )
+    {
+      inbound.push_back( make_peer( "peer " + std::to_string( i ) + " dialing from the shared host" ) );
+      connect_active( *inbound.back() );
+    }
+    std::vector< std::unique_ptr< test_peer > > dialed;
+    std::vector< fc::ip::endpoint > endpoints;
+    for( const char* host : { "127.0.0.3", "127.0.0.4", "127.0.0.5" } )
+      for( auto& peer : listening_peers( *this, host, 1, endpoints ) )
+        dialed.push_back( std::move( peer ) );
+    relay_addresses( *inbound.front(), endpoints );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return count_connected( dialed ) == 3; }, reply_timeout ),
+                           "connected to " << count_connected( dialed ) << " of the peers on other hosts" );
+
+    std::vector< fc::ip::endpoint > new_host_endpoints;
+    const auto new_host = listening_peers( *this, "127.0.0.6", 1, new_host_endpoints );
+    relay_addresses( *inbound.front(), new_host_endpoints );
+    BOOST_REQUIRE_MESSAGE( new_host.front()->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ),
+                           "the node did not take up the peer on the new host" );
+    BOOST_REQUIRE_MESSAGE( inbound.back()->wait_closed( reply_timeout ), "the newest peer from the shared host did not give way" );
+    require_closed_with( *inbound.back(), "making room for a peer on another host" );
+    BOOST_CHECK_EQUAL( catcher->count(), 1u );
   } );
 }
 
