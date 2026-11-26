@@ -136,10 +136,20 @@ gate's headroom (which counts the bytes being validated) keeps the count far bel
 gate is disabled (`p2p-transaction-fetch-gate-threshold` 0) or validation stops while the gated minimum keeps fetching. The statistics
 report counts the times the cap was reached and for how long (`handoff.limit_waits`, `handoff.limit_wait_us`).
 
+A transaction is given to the worker threads, which recover its signatures ahead of validation, only once the node
+checked that it asked for it. A fast-confirm (a transaction holding a `witness_block_approve_operation`) is not given to
+them at all: the client checks its one signature only when the approval can change something. One that is not that
+operation alone with one signature, in at most `hive::chain::max_fast_confirm_transaction_size` (1,024) packed bytes,
+is refused before any key is recovered: the item is recorded as failed, so it is not fetched again, and the peer is
+kept, as older nodes relay such messages. Only the bytes a transaction was decoded from count, as only they make its
+message hash; bytes a `trx_message` carries past them are dropped at decoding, neither kept nor relayed, so a padded
+copy of an approval is taken as the approval itself and does not keep the node from it.
+
 ## Relaying and the fetch gate
 
 The client tells the node with each transaction it validated whether to relay it (`transaction_validated_callback`).
-It says no for a fast-confirm it ignored (its witness is not on the schedule, or one at least as new is recorded),
+It says no for a fast-confirm it ignored (its witness is not on the schedule, its block is already irreversible, or
+one at least as new is recorded), which it decides before checking the signature,
 and for a transaction that is not privileged (`resource_credits::is_privileged_transaction()`) and has more relayed
 pending ahead of it than the relay limit (`database::relay_limit()`): `rc-flood-relay-percent` (default 75) of the
 pool at which the RC flood surcharge engages, `rc-flood-level` + 1 full blocks. The node still counts such a
@@ -454,6 +464,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_DROPPED_TRANSACTION_INVENTORY_REPORT_INTERVAL_SEC` | `10` | s | log rate | n/a |
 | `GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER` | `(2 * MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER)` | transactions | held-back replies per peer | derived: 2 * GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER |
 | `GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER` | `(8 * 1024 * 1024)` | bytes | held-back reply bytes per peer | reasoned |
+| `GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE` | smaller of `MAX_MESSAGE_SIZE` and `MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER` | bytes | largest transaction cached for relay and advertised; a larger one could never be sent | derived |
 | `GRAPHENE_NET_BLOCK_MESSAGES_PREPARED_AHEAD` | `4` | messages | blocks looked up ahead of sending | reasoned |
 | `GRAPHENE_NET_MAXIMUM_BATCHED_SEND_BYTES` | `(64 * 1024)` | bytes | one socket write batch | reasoned: the size of one connection buffer |
 

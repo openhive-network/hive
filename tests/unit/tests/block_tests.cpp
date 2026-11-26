@@ -1177,6 +1177,101 @@ BOOST_AUTO_TEST_CASE(fast_confirm_of_unknown_block_far_above_head_is_refused)
   }
 }
 
+// A fast-confirm that can't change anything (from a witness off the schedule, for a block already irreversible, or not
+// newer than the approval recorded for its witness) is ignored, so not relayed, before any key is recovered from it.
+// One that is not one operation with one signature in at most max_fast_confirm_transaction_size bytes is refused before
+// that too, by an exception that doesn't carry the transaction.  One for a block a few above the head is recorded.
+BOOST_AUTO_TEST_CASE(fast_confirm_checked_before_key_recovery)
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    hive::plugins::chain::chain_plugin& chain_plugin1 = fixture1.get_chain_plugin();
+    fc::ecc::private_key init_account_priv_key = fc::ecc::private_key::regenerate(fc::sha256::hash(string("init_key")));
+    fixture1.generate_blocks(63); // let the real witnesses become active
+    BOOST_REQUIRE_EQUAL(db1.head_block_num(), 65);
+    const uint32_t last_irreversible = db1.get_last_irreversible_block_num();
+    BOOST_REQUIRE_GT(last_irreversible, 0u);
+    BOOST_REQUIRE_LT(last_irreversible, db1.head_block_num());
+
+    const witness_schedule_object& wso_for_irreversibility = db1.get_witness_schedule_object_for_irreversibility();
+    BOOST_REQUIRE_GE(wso_for_irreversibility.num_scheduled_witnesses, 4);
+    const account_name_type first = wso_for_irreversibility.current_shuffled_witnesses[0];
+    const account_name_type second = wso_for_irreversibility.current_shuffled_witnesses[1];
+    const account_name_type third = wso_for_irreversibility.current_shuffled_witnesses[2];
+    const account_name_type fourth = wso_for_irreversibility.current_shuffled_witnesses[3];
+
+    uint32_t transactions_built = 0; // each one expires a second before the one built before it, so they differ
+    const auto approval = [&](const account_name_type& witness, const block_id_type& block_id,
+                              const std::vector<fc::ecc::private_key>& keys, size_t operations = 1) {
+      witness_block_approve_operation op;
+      op.witness = witness;
+      op.block_id = block_id;
+      signed_transaction trx;
+      trx.set_expiration(db1.head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - ++transactions_built);
+      for (size_t i = 0; i < operations; ++i)
+        trx.operations.push_back(op);
+      // signed without keeping the signers' keys, so validation recovers them as for one received
+      full_transaction_ptr full_transaction = full_transaction_type::create_from_signed_transaction(trx, hive::protocol::pack_type::hf26, false);
+      full_transaction->sign_transaction(keys, db1.get_chain_id(), hive::protocol::pack_type::hf26);
+      return full_transaction;
+    };
+    const auto recovered = []() { return full_transaction_type::get_number_of_signatures_recovered(); };
+    const std::vector<fc::ecc::private_key> one_key{ init_account_priv_key };
+    const block_id_type head = db1.head_block_id();
+
+    uint64_t recovered_before = recovered();
+    BOOST_CHECK(chain_plugin1.push_transaction(approval(first, head, one_key)));
+    BOOST_CHECK_EQUAL(recovered() - recovered_before, 1u);
+
+    recovered_before = recovered();
+    BOOST_CHECK(!chain_plugin1.push_transaction(approval(first, head, one_key)));
+    BOOST_CHECK(!chain_plugin1.push_transaction(approval("nobody", head, one_key)));
+    const block_id_type irreversible = fixture1.get_block_reader().get_block_by_number(last_irreversible)->get_block_id();
+    BOOST_CHECK(!chain_plugin1.push_transaction(approval(second, irreversible, one_key)));
+    BOOST_CHECK_EQUAL(recovered(), recovered_before);
+
+    block_id_type not_yet_arrived = fc::ripemd160::hash(std::string("not a block of this chain yet"));
+    not_yet_arrived._hash[0] = fc::endian_reverse_u32(db1.head_block_num() + 2);
+    recovered_before = recovered();
+    BOOST_CHECK(chain_plugin1.push_transaction(approval(third, not_yet_arrived, one_key)));
+    BOOST_CHECK_EQUAL(recovered() - recovered_before, 1u);
+    recovered_before = recovered();
+    BOOST_CHECK(!chain_plugin1.push_transaction(approval(third, not_yet_arrived, one_key)));
+    BOOST_CHECK_EQUAL(recovered(), recovered_before);
+
+    std::vector<fc::ecc::private_key> many_keys;
+    for (int i = 0; i < 16; ++i)
+      many_keys.push_back(fc::ecc::private_key::regenerate(fc::sha256::hash("signer " + std::to_string(i))));
+    const std::vector<full_transaction_ptr> malformed{ approval(fourth, head, { init_account_priv_key, many_keys.front() }),
+                                                       approval(fourth, head, one_key, 2),
+                                                       approval(fourth, head, many_keys) };
+    BOOST_REQUIRE_GT(malformed.back()->get_transaction_size(), max_fast_confirm_transaction_size);
+    for (const full_transaction_ptr& refused : malformed)
+    {
+      recovered_before = recovered();
+      bool thrown = false;
+      try
+      {
+        chain_plugin1.push_transaction(refused);
+      }
+      catch (const fc::exception& e)
+      {
+        thrown = true;
+        const std::string signature = fc::json::to_string(fc::variant(refused->get_transaction().signatures.front()));
+        BOOST_CHECK(e.to_detail_string().find(signature.substr(1, signature.size() - 2)) == std::string::npos);
+      }
+      BOOST_CHECK(thrown);
+      BOOST_CHECK_EQUAL(recovered(), recovered_before);
+    }
+  }
+  catch (fc::exception& e)
+  {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
 BOOST_AUTO_TEST_CASE(fast_confirm_plus_out_of_order_blocks)
 {
   try
