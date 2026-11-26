@@ -748,8 +748,9 @@ namespace chain {
 #else
       std::optional<fc::microseconds>                          _pending_tx_execution_limit;
 #endif
-      // alternative for transaction_index holding ids of pending and popped transactions
-      std::unordered_set<transaction_id_type>                  _pending_tx_index;
+      // alternative for transaction_index holding ids of pending and popped transactions; seeded hasher, since the ids
+      // come from users and peers (only searched, never iterated)
+      std::unordered_set<transaction_id_type, transaction_id_hash> _pending_tx_index;
       // collection of custom operation impacted accounts (related to limit of 5 per user per block);
       // seeded hasher, since any user can put names in it (only searched and copied, never iterated in order)
       std::unordered_map<account_name_type, uint8_t, account_name_hash> _pending_tx_custom_op_count;

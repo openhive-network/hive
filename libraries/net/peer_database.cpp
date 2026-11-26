@@ -31,7 +31,9 @@
 #include <boost/multi_index/mem_fun.hpp>
 #include <boost/multi_index/tag.hpp>
 
+#include <cstring>
 #include <unordered_set>
+#include <utility>
 
 #include <fc/io/raw.hpp>
 #include <fc/io/raw_variant.hpp>
@@ -42,8 +44,106 @@
 
 #include <graphene/net/peer_database.hpp>
 #include <graphene/net/config.hpp>
+#include <graphene/net/core_messages.hpp>
 
 namespace graphene { namespace net {
+  namespace
+  {
+    /// @p text cut to at most @p max_length bytes, not inside a UTF-8 sequence
+    std::string cut_text(const std::string& text, size_t max_length)
+    {
+      if (text.size() <= max_length)
+        return text;
+      size_t length = max_length;
+      for (int stepped_back = 0; stepped_back < 3 && length > 0 && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80; ++stepped_back)
+        --length;
+      return text.substr(0, length);
+    }
+
+    bool is_short_field(const std::string& field)
+    {
+      return field.size() <= GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH;
+    }
+
+    /// whether @p error is small enough to keep as it is: one message of at most 16 scalar arguments whose strings fit
+    /// the text limit with its format, short fields, no extensions.  What bounded_peer_error() returns is, so bounding
+    /// twice changes nothing
+    bool is_bounded_peer_error(const fc::exception& error)
+    {
+      if (error.get_log().size() != 1 || error.get_extensions().size() != 0 ||
+          std::strlen(error.name()) > GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH ||
+          std::strlen(error.what()) > GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH)
+        return false;
+      const fc::log_message& message = error.get_log().front();
+      const fc::log_context& context = message.get_context();
+      if (!is_short_field(context.get_file()) || !is_short_field(context.get_method()) ||
+          !is_short_field(context.get_host_name()) || !is_short_field(context.get_thread_name()) ||
+          !is_short_field(context.get_task_name()) || !is_short_field(context.get_context()))
+        return false;
+      const size_t max_arguments = 16;
+      if (message.get_data().size() > max_arguments)
+        return false;
+      size_t text_length = message.get_format().size();
+      for (const fc::variant_object::entry& argument : message.get_data())
+      {
+        if (argument.value().is_object() || argument.value().is_array() || argument.value().is_blob())
+          return false;
+        text_length += argument.key().size();
+        if (argument.value().is_string())
+          text_length += argument.value().get_string().size();
+      }
+      return text_length <= GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH + GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH;
+    }
+
+    fc::log_context bounded_log_context(const fc::log_context& context)
+    {
+      fc::mutable_variant_object fields;
+      fields("level", fc::variant(context.get_log_level()))
+            ("file", cut_text(context.get_file(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH))
+            ("line", context.get_line_number())
+            ("method", cut_text(context.get_method(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH))
+            ("hostname", cut_text(context.get_host_name(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH))
+            ("thread_name", cut_text(context.get_thread_name(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH))
+            ("task_name", cut_text(context.get_task_name(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH))
+            ("timestamp", context.get_timestamp());
+      if (!context.get_context().empty())
+        fields("context", cut_text(context.get_context(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH));
+      return fc::log_context(fc::variant(fields));
+    }
+
+    /// whether the endpoint of @p record answered a dial of ours at least once
+    bool has_answered(const potential_peer_record& record)
+    {
+      return record.number_of_successful_connection_attempts != 0 ||
+             record.last_connection_disposition == last_connection_succeeded;
+    }
+
+    /// the order records are evicted in: those that never answered before those that did, each least recently seen first
+    struct eviction_order
+    {
+      typedef std::pair<bool, fc::time_point_sec> result_type;
+      result_type operator()(const potential_peer_record& record) const { return result_type(has_answered(record), record.last_seen_time); }
+    };
+  }
+
+  fc::exception bounded_peer_error(const fc::exception& error)
+  {
+    if (is_bounded_peer_error(error))
+      return error;
+    std::string text;
+    for (const fc::log_message& message : error.get_log())
+    {
+      if (text.size() > GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH)
+        break;
+      text += message.get_message();
+    }
+    const fc::log_context context = error.get_log().empty() ? fc::log_context(fc::log_level::info, __FILE__, __LINE__, __func__)
+                                                            : bounded_log_context(error.get_log().front().get_context());
+    return fc::exception(fc::log_message(context, "${text}", fc::mutable_variant_object("text", cut_text(text, GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH))),
+                         error.code(), cut_text(error.name(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH),
+                         cut_text(error.what(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH));
+  }
+
   namespace detail
   {
     using namespace boost::multi_index;
@@ -82,6 +182,9 @@ namespace graphene { namespace net {
 
       struct last_seen_time_index {};
       struct endpoint_index {};
+      struct eviction_index {};
+      // the endpoint index is keyed (p2p_endpoint_hash), so its bucket order is process-specific: it is only searched,
+      // the set is walked by the other indexes
       typedef boost::multi_index_container<potential_peer_record, 
                                            indexed_by<ordered_non_unique<tag<last_seen_time_index>, 
                                                                          identity<potential_peer_record>, 
@@ -90,7 +193,8 @@ namespace graphene { namespace net {
                                                                     member<potential_peer_record, 
                                                                            fc::ip::endpoint, 
                                                                            &potential_peer_record::endpoint>, 
-                                                                    std::hash<fc::ip::endpoint>>>> potential_peer_set;
+                                                                    p2p_endpoint_hash>,
+                                                      ordered_non_unique<tag<eviction_index>, eviction_order>>> potential_peer_set;
 
     private:
       potential_peer_set _potential_peer_set;
@@ -98,6 +202,10 @@ namespace graphene { namespace net {
       fc::path _peer_database_filename;
 
       fc::future<void> _delayed_write_task;
+      std::function<bool(const fc::ip::endpoint&)> _eviction_guard;
+
+      bool is_kept(const fc::ip::endpoint& endpoint) const { return _eviction_guard && _eviction_guard(endpoint); }
+      bool make_room_for(const potential_peer_record& record);
 
     public:
       void open(const fc::path& databaseFilename);
@@ -107,6 +215,7 @@ namespace graphene { namespace net {
       void clear();
       void erase(const fc::ip::endpoint& endpointToErase);
       void update_entry(const potential_peer_record& updatedRecord);
+      void set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard);
       potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
       fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
       bool add_own_endpoint(const fc::ip::endpoint& own_endpoint);
@@ -137,6 +246,14 @@ namespace graphene { namespace net {
         try
         {
           _potential_peer_set.clear();
+          const uint64_t file_size = fc::file_size(_peer_database_filename);
+          if (file_size > GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE)
+          {
+            wlog("not reading peer database file ${peer_database_filename}: it holds ${size} bytes, more than ${limit}; "
+                 "starting with an empty database", ("peer_database_filename", _peer_database_filename)("size", file_size)
+                 ("limit", GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE));
+            return;
+          }
           const fc::variants peer_records = fc::json::from_file(_peer_database_filename, fc::json::format_validation_mode::full).get_array();
           // records are converted one by one so that a single unreadable entry (e.g. an endpoint format
           // this build doesn't understand) costs only that entry, not the whole database
@@ -145,6 +262,9 @@ namespace graphene { namespace net {
             try
             {
               potential_peer_record record = peer_record.as<potential_peer_record>();
+              // older versions kept errors of any size
+              if (record.last_error)
+                record.last_error = bounded_peer_error(*record.last_error);
               // older versions stored the node's own addresses, which it would then keep dialing
               if (is_own_endpoint(record.endpoint))
                 dlog("dropping own endpoint ${endpoint} from peer database", ("endpoint", record.endpoint));
@@ -242,12 +362,48 @@ namespace graphene { namespace net {
     {
       if (is_own_endpoint(updatedRecord.endpoint))
         return;
-      auto iter = _potential_peer_set.get<endpoint_index>().find(updatedRecord.endpoint);
-      if (iter != _potential_peer_set.get<endpoint_index>().end())
-        _potential_peer_set.get<endpoint_index>().modify(iter, [&updatedRecord](potential_peer_record& record) { record = updatedRecord; });
+      potential_peer_record bounded_record = updatedRecord;
+      if (bounded_record.last_error)
+        bounded_record.last_error = bounded_peer_error(*bounded_record.last_error);
+      auto& endpoint_idx = _potential_peer_set.get<endpoint_index>();
+      auto iter = endpoint_idx.find(bounded_record.endpoint);
+      if (iter != endpoint_idx.end())
+        endpoint_idx.modify(iter, [&bounded_record](potential_peer_record& record) { record = std::move(bounded_record); });
+      else if (make_room_for(bounded_record))
+        endpoint_idx.insert(std::move(bounded_record));
       else
-        _potential_peer_set.get<endpoint_index>().insert(updatedRecord);
+      {
+        dlog("not storing ${endpoint}: the peer database is full", ("endpoint", bounded_record.endpoint));
+        return;
+      }
       schedule_write();
+    }
+
+    // The guard is asked about the records at the front of the eviction order until one may go, so a call costs at
+    // most one guard call per kept record
+    bool peer_database_impl::make_room_for(const potential_peer_record& record)
+    {
+      if (_potential_peer_set.size() < GRAPHENE_NET_MAX_PEERDB_SIZE)
+        return true;
+      const bool record_has_answered = has_answered(record);
+      auto& eviction_idx = _potential_peer_set.get<eviction_index>();
+      for (auto iter = eviction_idx.begin(); iter != eviction_idx.end(); ++iter)
+      {
+        if (has_answered(*iter) && !record_has_answered)
+          break;
+        if (!is_kept(iter->endpoint))
+        {
+          dlog("evicting ${evicted} from the full peer database for ${endpoint}", ("evicted", iter->endpoint)("endpoint", record.endpoint));
+          eviction_idx.erase(iter);
+          return true;
+        }
+      }
+      return is_kept(record.endpoint);
+    }
+
+    void peer_database_impl::set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard)
+    {
+      _eviction_guard = std::move(guard);
     }
 
     potential_peer_record peer_database_impl::lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup)
@@ -361,6 +517,11 @@ namespace graphene { namespace net {
   void peer_database::update_entry(const potential_peer_record& updatedRecord)
   {
     my->update_entry(updatedRecord);
+  }
+
+  void peer_database::set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard)
+  {
+    my->set_eviction_guard(std::move(guard));
   }
 
   potential_peer_record peer_database::lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup)

@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1142,6 +1143,42 @@ BOOST_AUTO_TEST_CASE( peer_rejects_node_test )
                                fc::seconds( 30 ) ) );
     check( *outbound[ 0 ], rejection_reason_code::not_accepting_connections );
     check( *outbound[ 1 ], rejection_reason_code::already_connected );
+  } );
+}
+
+/// The reason a peer gives for rejecting the node's hello is cut before the node records it: the record of a peer
+/// rejecting with a reason as long as a message before a hello may hold keeps its beginning, within the bounds of a
+/// record
+BOOST_AUTO_TEST_CASE( long_rejection_reason_recorded_cut_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const std::string reason = "full " + std::string( GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE - 1024, 'r' );
+    auto peer = make_peer( "peer rejecting with a long reason" );
+    peer->on( hello_message_type, [reason]( test_peer& self, const message& )
+    {
+      self.send( connection_rejected_message( "test peer", GRAPHENE_NET_PROTOCOL_VERSION, self.endpoint(),
+                                              rejection_reason_code::not_accepting_connections, reason ) );
+    } );
+    const fc::ip::endpoint listening = peer->listen();
+    p2p().add_node( listening );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->connected(); }, fc::seconds( 30 ) ) );
+    require_closed_with( *peer, "You rejected my connection request" );
+
+    fc::optional< potential_peer_record > record;
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]()
+    {
+      for( const potential_peer_record& known : p2p().get_potential_peers() )
+        if( known.endpoint == listening && known.last_error &&
+            known.last_error->to_string().find( "Peer rejected our connection" ) != std::string::npos )
+          record = known;
+      return record.valid();
+    }, reply_timeout ), "the node did not record the rejection" );
+    const std::string recorded = record->last_error->to_string();
+    BOOST_CHECK_NE( recorded.find( "reason: full rrr" ), std::string::npos );
+    BOOST_CHECK_LE( recorded.size(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH + GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH + 1 );
+    BOOST_CHECK_LE( fc::json::to_string( *record ).size(), GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE / GRAPHENE_NET_MAX_PEERDB_SIZE );
   } );
 }
 
@@ -6455,6 +6492,86 @@ BOOST_AUTO_TEST_CASE( address_exchange_test )
     BOOST_CHECK( advertised_address->remote_endpoint == advertised_endpoint );
     BOOST_CHECK( !lists( firewalled->node_id() ) );
     BOOST_CHECK( !lists( asking->node_id() ) );
+  } );
+}
+
+/// Of an address message the node takes GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE addresses, and from one peer at most
+/// GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE in a minute; the rest it ignores, and keeps the connection. Its peer
+/// database stays at GRAPHENE_NET_MAX_PEERDB_SIZE records, keeping those of a connected peer and of an add-node target
+BOOST_AUTO_TEST_CASE( address_messages_over_the_caps_test )
+{
+  start_node();
+  run( [&]()
+  {
+    fc::ip::endpoint configured;
+    {
+      fc::tcp_server server;
+      server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ) );
+      configured = server.get_local_endpoint();
+    }
+    p2p().add_node( configured );
+
+    fc::tcp_server relay_server;
+    relay_server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ) );
+    auto relay = make_peer( "peer sending more addresses than taken" );
+    relay->hello().inbound_port = relay_server.get_local_endpoint().port();
+    connect_active( *relay );
+    const fc::ip::endpoint relay_endpoint( fc::ip::address( "127.0.0.1" ), relay_server.get_local_endpoint().port() );
+
+    // loopback addresses nobody listens at, which the node takes from a peer on loopback
+    const auto offered_endpoints = []( uint32_t first, uint32_t count )
+    {
+      std::vector< fc::ip::endpoint > endpoints;
+      for( uint32_t i = 0; i < count; ++i )
+        endpoints.emplace_back( fc::ip::address( uint32_t( 0x7f020000 + first + i ) ), 40000 );
+      return endpoints;
+    };
+    const auto offer = []( const std::vector< fc::ip::endpoint >& endpoints )
+    {
+      address_message message;
+      for( const fc::ip::endpoint& endpoint : endpoints )
+        message.addresses.emplace_back( endpoint, fc::time_point::now(), fc::microseconds( 0 ), node_id_t(),
+                                        peer_connection_direction::inbound, firewalled_state::not_firewalled );
+      return message;
+    };
+    const auto known = [&]()
+    {
+      std::set< fc::ip::endpoint > endpoints;
+      for( const potential_peer_record& record : p2p().get_potential_peers() )
+        endpoints.insert( record.endpoint );
+      return endpoints;
+    };
+
+    const uint32_t cap = GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE;
+    const uint32_t over = 500;
+    const std::vector< fc::ip::endpoint > first = offered_endpoints( 0, cap + over );
+    const std::vector< fc::ip::endpoint > second = offered_endpoints( cap + over, cap + over );
+    const fc::time_point first_sent = fc::time_point::now();
+    relay->send( offer( first ) );
+    BOOST_REQUIRE( wait_until( [&]() { return known().count( first[ cap - 1 ] ) != 0; }, reply_timeout ) );
+    relay->send( offer( second ) );
+    BOOST_REQUIRE( wait_until( [&]() { return known().count( second[ cap - 1 ] ) != 0; }, reply_timeout ) );
+
+    const std::set< fc::ip::endpoint > stored = known();
+    BOOST_CHECK_EQUAL( stored.size(), size_t( GRAPHENE_NET_MAX_PEERDB_SIZE ) );
+    BOOST_CHECK( stored.count( configured ) );
+    BOOST_CHECK( stored.count( relay_endpoint ) );
+    for( uint32_t i = cap; i < cap + over; ++i )
+    {
+      BOOST_CHECK( !stored.count( first[ i ] ) );
+      BOOST_CHECK( !stored.count( second[ i ] ) );
+    }
+
+    // the minute's share is taken: a third message in it adds nothing
+    const std::vector< fc::ip::endpoint > third = offered_endpoints( 2 * ( cap + over ), 10 );
+    relay->send( offer( third ) );
+    require_kept( *relay );
+    if( fc::time_point::now() - first_sent < fc::seconds( 50 ) )
+      for( const fc::ip::endpoint& endpoint : third )
+        BOOST_CHECK( !known().count( endpoint ) );
+    else
+      BOOST_TEST_MESSAGE( "the minute passed before the third message was checked" );
+    BOOST_CHECK( node_lists( *relay ) );
   } );
 }
 

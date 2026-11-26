@@ -270,6 +270,9 @@ namespace graphene { namespace net
       size_t _deferred_transaction_reply_bytes = 0;
       /// set while the send task writes a batch it took off the queue
       bool _write_in_progress = false;
+      /// the start of the minute take_addresses() counts in, and the addresses taken in it
+      fc::time_point _address_window_start;
+      size_t _addresses_taken_in_window = 0;
       /// when the queue last stopped being empty while no write was in progress
       fc::time_point _send_pending_since;
       fc::future<void> _send_queued_messages_done;
@@ -454,6 +457,9 @@ namespace graphene { namespace net
       bool understands_item_busy = false;
       // when this peer last advertised transactions to us while we were at live sync (see idle_block_source())
       fc::time_point last_transaction_advertisement_time;
+      /// how many of the @p offered addresses of an address message from this peer received at @p now are taken: at
+      /// most GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE, and GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE in a minute
+      size_t take_addresses(size_t offered, fc::time_point now);
 
       uint32_t last_known_fork_block_number = 0;
 

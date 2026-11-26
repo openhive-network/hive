@@ -32,6 +32,8 @@
 #include <fc/exception/exception.hpp>
 #include <fc/io/raw.hpp>
 
+#include <functional>
+
 namespace graphene { namespace net {
 
   enum potential_peer_last_connection_disposition
@@ -69,6 +71,14 @@ namespace graphene { namespace net {
     {} 
   };
 
+  /**
+   * A copy of @p error small enough to keep in a peer record or as a connection's closing reason: the text of its
+   * messages cut to GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH bytes in one message, its name, what() and log context
+   * strings to GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH bytes, its code kept and its extensions dropped.  An error
+   * already that small (one message, scalar arguments, no extensions) is returned as it is.
+   */
+  fc::exception bounded_peer_error(const fc::exception& error);
+
   namespace detail
   {
     class peer_database_impl;
@@ -105,7 +115,14 @@ namespace graphene { namespace net {
 
     void erase(const fc::ip::endpoint& endpointToErase);
 
+    /// Stores @p updatedRecord, its last_error cut by bounded_peer_error().  A new endpoint past
+    /// GRAPHENE_NET_MAX_PEERDB_SIZE records takes the place of one the eviction guard doesn't keep, seen least recently,
+    /// one that never answered our dial first; one that never answered itself takes only such a place.  With no place
+    /// it is stored only if the guard keeps it, else dropped.
     void update_entry(const potential_peer_record& updatedRecord);
+    /// Endpoints @p guard returns true for are never evicted to make room (those we are connected to, those the
+    /// operator configured); it is called during update_entry()
+    void set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard);
     potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
     fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
 

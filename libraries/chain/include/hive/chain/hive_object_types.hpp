@@ -63,6 +63,21 @@ private:
   util::seeded_hash _hash;
 };
 
+/**
+  * Keyed like account_name_hash, for per-process sets of transaction ids, which come from users and peers. A set
+  * using it may only be searched, never iterated.
+  */
+struct transaction_id_hash
+{
+  size_t operator()( const transaction_id_type& id )const
+  {
+    return static_cast< size_t >( _hash( id.data(), id.data_size() ) );
+  }
+
+private:
+  util::seeded_hash _hash;
+};
+
 enum object_type
 {
   dynamic_global_property_object_type,

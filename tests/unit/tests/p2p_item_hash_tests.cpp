@@ -1,14 +1,23 @@
 #include <boost/test/unit_test.hpp>
 
+#include <graphene/net/config.hpp>
 #include <graphene/net/core_messages.hpp>
 #include <graphene/net/node.hpp>
 #include <graphene/net/peer_connection.hpp>
+#include <graphene/net/peer_database.hpp>
 
+#include <hive/utilities/tempdir.hpp>
+
+#include <fc/filesystem.hpp>
+
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 using graphene::net::item_hash_t;
+using graphene::net::p2p_endpoint_hash;
 using graphene::net::item_id;
 using graphene::net::p2p_item_hash;
 using graphene::net::peer_connection;
@@ -39,6 +48,25 @@ item_hash_t colliding_id( uint32_t n )
   hash._hash[ 3 ] = ~n;
   hash._hash[ 4 ] = n * 2654435761u;
   return hash;
+}
+
+/**
+ * Distinct IPv4 endpoints that std::hash<fc::ip::endpoint> maps to one value: it is the address xor'ed with the port
+ * plus terms of the address, so for each address near a chosen one some port gives the same value
+ */
+std::vector< fc::ip::endpoint > colliding_endpoints()
+{
+  const uint32_t first_address = 0x0a000000;
+  const size_t target = std::hash< fc::ip::endpoint >()( fc::ip::endpoint( fc::ip::address( first_address ), 65535 ) );
+  std::vector< fc::ip::endpoint > endpoints;
+  for( uint32_t address = first_address; address < first_address + 4096; ++address )
+  {
+    const size_t a = address;
+    const size_t port = ( target ^ a ) - 0x9e3779b9 - ( a << 6 ) - ( a >> 2 );
+    if( port != 0 && port <= 65535 )
+      endpoints.emplace_back( fc::ip::address( address ), uint16_t( port ) );
+  }
+  return endpoints;
 }
 
 template< typename Container >
@@ -129,6 +157,37 @@ BOOST_AUTO_TEST_CASE( requested_items_with_colliding_ids )
   } );
   BOOST_CHECK_EQUAL( requested.size(), colliding_count );
   BOOST_CHECK_EQUAL( requested.transactions(), colliding_count );
+}
+
+/// Endpoints that collide under std::hash<fc::ip::endpoint> spread over the buckets of a container keyed with
+/// p2p_endpoint_hash, the peer database's endpoint index, which also finds each of them
+BOOST_AUTO_TEST_CASE( colliding_endpoints_spread_over_buckets )
+{
+  const std::vector< fc::ip::endpoint > endpoints = colliding_endpoints();
+  BOOST_REQUIRE_GE( endpoints.size(), 500u );
+  const size_t old_hash = std::hash< fc::ip::endpoint >()( endpoints.front() );
+  for( const fc::ip::endpoint& endpoint : endpoints )
+    BOOST_REQUIRE_EQUAL( std::hash< fc::ip::endpoint >()( endpoint ), old_hash );
+
+  const p2p_endpoint_hash hasher;
+  BOOST_CHECK_EQUAL( hasher( endpoints[ 0 ] ), hasher( fc::ip::endpoint( endpoints[ 0 ].get_address(), endpoints[ 0 ].port() ) ) );
+  BOOST_CHECK_NE( hasher( endpoints[ 0 ] ), hasher( endpoints[ 1 ] ) );
+  BOOST_CHECK_NE( hasher( fc::ip::endpoint::from_string( "10.0.0.1:2001" ) ), hasher( fc::ip::endpoint::from_string( "10.0.0.1:2002" ) ) );
+
+  std::unordered_set< fc::ip::endpoint, p2p_endpoint_hash > set( endpoints.begin(), endpoints.end() );
+  BOOST_CHECK_EQUAL( set.size(), endpoints.size() );
+  BOOST_CHECK_LE( fullest_bucket( set ), max_bucket_load );
+
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  graphene::net::peer_database db;
+  db.open( dir.path() / "peers.json" );
+  for( const fc::ip::endpoint& endpoint : endpoints )
+    db.update_entry( graphene::net::potential_peer_record( endpoint, start ) );
+  BOOST_CHECK_EQUAL( db.size(), std::min< size_t >( endpoints.size(), GRAPHENE_NET_MAX_PEERDB_SIZE ) );
+  for( const fc::ip::endpoint& endpoint : endpoints )
+    if( db.lookup_entry_for_endpoint( endpoint ) )
+      BOOST_CHECK( db.lookup_entry_for_endpoint( endpoint )->endpoint == endpoint );
+  db.close();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

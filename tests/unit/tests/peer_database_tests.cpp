@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <graphene/net/config.hpp>
 #include <graphene/net/peer_database.hpp>
 
 #include <hive/utilities/tempdir.hpp>
@@ -11,7 +12,9 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 
+#include <chrono>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,9 +88,242 @@ std::vector<endpoint> endpoints_in_file( const fc::path& file )
   return result;
 }
 
+/// the most bytes one record of peers.json may take: the file limit shared out over the records it may hold
+const size_t max_record_json_size = GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE / GRAPHENE_NET_MAX_PEERDB_SIZE;
+
+/// An error as a peer's reason text arrives in it: @p reason as an argument of its one message, the text also in
+/// what() and in an extension
+fc::exception error_with_reason( const std::string& reason )
+{
+  fc::exception error( FC_LOG_MESSAGE( warn, "Peer disconnected us: ${reason}", ( reason ) ), fc::unspecified_exception_code,
+                       "remote_error", reason );
+  error.set_extension( "reason", reason );
+  return error;
+}
+
+endpoint ipv4_endpoint( uint32_t address, uint16_t port ) { return endpoint( fc::ip::address( address ), port ); }
+
+potential_peer_record heard_of( const endpoint& ep, uint32_t seen )
+{
+  return potential_peer_record( ep, fc::time_point_sec( seen ) );
+}
+
+potential_peer_record answered( const endpoint& ep, uint32_t seen )
+{
+  potential_peer_record record( ep, fc::time_point_sec( seen ), graphene::net::last_connection_succeeded );
+  record.number_of_successful_connection_attempts = 1;
+  return record;
+}
+
+std::set<endpoint> endpoints_in( const peer_database& db )
+{
+  std::set<endpoint> result;
+  for( auto iter = db.begin(); iter != db.end(); ++iter )
+    result.insert( iter->endpoint );
+  return result;
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE( peer_database_tests )
+
+/// A record's last_error holds at most GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH bytes of its text, however long the
+/// reason in it: what update_entry() stores, and what is written, is bounded, and keeps the reason's beginning
+BOOST_AUTO_TEST_CASE( long_error_is_cut_in_the_record_and_the_file )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  const std::string reason = "first words " + std::string( 2 * 1024 * 1024, 'x' );
+  const endpoint ep = endpoint::from_string( "192.168.1.10:2001" );
+  {
+    peer_database db;
+    db.open( peers_file );
+    potential_peer_record record( ep );
+    record.last_error = error_with_reason( reason );
+    db.update_entry( record );
+
+    const fc::optional<potential_peer_record> stored = db.lookup_entry_for_endpoint( ep );
+    BOOST_REQUIRE( stored && stored->last_error );
+    const std::string text = stored->last_error->to_string();
+    BOOST_CHECK_NE( text.find( "Peer disconnected us: first words xxx" ), std::string::npos );
+    BOOST_CHECK_LE( text.size(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH + GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH + 1 );
+    BOOST_CHECK_EQUAL( stored->last_error->code(), fc::unspecified_exception_code );
+    BOOST_CHECK_LE( fc::json::to_string( *stored ).size(), max_record_json_size );
+    db.close();
+  }
+  BOOST_CHECK_LE( fc::file_size( peers_file ), max_record_json_size );
+}
+
+/// bounded_peer_error() keeps an error that is small already as it is, and bounding a bounded error changes nothing,
+/// so a record stored again and again keeps its error's time and text
+BOOST_AUTO_TEST_CASE( bounding_is_idempotent )
+{
+  const fc::exception small( FC_LOG_MESSAGE( info, "Peer rejected our connection, reason: ${reason} (${code})",
+                                             ( "reason", "full" )( "code", 3 ) ) );
+  const fc::exception kept = graphene::net::bounded_peer_error( small );
+  BOOST_CHECK_EQUAL( kept.to_string(), small.to_string() );
+  BOOST_CHECK( kept.get_log().front().get_context().get_timestamp() == small.get_log().front().get_context().get_timestamp() );
+
+  const fc::exception once = graphene::net::bounded_peer_error( error_with_reason( std::string( 100000, 'y' ) ) );
+  const fc::exception twice = graphene::net::bounded_peer_error( once );
+  BOOST_CHECK_EQUAL( fc::json::to_string( fc::variant( once ) ), fc::json::to_string( fc::variant( twice ) ) );
+  BOOST_CHECK( once.get_extensions().size() == 0 );
+}
+
+/// A full database of records whose errors are as large as kept, every byte of them escaped in JSON, is written in a
+/// file within GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE that loads back whole; the time the write takes (on the p2p thread
+/// in a node) is reported
+BOOST_AUTO_TEST_CASE( full_database_of_largest_records_is_written_within_the_file_limit )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  const std::string escaped( 4 * GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH, '\x01' );
+  {
+    peer_database db;
+    db.open( peers_file );
+    for( uint32_t i = 0; i < GRAPHENE_NET_MAX_PEERDB_SIZE; ++i )
+    {
+      potential_peer_record record = heard_of( ipv4_endpoint( 0x0a000000 + i, 2001 ), 1000 + i );
+      record.last_failed_time = fc::time_point_sec( 2000 + i );
+      record.last_error = error_with_reason( escaped );
+      db.update_entry( record );
+    }
+    BOOST_REQUIRE_EQUAL( db.size(), size_t( GRAPHENE_NET_MAX_PEERDB_SIZE ) );
+    const auto began = std::chrono::steady_clock::now();
+    db.close();
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+    BOOST_TEST_MESSAGE( "writing " << GRAPHENE_NET_MAX_PEERDB_SIZE << " records of " << fc::file_size( peers_file ) << " bytes took "
+                        << std::chrono::duration_cast<std::chrono::milliseconds>( elapsed ).count() << " ms" );
+  }
+  BOOST_CHECK_LE( fc::file_size( peers_file ), uint64_t( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE ) );
+  peer_database reloaded;
+  reloaded.open( peers_file );
+  BOOST_CHECK_EQUAL( reloaded.size(), size_t( GRAPHENE_NET_MAX_PEERDB_SIZE ) );
+}
+
+/// A record an older build wrote with an error of any size is loaded with that error cut, not skipped
+BOOST_AUTO_TEST_CASE( long_error_written_by_older_build_is_cut_on_load )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  potential_peer_record old_record( endpoint::from_string( "192.168.1.10:2001" ), fc::time_point_sec( 1000 ) );
+  old_record.last_error = error_with_reason( "older " + std::string( 200000, 'z' ) );
+  const potential_peer_record other( endpoint::from_string( "192.168.1.11:2001" ), fc::time_point_sec( 1000 ) );
+  fc::json::save_to_file( std::vector<potential_peer_record>{ old_record, other }, peers_file );
+  BOOST_REQUIRE_GT( fc::file_size( peers_file ), 200000u );
+
+  peer_database db;
+  db.open( peers_file );
+  BOOST_REQUIRE_EQUAL( db.size(), 2u );
+  const fc::optional<potential_peer_record> loaded = db.lookup_entry_for_endpoint( old_record.endpoint );
+  BOOST_REQUIRE( loaded && loaded->last_error );
+  const std::string text = loaded->last_error->to_string();
+  BOOST_CHECK_NE( text.find( "Peer disconnected us: older zzz" ), std::string::npos );
+  BOOST_CHECK_LE( text.size(), GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH + GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH + 1 );
+  BOOST_CHECK_LE( fc::json::to_string( *loaded ).size(), max_record_json_size );
+}
+
+/// A peers.json larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE is not parsed: the database starts empty, with a warning
+BOOST_AUTO_TEST_CASE( oversized_file_is_skipped_with_a_warning )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  {
+    std::ofstream out( peers_file.string() );
+    out << R"([{"endpoint":"192.168.1.10:2001","last_seen_time":"2026-01-01T00:00:00","last_connection_disposition":"never_attempted_to_connect","last_connection_attempt_time":"1970-01-01T00:00:00","number_of_successful_connection_attempts":0,"number_of_failed_connection_attempts":0})";
+    out << std::string( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE, ' ' ) << "]";
+  }
+
+  log_capture log;
+  peer_database db;
+  db.open( peers_file );
+
+  BOOST_CHECK_EQUAL( db.size(), 0u );
+  const auto warnings = log.messages_containing( "not reading peer database file" );
+  BOOST_REQUIRE_EQUAL( warnings.size(), 1u );
+  BOOST_CHECK( boost::algorithm::contains( warnings.front(), peers_file.generic_string() ) );
+}
+
+/// Past GRAPHENE_NET_MAX_PEERDB_SIZE records a new endpoint takes the place of the record seen least recently, never
+/// that of an endpoint the eviction guard keeps, nor that of one that answered for one only heard of
+BOOST_AUTO_TEST_CASE( full_database_evicts_the_oldest_record_not_kept )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  std::set<endpoint> kept, answering, old_heard_of;
+  peer_database db;
+  db.set_eviction_guard( [&kept]( const endpoint& ep ) { return kept.count( ep ) != 0; } );
+  db.open( dir.path() / "peers.json" );
+  for( uint32_t i = 0; i < bound; ++i )
+  {
+    const endpoint ep = ipv4_endpoint( 0x0a000000 + i, 2001 );
+    if( i < 50 )
+    {
+      kept.insert( ep );
+      db.update_entry( heard_of( ep, 0 ) );
+    }
+    else if( i < 100 )
+    {
+      answering.insert( ep );
+      db.update_entry( answered( ep, 1 ) );
+    }
+    else
+    {
+      old_heard_of.insert( ep );
+      db.update_entry( heard_of( ep, 2 + i ) );
+    }
+  }
+  BOOST_REQUIRE_EQUAL( db.size(), size_t( bound ) );
+
+  std::vector<endpoint> fed;
+  const auto began = std::chrono::steady_clock::now();
+  for( uint32_t i = 0; i < 3 * bound; ++i )
+  {
+    fed.push_back( ipv4_endpoint( 0x0b000000 + i, 2001 ) );
+    db.update_entry( heard_of( fed.back(), 100000 + i ) );
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - began;
+  BOOST_TEST_MESSAGE( "storing " << 3 * bound << " endpoints in a full database took "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>( elapsed ).count() << " ms" );
+
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  const std::set<endpoint> stored = endpoints_in( db );
+  for( const endpoint& ep : kept )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), "kept " << std::string( ep ) << " was evicted" );
+  for( const endpoint& ep : answering )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), "answering " << std::string( ep ) << " was evicted" );
+  for( const endpoint& ep : old_heard_of )
+    BOOST_CHECK_MESSAGE( !stored.count( ep ), "old " << std::string( ep ) << " was kept" );
+  // the newest of those fed fill the places left
+  for( size_t i = 0; i < fed.size(); ++i )
+    BOOST_CHECK_EQUAL( stored.count( fed[ i ] ), i >= fed.size() - ( bound - 100 ) ? 1u : 0u );
+
+  // with no place left that a record only heard of may take, it is not stored; one that answered takes the oldest
+  // answering place (all seen at the same time, the first stored, which has the lowest address), and a kept one is
+  // stored whatever the size
+  for( const endpoint& ep : stored )
+    if( !kept.count( ep ) && !answering.count( ep ) )
+    {
+      db.update_entry( answered( ep, 200000 ) );
+      answering.insert( ep );
+    }
+  BOOST_REQUIRE_EQUAL( db.size(), size_t( bound ) );
+  const endpoint dropped = ipv4_endpoint( 0x0c000000, 2001 );
+  db.update_entry( heard_of( dropped, 300000 ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( dropped ) );
+  const endpoint answering_newcomer = ipv4_endpoint( 0x0c000001, 2001 );
+  db.update_entry( answered( answering_newcomer, 300000 ) );
+  BOOST_CHECK( db.lookup_entry_for_endpoint( answering_newcomer ) );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( *answering.begin() ) );
+  const endpoint kept_newcomer = ipv4_endpoint( 0x0c000002, 2001 );
+  kept.insert( kept_newcomer );
+  db.update_entry( heard_of( kept_newcomer, 300000 ) );
+  BOOST_CHECK( db.lookup_entry_for_endpoint( kept_newcomer ) );
+  for( const endpoint& ep : kept )
+    BOOST_CHECK( db.lookup_entry_for_endpoint( ep ) );
+  db.close();
+}
 
 /// A peers.json record this build cannot convert (malformed, truncated, or written in a newer
 /// format) must cost only that record: the readable records around it are still loaded.

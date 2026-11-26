@@ -214,6 +214,30 @@ namespace graphene { namespace net {
     return siphash13(buffer, sizeof(buffer));
   }
 
+  size_t p2p_endpoint_hash::operator()(const fc::ip::endpoint& endpoint) const
+  {
+    unsigned char buffer[1 + 16 + sizeof(uint16_t)] = {};
+    const fc::ip::address& address = endpoint.get_address();
+    size_t length = 1;
+    if (address.is_ipv4())
+    {
+      const uint32_t ipv4 = address.get_ipv4().addr;
+      buffer[0] = 4;
+      std::memcpy(buffer + length, &ipv4, sizeof(ipv4));
+      length += sizeof(ipv4);
+    }
+    else
+    {
+      buffer[0] = 6;
+      std::memcpy(buffer + length, address.get_ipv6().addr.data, 16);
+      length += 16;
+    }
+    const uint16_t port = endpoint.port();
+    std::memcpy(buffer + length, &port, sizeof(port));
+    length += sizeof(port);
+    return siphash13(buffer, length);
+  }
+
   const core_message_type_enum trx_message::type                             = core_message_type_enum::trx_message_type;
   const core_message_type_enum block_message::type                           = core_message_type_enum::block_message_type;
   const core_message_type_enum compressed_block_message::type                = core_message_type_enum::compressed_block_message_type;
