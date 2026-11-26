@@ -17,6 +17,9 @@ void fork_database::reset()
   with_write_lock( [&]() {
     _head.reset();
     _index.clear();
+    _unlinked_index.clear();
+    _discarded_block_ids.clear();
+    _discarded_block_id_set.clear();
   });
 }
 
@@ -54,7 +57,9 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
 
   auto item = std::make_shared<fork_item>(full_block);
   item->unchecked = unchecked;
+  item->release_pending = unchecked;
   return with_write_lock([&]() {
+    item->stored_order = _next_stored_order++;
     try 
     {
       if (!_push_block(item))
@@ -83,16 +88,50 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
   });
 }
 
-bool fork_database::has_room_for_unchecked_block(const fork_multi_index_type& index, const item_ptr& item) const
+template< typename Iterator >
+bool fork_database::remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item)
+{
+  // The block removed is the one stored first among the unchecked blocks no stored block builds on, linked or not.
+  // A block something builds on is never removed: what builds on it would lose its parent. Neither is the head nor
+  // the parent of @p item, which is about to be built on.
+  const auto& linked_children = _index.get<by_previous>();
+  const auto& unlinked_children = _unlinked_index.get<by_previous>();
+  auto oldest = end;
+  for (auto itr = begin; itr != end; ++itr)
+  {
+    const item_ptr& candidate = *itr;
+    const block_id_type& id = candidate->get_block_id();
+    if (candidate == _head || id == item->previous_id() ||
+        linked_children.find(id) != linked_children.end() || unlinked_children.find(id) != unlinked_children.end())
+      continue;
+    if (oldest == end || candidate->stored_order < (*oldest)->stored_order)
+      oldest = itr;
+  }
+  if (oldest == end)
+    return false;
+  dlog("Removing unchecked block ${id} (#${num}) to make room for unchecked block ${new_id} (#${new_num})",
+       ("id", (*oldest)->get_block_id())("num", (*oldest)->get_block_num())
+       ("new_id", item->get_block_id())("new_num", item->get_block_num()));
+  index.get<by_unchecked_block_num>().erase(oldest);
+  return true;
+}
+
+bool fork_database::make_room_for_unchecked_block(fork_multi_index_type& index, const item_ptr& item)
 {
   const uint32_t block_num = item->get_block_num();
   if (_head && block_num > _head->get_block_num() + MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD)
     return false;
-  const auto& unchecked_idx = index.get<by_unchecked_block_num>();
+  auto& unchecked_idx = index.get<by_unchecked_block_num>();
   if (unchecked_idx.count(block_num) >= MAX_UNCHECKED_BLOCKS_PER_HEIGHT)
-    return false;
+  {
+    const auto [ begin, end ] = unchecked_idx.equal_range(block_num);
+    if (!remove_unchecked_block(index, begin, end, item))
+      return false;
+  }
   // checked blocks are at 0, so this walks the unchecked blocks only
-  return static_cast<uint32_t>(std::distance(unchecked_idx.upper_bound(0), unchecked_idx.end())) < MAX_UNCHECKED_BLOCKS;
+  if (static_cast<uint32_t>(std::distance(unchecked_idx.upper_bound(0), unchecked_idx.end())) >= MAX_UNCHECKED_BLOCKS)
+    return remove_unchecked_block(index, unchecked_idx.upper_bound(0), unchecked_idx.end(), item);
+  return true;
 }
 
 bool fork_database::_push_block(const item_ptr& item)
@@ -117,16 +156,19 @@ bool fork_database::_push_block(const item_ptr& item)
   {
     auto& index = _index.get<block_id>();
     auto itr = index.find(item->previous_id());
-    if (itr == index.end() && item->unchecked && !has_room_for_unchecked_block(_unlinked_index, item))
+    if (itr == index.end() && item->unchecked && !make_room_for_unchecked_block(_unlinked_index, item))
       return false;
     HIVE_ASSERT(itr != index.end(), unlinkable_block_exception, "block does not link to known chain");
     FC_ASSERT(!(*itr)->invalid);
     item->prev = *itr;
   }
-  if (item->unchecked && !has_room_for_unchecked_block(_index, item))
+  if (item->unchecked && !make_room_for_unchecked_block(_index, item))
     return false;
   
   _index.insert(item);
+  // stored again, so what builds on it may be stored too
+  if (_discarded_block_id_set.erase(item->get_block_id()))
+    _discarded_block_ids.erase(std::find(_discarded_block_ids.begin(), _discarded_block_ids.end(), item->get_block_id()));
   // if we don't have a head block or this is the next block or on a longer fork than our head block
   //   make this the new head block
   if (!_head || item->get_block_num() > _head->get_block_num())
@@ -246,6 +288,37 @@ bool fork_database::mark_checked(const block_id_type& id)
     index.modify(itr, [](item_ptr& item) { item->unchecked = false; });
     return true;
   });
+}
+
+bool fork_database::mark_released(const block_id_type& id)
+{
+  return with_write_lock( [&]() {
+    const item_ptr item = fetch_block_unlocked(id, true);
+    if (!item || !item->release_pending)
+      return false;
+    // not a key of any index
+    item->release_pending = false;
+    return true;
+  });
+}
+
+bool fork_database::is_discarded_block(const block_id_type& id)const
+{
+  return with_read_lock( [&]() {
+    return _discarded_block_id_set.find(id) != _discarded_block_id_set.end();
+  });
+}
+
+void fork_database::remember_discarded_block(const block_id_type& id)
+{
+  if (!_discarded_block_id_set.insert(id).second)
+    return;
+  _discarded_block_ids.push_back(id);
+  if (_discarded_block_ids.size() > MAX_DISCARDED_BLOCK_IDS)
+  {
+    _discarded_block_id_set.erase(_discarded_block_ids.front());
+    _discarded_block_ids.pop_front();
+  }
 }
 
 bool fork_database::has_unlinked_child(const block_id_type& id)const
@@ -421,9 +494,10 @@ std::optional<pair<fork_database::branch_type,fork_database::branch_type>> fork_
 shared_ptr<fork_item> fork_database::walk_main_branch_to_num_unlocked( uint32_t block_num )const
 {
   shared_ptr<fork_item> next = _head; //don't call head(), we already have a read lock
-  if( block_num > next->get_block_num() )
+  if( !next || block_num > next->get_block_num() )
     return shared_ptr<fork_item>();
 
+  // a branch whose parent link expired below the head ends there: nothing is found
   while( next.get() != nullptr && next->get_block_num() > block_num )
     next = next->prev.lock();
   return next;
@@ -487,6 +561,11 @@ vector<fork_item> fork_database::fetch_block_range_on_main_branch_by_number( con
   
     for (; item && item->get_block_num() >= first_block_num; item = item->prev.lock())
       results.push_back(*item);
+    // the blocks below the lowest one returned are read from the block log, so the range has to reach down to the
+    // first block asked for or to the oldest block kept; a branch whose parent link expired above both doesn't
+    if (!item && !results.empty() && results.back().get_block_num() > first_block_num &&
+        results.back().get_block_num() > (*block_num_idx.begin())->get_block_num())
+      return vector<fork_item>();
   
     // we collected the blocks in descending order, reverse that order
     boost::reverse(results);
@@ -522,16 +601,20 @@ void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr
 {
   with_write_lock( [&]() {
     _head = std::move( new_head );
-    auto& id_idx = _index.get<block_id>();
-    const auto& prev_idx = _index.get<by_previous>();
     std::vector<block_id_type> to_remove{ first_block_id };
     while( !to_remove.empty() )
     {
       const block_id_type id = to_remove.back();
       to_remove.pop_back();
-      for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
-        to_remove.push_back( (*itr)->get_block_id() );
-      id_idx.erase( id );
+      // a block that doesn't link yet may build on any of them as well
+      for( fork_multi_index_type* index : { &_index, &_unlinked_index } )
+      {
+        const auto& prev_idx = index->get<by_previous>();
+        for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
+          to_remove.push_back( (*itr)->get_block_id() );
+        index->get<block_id>().erase( id );
+      }
+      remember_discarded_block( id );
     }
   });
 }
@@ -624,6 +707,10 @@ std::vector<block_id_type> fork_database::get_blockchain_synopsis(block_id_type 
       block_ids_on_this_fork.push_back(next->get_block_id());
       next = next->prev.lock();
     }
+    // the synopsis is counted from the last irreversible block, which a branch whose parent link expired above it
+    // doesn't reach
+    if (protocol::block_header::num_from_id(block_ids_on_this_fork.back()) != last_irreversible_block_num)
+      FC_THROW("Unable to construct a useful synopsis because the branch of the reference block doesn't reach the last irreversible block");
 
     // block_ids_on_this_fork now contains
     // [reference_point, ..., first_reversible_block, last_irreversible_block]

@@ -744,10 +744,13 @@ BOOST_AUTO_TEST_CASE( failure_during_fork_switch )
     }
     check.check_empty();
     //pushing last block from fork is irrelevant as it will be dropped immediately
-    //since fork it linked to was also dropped
+    //since the block it builds on failed and was discarded: it is refused and not stored
     {
       auto block = reality1[2];
-      HIVE_REQUIRE_EXCEPTION( push_block( block ), "itr != index.end()", unlinkable_block_exception );
+      existing_block_flow_control block_ctrl( block );
+      BOOST_REQUIRE_NO_THROW( get_chain_plugin().push_block( block_ctrl ) );
+      BOOST_REQUIRE( block_ctrl.refused() );
+      BOOST_REQUIRE( !get_block_reader().is_known_block( block->get_block_id() ) );
     }
 
     //generate one more block to verify that we have no pending transactions
