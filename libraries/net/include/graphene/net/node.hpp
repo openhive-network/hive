@@ -1138,8 +1138,8 @@ namespace graphene { namespace net {
    * time it was requested.  Counts the transactions among them, so the fetch loop sees at once how much of the
    * peer's transaction window is taken and whether a block is outstanding, and keeps when the peer last delivered
    * a transaction we asked for, which is what an outstanding transaction's timeout is measured from (see timed_out()).
-   * A block request also has a deadline (see block_request_deadline()), the time the request was written to the
-   * peer's socket, once it was (see record_block_requests_written()).
+   * A block request also has a deadline (see block_request_deadline()), which runs from the time the request was
+   * written to the peer's socket (see record_block_requests_written()).
    */
   class requested_items
   {
@@ -1157,11 +1157,11 @@ namespace graphene { namespace net {
     /// peer's socket at @p written; those already written keep their time
     void record_block_requests_written(fc::time_point queued, fc::time_point written);
     /**
-     * When the request for @p item, a block requested and not yet erased, was written to the peer's socket, or when
-     * it was requested while it is not written yet.  A block request's deadline runs from then, so the time the
-     * request waited in our own send queue doesn't count against the peer
+     * When the request for @p item, a block requested and not yet erased, was written to the peer's socket; none while
+     * it waits in our own send queue (or is not requested).  A block request's deadline runs from then, so the time
+     * the request waited in our send queue doesn't count against the peer
      */
-    fc::time_point block_request_sent(const item_id& item) const;
+    std::optional<fc::time_point> block_request_sent(const item_id& item) const;
     const_iterator find(const item_id& item) const { return _items.find(item); }
     const_iterator begin() const { return _items.begin(); }
     const_iterator end() const { return _items.end(); }
@@ -1358,13 +1358,19 @@ namespace graphene { namespace net {
     {
       uint64_t not_available_answers = 0; ///< item_not_available for items the peer advertised and we asked it for
       uint64_t busy_answers = 0;          ///< item_busy_message for transactions we asked for: no strike
-      uint64_t late_block_copies = 0;     ///< block copies past their request's deadline: no strike, see node_impl::record_late_block_copy()
       uint64_t strikes = 0;
       uint64_t disconnects = 0;           ///< peers disconnected for reaching GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES
     };
 
+    /// how block copies we asked for during normal operation arrived
+    struct block_fetching_counts
+    {
+      uint64_t late_block_copies = 0; ///< copies that completed past their request's deadline, see node_impl::record_late_block_copy()
+    };
+
     fetch_scheduling fetch;
     withholding_counts withholding;
+    block_fetching_counts block_fetching;
 
     /// @p in_flight counts the submitted transaction
     void record_submission(uint32_t in_flight);
@@ -1427,17 +1433,19 @@ namespace graphene { namespace net {
    * first: one that never did may advertise blocks only to be asked for them and withhold them.  Then an idle one is
    * asked before a busy one, whose replies to our transaction requests the peer would send ahead of the block; a peer
    * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  The first
-   * one ranked so wins.  The returned index is always that of a candidate that can take a request.
+   * one ranked so wins.  When every candidate is deprioritized, they are ranked the same way among themselves.  The
+   * returned index is always that of a candidate that can take a request.
    */
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates);
 
   /**
-   * The deadline of a request for a block during normal operation when @p earlier_requests requests for it are
-   * outstanding with other peers: GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the first, doubled for each later one.
-   * Once every outstanding request is past its deadline, measured from when it was sent, the block is asked of
-   * another advertiser (up to GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests)
+   * The deadline of a request for a block during normal operation when @p earlier_requests requests for it, younger
+   * than the request timeout, are outstanding with other peers: GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the
+   * first, doubled for each later one, but no longer than @p request_timeout (active_ignored_request_timeout).
+   * Once every such request is past its deadline, measured from when it was written, the block is asked of another
+   * advertiser (up to GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests)
    */
-  fc::microseconds block_request_deadline(uint32_t earlier_requests);
+  fc::microseconds block_request_deadline(uint32_t earlier_requests, fc::microseconds request_timeout);
 
   /// What we know about an item a peer just advertised to us; the peer is recorded as having it in any case
   struct advertised_item_status

@@ -172,7 +172,7 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
 
   statistics.withholding.not_available_answers = 5;
   statistics.withholding.busy_answers = 6;
-  statistics.withholding.late_block_copies = 2;
+  statistics.block_fetching.late_block_copies = 2;
   statistics.withholding.strikes = 3;
   statistics.withholding.disconnects = 1;
 
@@ -246,7 +246,8 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
 
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "not_available_answers" ), 5u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "busy_answers" ), 6u );
-  BOOST_CHECK_EQUAL( report_uint( report, "withholding", "late_block_copies" ), 2u );
+  BOOST_CHECK( !report["withholding"].get_object().contains( "late_block_copies" ) );
+  BOOST_CHECK_EQUAL( report_uint( report, "block_fetching", "late_block_copies" ), 2u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "strikes" ), 3u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "disconnects" ), 1u );
 
@@ -270,8 +271,9 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   BOOST_CHECK_EQUAL( report_double( next, "send", "messages_per_write" ), 0.0 );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_requests", "requests" ), 0u );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_requests", "byte_cap_bound" ), 0u );
-  for( const char* key : { "not_available_answers", "busy_answers", "late_block_copies", "strikes", "disconnects" } )
+  for( const char* key : { "not_available_answers", "busy_answers", "strikes", "disconnects" } )
     BOOST_CHECK_EQUAL( report_uint( next, "withholding", key ), 0u );
+  BOOST_CHECK_EQUAL( report_uint( next, "block_fetching", "late_block_copies" ), 0u );
 }
 
 /// The report gives how the period's transaction requests were spread over the active peers, counting those

@@ -2663,6 +2663,57 @@ BOOST_AUTO_TEST_CASE( stalled_head_restarts_sync_test )
   } );
 }
 
+/// D7d (T): the sync blocks the node stored while its chain was stalled, beyond those it handed to the chain
+/// (maximum_number_of_blocks_to_handle_at_one_time, 4 here, as many as one sync request asks for, so the next request's
+/// blocks are all stored), are left with no peer's list of ids reaching them when the peer that delivered them leaves.
+/// The peer that remains is ahead but advertises nothing; once the node's head has not advanced for
+/// GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC (60 s), the node asks it for block ids again, and its reply, whose first id is
+/// that of a stored block, has them pushed: none of them is fetched again. The interval is hard-coded, so the case
+/// takes over a minute.
+BOOST_AUTO_TEST_CASE( stalled_head_restart_pushes_stored_sync_blocks_test )
+{
+  const uint32_t count = 30;
+  const uint32_t stall_at = 11;
+  const uint32_t handed_at_once = 4;
+  const std::vector< block_ptr > chain = generate_chain( count );
+  start_node( R"("maximum_blocks_per_peer_during_syncing":)" + std::to_string( handed_at_once ) +
+              R"(,"maximum_number_of_blocks_to_handle_at_one_time":)" + std::to_string( handed_at_once ) );
+  run( [&]()
+  {
+    sync_node( chain, stall_at - 1 );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+    auto ahead = make_peer( "silent peer ahead" );
+    ahead->hello().last_known_block_number = count;
+    connect_active( *ahead );
+    BOOST_REQUIRE( wait_until( [&]() { return ahead->in_sync(); }, reply_timeout ) );
+
+    chain_stall stall( *db, get_chain_plugin(), stall_at );
+    auto before = make_peer( "source that leaves" );
+    before->serve_blocks( chain );
+    connect_active( *before );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *before, chain.back()->get_block_id() ) != 0; }, reply_timeout ) );
+    fc::usleep( fc::seconds( 1 ) );
+    before->close();
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 1; }, reply_timeout ) );
+    ahead->serve_blocks( chain );
+    const size_t id_requests = ahead->count( fetch_blockchain_item_ids_message_type );
+    stall.open();
+
+    const uint32_t applied = stall_at + handed_at_once - 1;
+    BOOST_REQUIRE_MESSAGE( head_reaches( applied ), "head is " << get_block_num() );
+    fc::usleep( quiet_period );
+    BOOST_REQUIRE_EQUAL( get_block_num(), applied );
+
+    BOOST_REQUIRE_MESSAGE( head_reaches( count, fc::seconds( GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC + 1 + 15 ) ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain.back()->get_block_id() );
+    BOOST_CHECK_GT( ahead->count( fetch_blockchain_item_ids_message_type ), id_requests );
+    for( uint32_t num = applied + 1; num <= count; ++num )
+      BOOST_CHECK_MESSAGE( times_requested( *ahead, chain[ num - 1 ]->get_block_id() ) == 0, "block " << num << " was fetched again" );
+    require_kept( *ahead );
+  } );
+}
+
 /// D13: a requested block that doesn't link to the node's chain (its parent is missing) restarts sync with the
 /// peer that sent it: the node asks it for block ids again and syncs the missing block from it
 BOOST_AUTO_TEST_CASE( unlinkable_block_test )
@@ -4052,6 +4103,42 @@ BOOST_AUTO_TEST_CASE( withholding_block_advertisers_test )
   } );
 }
 
+/// A block first advertised by a peer that never delivered the node a block is asked of it only after
+/// GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS: a peer that delivered blocks before and advertises the block within that
+/// time is asked instead, and the first advertiser is not asked at all. When no proven peer advertises the block, the
+/// first advertiser is asked once the wait is over
+BOOST_AUTO_TEST_CASE( first_block_advertiser_waits_for_a_proven_one_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 8 );
+  const fc::microseconds wait = fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    auto proven = connect_live_peer( "peer that delivered a block", chain );
+    proven->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto unproven = connect_live_peer( "peer that never delivered a block", chain );
+
+    unproven->advertise( block_message_type, { id( 7 ) } );
+    fc::usleep( fc::microseconds( wait.count() / 5 ) );
+    proven->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    BOOST_CHECK_EQUAL( times_requested( *proven, id( 7 ) ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *unproven, id( 7 ) ), 0u );
+
+    const fc::time_point advertised = fc::time_point::now();
+    unproven->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    const fc::microseconds asked_after = first_request_time( *unproven, id( 8 ) ) - advertised;
+    BOOST_CHECK_GE( asked_after.count(), ( wait - fc::milliseconds( 50 ) ).count() );
+    BOOST_CHECK_MESSAGE( asked_after < wait + fc::milliseconds( 1000 ),
+                         "the only advertiser was asked " << asked_after.count() / 1000 << " ms after it advertised the block" );
+    require_kept( *unproven );
+  } );
+}
+
 /// A block that takes a slow peer about 3 s to deliver (a large block on a slow link) costs at most two more copies:
 /// it is asked of another advertiser at the first request's deadline, 1 s, and of a third at the second request's,
 /// 2 s later, if the slow copy hasn't come by then. With those not delivering either, the node waits for a copy. The
@@ -4585,6 +4672,151 @@ BOOST_AUTO_TEST_CASE( colluding_block_streamers_rerequested_within_cap_test )
       }
     }
     BOOST_CHECK_EQUAL( peer_info( *honest )[ "withholding_strikes" ].as_uint64(), 0u );
+  } );
+}
+
+/// (T) Four peers asked for a block before the honest advertiser each send it a few bytes at a time, so slowly that
+/// their requests stay alive up to the ceiling (GRAPHENE_NET_MAX_BLOCK_REQUEST_TIMEOUTS_WHILE_DOWNLOADING timeouts, 20 s
+/// with a 10 s request timeout) without completing. The first three are asked 0, 1 and 3 s after the first request
+/// (deadlines 1, 2 and 4 s), then the block waits at the cap of three requests until the first one is 10 s old, and the
+/// fourth is asked with the deadline that the two requests younger than the timeout give it, 4 s: the honest advertiser
+/// is asked 14 s after the first request. A request older than the timeout counts towards no deadline, so the fourth
+/// one's is not 8 s, which would have the honest peer asked at 18 s
+BOOST_AUTO_TEST_CASE( block_rerequest_deadlines_count_young_requests_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 10 );
+  const fc::microseconds timeout = fc::seconds( 10 );
+  const fc::microseconds drip_time = fc::seconds( 48 );
+  start_node( R"("active_ignored_request_timeout_microseconds":)" + std::to_string( timeout.count() ) );
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    // each delivers a block, so all are asked before the honest peer, which never did
+    std::vector< std::unique_ptr< throttling_relay > > links;
+    std::vector< std::unique_ptr< test_peer > > drippers;
+    for( uint32_t i = 0; i < 4; ++i )
+    {
+      links.push_back( std::make_unique< throttling_relay >( peer_thread, node_endpoint() ) );
+      drippers.push_back( connect_proven_peer_through( *links.back(), "peer dripping blocks " + std::to_string( i ), chain, 6 + i ) );
+    }
+    auto honest = connect_live_peer( "honest advertiser", chain );
+    const message delivery{ block_message( chain[ 9 ] ) };
+    // their bytes come more often than the timeout, so arrival alone keeps each request alive up to the ceiling
+    BOOST_REQUIRE_LT( drip_time.count() / int64_t( ( sizeof( message_header ) + delivery.size + 15 ) / 16 ), timeout.count() / 2 );
+    for( const auto& link : links )
+      stream_through( *link, chain[ 9 ], drip_time );
+
+    drippers.front()->advertise( block_message_type, { id( 10 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *drippers.front(), id( 10 ) ) != 0; }, reply_timeout ) );
+    for( size_t i = 1; i < drippers.size(); ++i )
+      drippers[ i ]->advertise( block_message_type, { id( 10 ) } );
+    honest->advertise( block_message_type, { id( 10 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 10, fc::seconds( 30 ) ), "head is " << get_block_num() );
+
+    const fc::time_point first_asked = first_request_time( *drippers.front(), id( 10 ) );
+    const fc::microseconds expected = timeout + fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * 4 );
+    const fc::microseconds honest_asked_after = first_request_time( *honest, id( 10 ) ) - first_asked;
+    BOOST_CHECK_GE( honest_asked_after.count(), ( expected - fc::milliseconds( 100 ) ).count() );
+    BOOST_CHECK_MESSAGE( honest_asked_after < expected + fc::milliseconds( 2000 ),
+                         "the honest peer was asked " << honest_asked_after.count() / 1000 << " ms after the first dripping peer" );
+    for( const auto& dripper : drippers )
+      BOOST_CHECK_EQUAL( times_requested( *dripper, id( 10 ) ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *honest, id( 10 ) ), 1u );
+  } );
+}
+
+/// A block request that waits in the node's own send queue, behind replies to a peer that stopped reading, is not
+/// overdue: its deadline runs from when it is written. Another advertiser is not asked for the block while it waits,
+/// and once the peer reads again it gets the request and delivers the block. Block requests are not timed out here
+/// (a long active_ignored_request_timeout)
+BOOST_AUTO_TEST_CASE( block_request_in_our_send_queue_not_overdue_test )
+{
+  const uint32_t synced = 300;
+  const std::vector< block_ptr > chain = generate_chain( synced + 1 );
+  start_node( R"("active_ignored_request_timeout_microseconds":)" + std::to_string( fc::seconds( 120 ).count() ) );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    const item_hash_t id( chain[ synced ]->get_block_id() );
+    auto stalled = make_peer( "peer that stops reading" );
+    stalled->provide_blocks( chain );
+    connect_active( *stalled );
+    auto other = connect_live_peer( "other advertiser", chain );
+    BOOST_REQUIRE( wait_until( [&]() { return node_lists( *stalled ); }, reply_timeout ) );
+
+    std::atomic< bool > reads = false;
+    BOOST_SCOPE_EXIT( &reads ) { reads = true; } BOOST_SCOPE_EXIT_END
+    stalled->on( blockchain_item_ids_inventory_message_type, [&reads]( test_peer&, const message& )
+    {
+      while( !reads )
+        fc::usleep( fc::milliseconds( 20 ) );
+    } );
+    const auto bytes_sent_to = [&]( const test_peer& peer ) { return peer_info( peer )[ "bytessent" ].as_uint64(); };
+    // it asks for the ids of all the blocks (6 kB a reply) until the node has written nothing to it for half a second
+    const fetch_blockchain_item_ids_message ids_request( block_message_type, {} );
+    uint64_t last_sent = 0;
+    int unchanged = 0;
+    const fc::time_point fill_deadline = fc::time_point::now() + fc::seconds( 30 );
+    while( unchanged < 5 && fc::time_point::now() < fill_deadline )
+    {
+      for( int i = 0; i < 10; ++i )
+        stalled->send( ids_request );
+      fc::usleep( fc::milliseconds( 100 ) );
+      const uint64_t sent = bytes_sent_to( *stalled );
+      unchanged = sent == last_sent ? unchanged + 1 : 0;
+      last_sent = sent;
+    }
+    BOOST_REQUIRE_MESSAGE( unchanged >= 5, "the node kept writing to a peer that doesn't read" );
+
+    stalled->advertise( block_message_type, { id } );
+    // asked after GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS, its request waits behind the replies
+    fc::usleep( fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + 500 ) );
+    other->advertise( block_message_type, { id } );
+    fc::usleep( fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * 3 ) );
+    BOOST_CHECK_EQUAL( times_requested( *other, id ), 0u );
+    BOOST_CHECK_EQUAL( get_block_num(), synced );
+    BOOST_REQUIRE( !stalled->closed() );
+
+    reads = true;
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + 1 ), "head is " << get_block_num() );
+    BOOST_CHECK_EQUAL( times_requested( *stalled, id ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *other, id ), 0u );
+    require_kept( *stalled );
+    require_kept( *other );
+  } );
+}
+
+/// An honest peer on the node's own slow download link (its bytes coming steadily for 2 s, as a 2 MiB block's do over
+/// 10 Mbit/s) asked for a block first: its copy is still arriving at the first request's deadline, 1 s, at a rate that
+/// completes it well within the request timeout, so the node waits for it rather than asking the other advertiser,
+/// which is never asked
+BOOST_AUTO_TEST_CASE( slow_copy_still_arriving_fetched_once_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const fc::microseconds download_time = fc::seconds( 2 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    throttling_relay link( peer_thread, node_endpoint() );
+    auto slow = connect_proven_peer_through( link, "peer on the node's slow link", chain, 6 );
+    auto other = connect_live_peer( "other advertiser", chain );
+
+    stream_through( link, chain[ 6 ], download_time );
+    slow->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *slow, id( 7 ) ) != 0; }, reply_timeout ) );
+    other->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+
+    const fc::microseconds took = fc::time_point::now() - first_request_time( *slow, id( 7 ) );
+    BOOST_REQUIRE_GT( took.count(), fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 500 ).count() );
+    BOOST_CHECK_EQUAL( times_requested( *slow, id( 7 ) ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *other, id( 7 ) ), 0u );
+    BOOST_CHECK_EQUAL( peer_info( link.node_side_endpoint() )[ "withholding_strikes" ].as_uint64(), 0u );
+    require_kept( *slow );
+    require_kept( *other );
   } );
 }
 

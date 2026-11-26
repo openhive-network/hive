@@ -362,7 +362,7 @@ def _loaded_period(run: Run, role: str) -> tuple[float, float] | None:
     return (logged[nums[0]], logged[nums[-1]]) if len(nums) >= 2 else None
 
 
-_WITHHOLDING_COUNTS = ("not_available_answers", "busy_answers", "late_block_copies", "strikes", "disconnects")
+_WITHHOLDING_COUNTS = ("not_available_answers", "busy_answers", "strikes", "disconnects")
 
 
 def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
@@ -383,8 +383,9 @@ def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
     }
     completions = total("handoff", "completions")
     requests = total("transaction_requests", "requests")
-    # binaries that predate the group log none
+    # binaries that predate a group log none
     withholding_reports = [r for r in reports if "withholding" in r]
+    block_fetching_reports = [r for r in reports if "block_fetching" in r]
     return {
         "reports": len(reports),
         "seconds": secs,
@@ -422,6 +423,11 @@ def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "withholding": (
             {key: sum(float(r["withholding"][key]) for r in withholding_reports) for key in _WITHHOLDING_COUNTS}
             if withholding_reports
+            else None
+        ),
+        "block_fetching": (
+            {"late_block_copies": sum(float(r["block_fetching"]["late_block_copies"]) for r in block_fetching_reports)}
+            if block_fetching_reports
             else None
         ),
     }

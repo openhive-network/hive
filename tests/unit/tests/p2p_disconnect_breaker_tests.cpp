@@ -111,6 +111,20 @@ BOOST_AUTO_TEST_CASE( block_source_waits_for_busy_preferred_peer )
   BOOST_CHECK( !choose_block_source( candidates ) );
 }
 
+/// When every advertiser is deprioritized they are ranked as the others are: one that delivered a block before
+/// first, then an idle one, wherever they come
+BOOST_AUTO_TEST_CASE( block_source_ranks_deprioritized_peers_alike )
+{
+  const block_source_candidate unproven_busy{ true, true, false, false };
+  const block_source_candidate unproven_idle{ true, true, true, false };
+  const block_source_candidate proven_busy{ true, true, false, true };
+  const block_source_candidate proven_blocked{ true, false, true, true };
+  BOOST_CHECK( choose_block_source( { unproven_busy, proven_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { unproven_busy, unproven_idle } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { unproven_idle, proven_busy, unproven_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_blocked, unproven_busy } ) == std::optional<size_t>( 1 ) );
+}
+
 /// Nobody to ask: no advertiser, or only advertisers that can't take a request.
 BOOST_AUTO_TEST_CASE( block_source_none_available )
 {
@@ -212,9 +226,21 @@ BOOST_AUTO_TEST_CASE( block_request_deadlines_double )
 {
   static_assert( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS == 1000 );
   static_assert( GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK == 3 );
-  BOOST_CHECK( block_request_deadline( 0 ) == fc::seconds( 1 ) );
-  BOOST_CHECK( block_request_deadline( 1 ) == fc::seconds( 2 ) );
-  BOOST_CHECK( block_request_deadline( 2 ) == fc::seconds( 4 ) );
+  const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
+  BOOST_CHECK( block_request_deadline( 0, timeout ) == fc::seconds( 1 ) );
+  BOOST_CHECK( block_request_deadline( 1, timeout ) == fc::seconds( 2 ) );
+  BOOST_CHECK( block_request_deadline( 2, timeout ) == fc::seconds( 4 ) );
+}
+
+/// No deadline is longer than the request timeout: a request past it no longer counts, so a deadline beyond it would
+/// keep the block waiting for nothing
+BOOST_AUTO_TEST_CASE( block_request_deadlines_end_at_the_request_timeout )
+{
+  static_assert( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS == 6 );
+  const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
+  BOOST_CHECK( block_request_deadline( 3, timeout ) == timeout );
+  BOOST_CHECK( block_request_deadline( 40, timeout ) == timeout );
+  BOOST_CHECK( block_request_deadline( 1, fc::milliseconds( 1500 ) ) == fc::milliseconds( 1500 ) );
 }
 
 /// Not-available strikes decay: three answers spread over 30 minutes leave the peer short of the limit, three
