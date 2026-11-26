@@ -1516,9 +1516,10 @@ namespace graphene { namespace net {
 
   /**
    * The host a connection to @p address counts against for the per-host connection limit: an IPv4
-   * address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps), or the /64 prefix of
-   * an IPv6 address, the block one machine is normally given.  ::1 and link-local addresses (fe80::/10),
-   * which every machine on a link has its own of in the same /64, stay the full address.
+   * address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps), or the
+   * GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH (48) prefix of an IPv6 address, the block one customer is normally
+   * given.  ::1 and link-local addresses (fe80::/10), which every machine on a link has its own of in the same
+   * prefix, stay the full address.
    * fc::ip::address keeps no scope id, so the same link-local address seen on two links is one host.
    */
   fc::ip::address connection_host_of(const fc::ip::address& address);
@@ -1562,7 +1563,18 @@ namespace graphene { namespace net {
   struct connection_candidate
   {
     fc::ip::endpoint endpoint;
-    bool exempt_from_host_limit = false; ///< a seed or add-node target or an exempt address: dialed whatever its host holds already
+    /// a seed or add-node target or an exempt address: dialed whatever its host holds already, outside the group limit
+    bool exempt_from_host_limit = false;
+  };
+
+  /// A connection held, as the per-host and network group limits see it
+  struct host_limited_connection
+  {
+    fc::ip::address address;
+    /// a seed or add-node target or an exempt address: counts against its host, but is never over the limit, and is
+    /// outside the network group limits
+    bool exempt = false;
+    bool outbound = false; ///< we dialed it
   };
 
   struct connection_selection_limits
@@ -1571,19 +1583,26 @@ namespace graphene { namespace net {
     uint32_t desired_connections = 0;             ///< the reserved family share is a percentage of these
     uint32_t maximum_connections_per_host = 0;    ///< 0 for no limit
     uint32_t reserved_address_family_percent = 0; ///< capped at 50
+    /// outbound connections to one network group while other groups have candidates (see select_connection_candidates); 0 for no limit
+    uint32_t outbound_connections_per_group = 0;
     /// the per-host limit is the default one, not set by the operator: slots no candidate under it can fill go to the others
     bool relax_connections_per_host = false;
   };
 
   /**
-   * Which of @p candidates (in peer database order) to dial, in dialing order.  @p held_addresses are the
-   * remote addresses of the connections held already, active and handshaking.
+   * Which of @p candidates (in peer database order) to dial, in dialing order.  @p held are the connections held
+   * already, active and handshaking.
    *
    * No candidate is picked whose host would then exceed the per-host limit (exceeds_connections_per_host),
    * unless it is exempt; an exempt connection still counts against its host's limit for the others.  Each
-   * family is first given candidates until it holds its reserved share of the desired connections, or runs
-   * out of candidates; the remaining slots go to IPv6 candidates first, then IPv4 ones.  So with candidates of
-   * both families, neither is shut out by the other filling the slots first.  With relax_connections_per_host, the
+   * family is first given candidates until it holds its reserved share of the desired connections in outbound
+   * connections, or runs out of candidates; the remaining slots go to the candidates of either family in database
+   * order.  So with candidates of both families, neither is shut out by the other filling the slots first, and
+   * neither is preferred past its share.  With outbound_connections_per_group, no candidate is picked whose network
+   * group (connection_network_group_of) would then hold more outbound connections than that while a candidate of
+   * a group holding fewer can be picked: once none can, each group holding the fewest gets one more, and so on.
+   * Exempt candidates, loopback addresses and exempt held connections are outside that rule.  With
+   * relax_connections_per_host, the
    * slots still free after that go to the candidates the per-host limit left out, one step at a time: at step
    * limit + 1, then limit + 2, ..., each host holding fewer than the step gets one more connection, the host then
    * holding the fewest first (the first in database order among equals).  The steps stop at
@@ -1591,7 +1610,7 @@ namespace graphene { namespace net {
    * GRAPHENE_NET_MAX_RELAXED_CANDIDATES_PER_PASS candidates left out take part in the steps.
    */
   std::vector<fc::ip::endpoint> select_connection_candidates(const std::vector<connection_candidate>& candidates,
-                                                             const std::vector<fc::ip::address>& held_addresses,
+                                                             const std::vector<host_limited_connection>& held,
                                                              const connection_selection_limits& limits);
 
   /**
@@ -1610,8 +1629,9 @@ namespace graphene { namespace net {
    * relaxed.  @p accepted_addresses are the remote addresses of the connections whose hello we accepted.  Only while
    * they are fewer than @p desired_connections, and only while the peer's host, counting the hello, holds no more
    * than its share of them, ceil(@p desired_connections / hosts with accepted connections, the hello's included),
-   * nor more than half of them.  So a node behind a NAT or on a shared /64 can reach us with more than the limit,
-   * but one host dialing a restarted node first doesn't fill its slots.
+   * nor more than half of them.  So a node behind a NAT or on a shared /48 can reach us with more than the limit,
+   * but one host dialing a restarted node first doesn't fill its slots.  While a peer expansion runs, the caller
+   * passes its target as @p desired_connections.
    */
   bool accepts_inbound_hello_over_host_limit(const fc::ip::address& address, const std::vector<fc::ip::address>& accepted_addresses,
                                              uint32_t desired_connections);
@@ -1634,13 +1654,6 @@ namespace graphene { namespace net {
   };
 
   connection_spread get_connection_spread(const std::vector<fc::ip::address>& addresses);
-
-  /// A connection held, as the per-host limit sees it
-  struct host_limited_connection
-  {
-    fc::ip::address address;
-    bool exempt = false; ///< a seed or add-node target or an exempt address: counts against its host, but is never over the limit
-  };
 
   /**
    * Which of @p connections (its index) to close so that a connection to a host under the per-host limit can take its
@@ -1707,9 +1720,22 @@ namespace graphene { namespace net {
    * The network group a connection from @p address belongs to when handshaking inbound connections give way to a new
    * one: the /16 of an IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) and the /32 of an
    * IPv6 one, the blocks a provider is normally given, so that one provider's addresses are one group however many
-   * hosts they are
+   * hosts they are.  The network group limits (GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP,
+   * GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT) count connections by it too
    */
   fc::ip::address connection_network_group_of(const fc::ip::address& address);
+
+  /// How many connections whose hello we accepted one network group may hold for an inbound hello to be accepted:
+  /// GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT of @p maximum_connections, rounded up
+  uint32_t get_maximum_connections_per_group(uint32_t maximum_connections);
+
+  /**
+   * Whether one more connection to @p address would exceed @p maximum_connections_per_group, given the remote addresses
+   * of the connections that count against the group limits (@p held_addresses, not including the new one).  Nothing is
+   * when @p maximum_connections_per_group is 0.  Exemptions (address_subnet, loopback, seeds) are the caller's to apply.
+   */
+  bool exceeds_connections_per_group(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
+                                     uint32_t maximum_connections_per_group);
 
   /// What the node-wide limit on handshaking inbound connections knows about one it holds
   struct handshaking_inbound_connection

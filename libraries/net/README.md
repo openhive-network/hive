@@ -419,18 +419,43 @@ drop-based idle replacement (`idle_peer_disconnect_timeout`), which is gone: a c
 ignores it, as it does any member it doesn't know.
 
 The per-host cap (`maximum_connections_per_host`, default 2) limits the connections held to one IPv4 address or IPv6
-/64. Whether it gives way is the explicit switch `relax_per_host_limit` (`p2p-relax-per-host-limit`):
+/48 (`IPV6_HOST_PREFIX_LENGTH`). Whether it gives way is the explicit switch `relax_per_host_limit` (`p2p-relax-per-host-limit`):
 
 * relaxed (the default): `host_limit_relax_delay` seconds after start, the cap gives way one step at a time to peers
   we dial while peers on other hosts can't fill the desired connections, and to peers dialing us while we hold fewer
-  than desired, up to their host's even share and half of the desired connections at most; connections past the
-  cap give way to peers on new hosts.
+  than desired (the expansion target while a peer expansion runs), up to their host's even share and half of those
+  connections at most. A connection past the cap gives way to a peer on a new host: while the node holds its desired
+  connections, it dials one candidate under the cap past them (past `maximum_number_of_connections` by that one when
+  the maximum is no higher), and once that connection is active it closes the newest connection of the host holding
+  the most past the cap, with a warning. Only that dial closes one: a peer dialing us takes no slot from it.
 * hard: the cap holds whatever it costs.
+
+Network groups (`connection_network_group_of()`: an IPv4 /16, an IPv6 /32, the blocks a provider is normally given)
+limit connections beyond the host, while the per-host cap is not 0:
+
+* outbound: the connect loop holds at most `MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP` (2) connections it dialed to one
+  group while candidates in groups holding fewer can take a slot; once none can, each group holding the fewest gets
+  one more at a time, so with one group available every slot can be filled from it;
+* inbound: a hello from a peer dialing us is rejected with `too_many_connections_from_host` ("nodes on your network")
+  when its group holds `MAXIMUM_GROUP_SHARE_PERCENT` (25 %) of `maximum_number_of_connections`, rounded up, of the
+  connections whose hello we accepted, inbound and outbound (50 of the default 200), and a connection from such a
+  group is closed at accept.
+
+Addresses in `host_limit_exempt_subnets`, loopback, and seed and add-node targets are outside both and don't count.
+The inbound share of 50 leaves a node at the default 200 connections room for the peers of the large hosting
+providers: one provider block reaches it only on a node that accepted over 50 of its peers, more than most nodes hold
+altogether (20 dialed plus the peers dialing in), and a dual-stack peer refused over one family still reaches it over the other.
+
+The reserved address family share (`reserved_address_family_percent`) counts the connections the node dialed only;
+past it, candidates of either family are dialed in the peer database's order, with no preference for one. A dial that
+fails because our previous connection to the peer still holds the address pair (`Cannot assign requested address`)
+counts as no failure, and the peer is left alone for `LOCAL_ENDPOINT_IN_USE_RETRY_SEC` (60 s) instead of redialed
+every pass.
 
 Setting `maximum_connections_per_host` (option or `p2p-parameters`) without `relax_per_host_limit` makes the cap
 hard, as before the switch existed; set both to get a relaxed cap of another size.
 
-For operators running several nodes behind one address (one machine, a NAT or a shared /64): other nodes count them
+For operators running several nodes behind one address (one machine, a NAT or a shared /48): other nodes count them
 as one host, so with the default cap at most two of them connect to any one outside node while that node's other
 hosts fill its slots. Nodes of one operator that should connect to each other freely list each other's addresses in
 `p2p-host-limit-exempt` (loopback is exempt by default) or are dialed as seeds or add-node targets, which the cap
@@ -445,11 +470,11 @@ host and must exempt the proxy's address or set the cap to 0.
 | `p2p-max-connections` | `maximum_number_of_connections` | 200 | connections | refuse inbound connections past it |
 | - | `desired_number_of_connections` | 20 | connections | dial until this many |
 | `p2p-seed-node` | - | built-in list | address | peers to dial at start; not limited by the per-host cap |
-| `p2p-max-connections-per-host` | `maximum_connections_per_host` | 2 | connections | per-host cap; 0 for none |
+| `p2p-max-connections-per-host` | `maximum_connections_per_host` | 2 | connections | per-host cap; 0 for none, and no network group limits |
 | `p2p-relax-per-host-limit` | `relax_per_host_limit` | true (false when the cap is set without it) | bool | whether the cap gives way |
 | `p2p-host-limit-exempt` | `host_limit_exempt_subnets` | loopback | subnets | not limited by the per-host cap |
 | - | `host_limit_relax_delay` | 60 | s | the cap stays hard this long after start |
-| - | `reserved_address_family_percent` | 25 | % of desired | share kept for each address family |
+| - | `reserved_address_family_percent` | 25 | % of desired | share kept for each address family, counting outbound connections |
 | - | `peer_connection_retry_timeout` | 30 | s | redial backoff base |
 | - | `peer_inactivity_timeout` | 5 | s | handshake inactivity |
 | - | `peer_expansion_timeout` | 90 | s | peer expansion, N s: 1. starts when behind (60 s) and no peer delivered a block for N; 2. keeps every peer and dials up to 4 extra, preferring new hosts, for N; 3. an old peer delivers: keep them all; else a dialed peer delivers: close one old peer that delivered nothing per dialed one that did, down to desired at most; none: close the extras; 4. next trial N after; 0 = off |
@@ -534,8 +559,12 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH` | `512` | bytes | closing reason kept and logged; its exception is not decoded | reasoned |
 | `GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE` | `(2 * 1024)` | bytes | buffers before hello | measured: heap per handshaking connection about 62 KB against 211-232 KB with the full buffers |
 | `GRAPHENE_NET_CONNECTION_BUFFER_SIZE` | `(64 * 1024)` | bytes | buffers after hello | reasoned |
+| `GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH` | `48` | bits | IPv6 prefix counted as one host | reasoned |
 | `GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS_PER_HOST` | `2` | connections | default maximum_connections_per_host | unvalidated |
 | `GRAPHENE_NET_DEFAULT_RESERVED_ADDRESS_FAMILY_PERCENT` | `25` | % of desired | default reserved_address_family_percent | unvalidated |
+| `GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP` | `2` | connections | dialed connections per network group while other groups have candidates | reasoned |
+| `GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT` | `25` | % of maximum | accepted connections one network group may hold for an inbound hello | reasoned: 50 of the default 200 |
+| `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC` | `60` | s | wait before redialing a peer whose address pair is still in use | reasoned: Linux TIME_WAIT |
 | `GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_HOST_LIMIT_RELAXED_LOG_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_DEFAULT_HOST_LIMIT_RELAX_DELAY_SEC` | `60` | s | default host_limit_relax_delay | unvalidated |

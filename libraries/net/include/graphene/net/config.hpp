@@ -131,8 +131,9 @@
 /**
  * The connect loop runs again when it is triggered (a peer was added or learned, a connection closed or
  * failed), but at most once per GRAPHENE_NET_CONNECT_LOOP_MINIMUM_INTERVAL_MS: a peer that accepts the
- * handshake and drops us, or whose address pair is still held by our previous connection, is due again
- * at once and triggers the loop each time, so the interval bounds how often such a peer is redialed.
+ * handshake and drops us is due again at once and triggers the loop each time, so the interval bounds how
+ * often such a peer is redialed (one whose address pair is still held by our previous connection waits
+ * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC).
  * Without a trigger it runs again GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC after an iteration, for
  * state changes that do not trigger it (a peer's retry delay expiring).
  * Basis: reasoned.
@@ -234,8 +235,15 @@
 #define GRAPHENE_NET_CONNECTION_BUFFER_SIZE                  (64 * 1024)
 
 /**
+ * The prefix length of the IPv6 block that counts as one host (connection_host_of()).  Providers give one customer a
+ * /48 as often as a /64, so a /48 is one host: different operators inside one provider /48 share its per-host limit
+ * and, while it is relaxed, come in under the relaxed rule.  A multiple of 8.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH                 48
+/**
  * node_configuration::maximum_connections_per_host's default: how many connections, at most, are held to one host
- * (an IPv4 address or an IPv6 /64).  Several nodes run on one machine have node ids of their own, so without it a
+ * (an IPv4 address or an IPv6 /48).  Several nodes run on one machine have node ids of their own, so without it a
  * host offering many ports can take most of the connection slots.  0 for no limit.  Addresses in
  * node_configuration::host_limit_exempt_subnets (loopback by default) are never limited, and neither are seed and
  * add-node targets.  Whether the limit gives way while candidates on other hosts can't fill the desired connections
@@ -245,10 +253,38 @@
 #define GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS_PER_HOST        2
 /**
  * The share, in percent of the desired connections, that the connect loop reserves for each address family while
- * that family has candidates to dial; the rest go IPv6 first.  At most 50.
+ * that family has candidates to dial, counting the outbound connections held only; the rest go to the candidates of
+ * either family in the peer database's order.  At most 50.
  * Basis: unvalidated.
  */
 #define GRAPHENE_NET_DEFAULT_RESERVED_ADDRESS_FAMILY_PERCENT 25
+/**
+ * How many outbound connections the connect loop holds to one network group (connection_network_group_of(): an IPv4
+ * /16 or an IPv6 /32) while candidates in other groups can take a slot; only when none can does a group get more, the
+ * group holding the fewest first.  So the slots spread over providers, not only over hosts.  Addresses exempt from
+ * the per-host limit, loopback, and seed and add-node targets are outside it, and so is every address when
+ * maximum_connections_per_host is 0.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP  2
+/**
+ * The share, in percent of maximum_number_of_connections (rounded up), of the connections whose hello we accepted,
+ * inbound and outbound, that one network group may hold for a hello from a peer dialing us to be accepted; past it the
+ * hello is rejected with too_many_connections_from_host, and an inbound connection from a group at it is closed at
+ * accept.  With the default 200 connections that is 50 per group: a node then needs peers from at least four groups to
+ * fill its slots, and the honest peers of one hosting provider block only reach it on a node that accepts over 50 of
+ * them, more than the connections most nodes hold altogether (20 dialed plus those dialing in).  The same exemptions
+ * as above.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT             25
+/**
+ * How long the connect loop leaves a peer alone after dialing it failed because our previous connection to it still
+ * holds the local and remote address/port pair: the time a closed TCP connection lingers in TIME_WAIT on Linux.  The
+ * peer's record counts no failure for it.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC         60
 /**
  * How often, at most, a node refusing hellos for the per-host limit warns that most of its inbound connections come
  * from the refused peer's host, which is what a proxy rewriting source addresses looks like.
@@ -276,7 +312,7 @@
 /**
  * How many failed attempts a rejection with too_many_connections_from_host counts toward a peer's retry backoff at
  * most: such a rejection says the peer's host is full now, maybe because another node shares our address (a NAT or
- * a shared /64), not that the peer is gone, so the redial delay stops growing at (this + 1) * peer_connection_retry_timeout.
+ * a shared /48), not that the peer is gone, so the redial delay stops growing at (this + 1) * peer_connection_retry_timeout.
  * Basis: reasoned.
  */
 #define GRAPHENE_NET_MAX_HOST_LIMIT_REJECTIONS_COUNTED       2

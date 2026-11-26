@@ -560,7 +560,7 @@ void p2p_plugin::set_program_options( bpo::options_description& cli, bpo::option
      "max-mempool-size. It then engages after not relaying, and after the RC flood surcharge unless it is below rc-flood-level + 1 full "
      "blocks, as with an rc-flood-relay-percent below 50 (see libraries/net/README.md). A threshold below the size beyond which "
      "transactions are not relayed closes the gate before both.")
-    ("p2p-max-connections-per-host", bpo::value<uint32_t>(), "Maximum number of connections held to one host, an IPv4 address or an IPv6 /64, inbound and outbound together. "
+    ("p2p-max-connections-per-host", bpo::value<uint32_t>(), "Maximum number of connections held to one host, an IPv4 address or an IPv6 /48, inbound and outbound together. "
      "A hello beyond it is rejected, and the peer counts that as a failed attempt and backs off. Loopback addresses and p2p-host-limit-exempt "
      "ones are not limited, and neither are the seed nodes and add_node targets this node dials (they still count against their host's limit). "
      "Behind a proxy that rewrites the source address of inbound peers (docker-proxy, rootless Docker) every inbound peer is on the proxy's "

@@ -5973,7 +5973,7 @@ BOOST_AUTO_TEST_CASE( default_per_host_limit_holds_for_hellos_test )
 
 /// Left at its default, the per-host limit (2) gives way to peers dialing the node while it holds fewer than its desired
 /// connections (8), up to their host's share of them (all 8 with one host) and half of them: nodes behind a NAT or on
-/// a shared /64 reach it past the limit. So the third peer from 127.0.0.1 is accepted. Once 5 peers from 127.0.0.2
+/// a shared /48 reach it past the limit. So the third peer from 127.0.0.1 is accepted. Once 5 peers from 127.0.0.2
 /// (exempt, so not limited) make up the desired 8, the fourth from 127.0.0.1 is rejected, though its host would still
 /// be within its share (4 of 8 on 2 hosts) and half
 BOOST_AUTO_TEST_CASE( default_per_host_limit_relaxed_for_hellos_test )
@@ -6234,6 +6234,56 @@ BOOST_AUTO_TEST_CASE( relaxed_connection_gives_way_with_handshaking_connection_t
     BOOST_CHECK( !no_hello->closed() );
     require_one_gives_way( held );
     BOOST_CHECK( !new_host.front()->closed() );
+  } );
+}
+
+/// A peer dialing the node takes no slot from a connection held past the default per-host limit: with a relay on
+/// 127.0.0.1 and 3 peers the node dialed on 127.0.0.2 filling the desired 4, a peer from 127.0.0.3 dialing the node is
+/// accepted (up to the maximum of 6), and none of the 3 is closed for it
+BOOST_AUTO_TEST_CASE( relaxed_connection_kept_for_inbound_newcomer_test )
+{
+  start_node( R"("desired_number_of_connections":4,"maximum_number_of_connections":6,"host_limit_exempt_subnets":[],)"
+              R"("host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    auto relay = make_peer( "address relay" );
+    connect_active( *relay );
+    std::vector< test_peer* > held;
+    const auto peers = fill_slots_past_host_limit( *this, *relay, held );
+    BOOST_REQUIRE_EQUAL( held.size(), 3u );
+    auto newcomer = make_peer( "newcomer on a new host" );
+    newcomer->connect( node_endpoint(), "127.0.0.3" );
+    BOOST_REQUIRE_MESSAGE( newcomer->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the newcomer" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( std::count_if( held.begin(), held.end(), []( const test_peer* peer ) { return peer->closed(); } ), 0 );
+    require_kept( *newcomer );
+    BOOST_CHECK_EQUAL( number_of_connections(), 5u );
+  } );
+}
+
+/// As in relaxed_connection_gives_way_to_new_host_test, with a maximum of 4 connections, no more than the desired 4: the
+/// node dials the peer on 127.0.0.3 one past the maximum, and once it is connected one of the 3 on 127.0.0.2 gives way,
+/// back to 4 connections
+BOOST_AUTO_TEST_CASE( relaxed_connection_gives_way_at_maximum_connections_test )
+{
+  start_node( R"("desired_number_of_connections":4,"maximum_number_of_connections":4,"host_limit_exempt_subnets":[],)"
+              R"("host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    auto relay = make_peer( "address relay" );
+    connect_active( *relay );
+    std::vector< test_peer* > held;
+    const auto peers = fill_slots_past_host_limit( *this, *relay, held );
+    BOOST_REQUIRE_EQUAL( held.size(), 3u );
+    std::vector< fc::ip::endpoint > endpoints;
+    const auto new_host = listening_peers( *this, "127.0.0.3", 1, endpoints );
+    relay_addresses( *relay, endpoints );
+    BOOST_REQUIRE_MESSAGE( new_host.front()->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ),
+                           "the node did not take up the peer on the new host" );
+    require_one_gives_way( held );
+    require_kept( *relay );
+    BOOST_CHECK( !new_host.front()->closed() );
+    BOOST_CHECK_EQUAL( number_of_connections(), 4u );
   } );
 }
 
@@ -7384,6 +7434,43 @@ BOOST_AUTO_TEST_CASE( peer_expansion_inbound_peer_decides_nothing_test )
     fc::usleep( fc::seconds( expansion_timeout + 2 ) );
     for( test_peer* peer : { had[ 0 ].get(), had[ 1 ].get(), had[ 2 ].get(), candidate.get(), newcomer.get() } )
       BOOST_CHECK_MESSAGE( !peer->closed(), "the node closed " << peer->hello().user_agent );
+  } );
+}
+
+/// While a peer expansion runs, the default per-host limit gives way to a peer dialing the node up to the expansion's
+/// target, not the desired connections: behind, with 2 peers from 127.0.0.2 and 1 from 127.0.0.3 over its 2 desired
+/// connections delivering it nothing, the node dials a candidate on 127.0.0.3 once peer_expansion_timeout (6 s here)
+/// passed, aiming at 7 connections. A third peer from 127.0.0.2 dialing it then is accepted past the limit: 4 of 7
+/// connections are held, its host holds 3, within its share of 4 on 2 hosts and half of the 7
+BOOST_AUTO_TEST_CASE( relaxed_hello_limit_follows_peer_expansion_target_test )
+{
+  const uint32_t synced = 5;
+  const uint32_t expansion_timeout = 6;
+  const std::vector< block_ptr > chain = generate_chain( synced );
+  start_node( R"("peer_expansion_timeout":)" + std::to_string( expansion_timeout ) + R"(,"desired_number_of_connections":2,)"
+              R"("host_limit_exempt_subnets":[],"host_limit_relax_delay":0)" );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+
+    std::vector< std::unique_ptr< test_peer > > had;
+    for( const char* host : { "127.0.0.2", "127.0.0.2", "127.0.0.3" } )
+    {
+      had.push_back( make_peer( std::string( "peer delivering nothing from " ) + host ) );
+      had.back()->connect( node_endpoint(), host );
+      BOOST_REQUIRE_MESSAGE( had.back()->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+    }
+    auto candidate = make_peer( "candidate delivering nothing" );
+    name_candidate( *had.front(), *candidate, candidate->listen( 0, "127.0.0.3" ) );
+    BOOST_REQUIRE_MESSAGE( candidate->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( expansion_timeout + 15 ) ),
+                           "the node did not dial the candidate" );
+
+    auto third = make_peer( "third peer from 127.0.0.2" );
+    third->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE_MESSAGE( third->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ),
+                           "the node did not take up the third peer from its host" );
+    BOOST_CHECK( !third->rejection() );
   } );
 }
 
