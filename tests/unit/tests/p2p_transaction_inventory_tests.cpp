@@ -161,6 +161,50 @@ BOOST_AUTO_TEST_CASE( kept_record_expires_a_window_after_it_was_kept )
   BOOST_CHECK_EQUAL( inventory.advertised_to_us_count( advertiser ), 0u );
 }
 
+/// A held record outlives the window until its hold ends, then lives a window from then, so the transaction is still
+/// not advertised back to its advertisers; one whose hold never ends goes a window after the hold's limit.
+BOOST_AUTO_TEST_CASE( held_record_expires_only_after_its_hold )
+{
+  // the window is 60 seconds: expire( now - 60 )
+  transaction_inventory inventory;
+  const auto advertiser = inventory.acquire_slot();
+  const auto other = inventory.acquire_slot();
+  for( uint32_t n : { 1, 2, 3 } )
+  {
+    inventory.record_advertised_to_us( advertiser, transaction( n ), start );
+    inventory.mark_received( transaction( n ) );
+  }
+  inventory.hold( transaction( 1 ), start + 3600 );
+  inventory.hold( transaction( 2 ), start + 70 );
+  inventory.hold( transaction( 4 ), start + 3600 ); // creates none
+  BOOST_CHECK( inventory.find( transaction( 4 ) ) == nullptr );
+
+  inventory.expire( start + 5 );
+  BOOST_CHECK( inventory.find( transaction( 3 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.size(), 2u );
+  inventory.expire( start + 6 );
+  inventory.expire( start + 70 );
+  BOOST_CHECK_EQUAL( inventory.size(), 2u );
+
+  inventory.expire( start + 71 );
+  BOOST_CHECK( inventory.find( transaction( 2 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( advertiser ), 1u );
+
+  // released long after its advertisement: the advertiser is still known to have it
+  inventory.end_hold( transaction( 1 ), start + 600 );
+  inventory.expire( start + 540 );
+  BOOST_CHECK( !advertise( inventory, advertiser, transaction( 1 ), start + 600 ) );
+  BOOST_CHECK( advertise( inventory, other, transaction( 1 ), start + 600 ) );
+
+  // and the record goes a window after it was released
+  inventory.expire( start + 600 );
+  BOOST_CHECK_EQUAL( inventory.size(), 1u );
+  inventory.expire( start + 601 );
+  BOOST_CHECK_EQUAL( inventory.size(), 0u );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( advertiser ), 0u );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( other ), 0u );
+}
+
 /// A released slot is cleared from every record, so the next peer given the slot knows nothing.
 BOOST_AUTO_TEST_CASE( reused_slot_inherits_no_knowledge )
 {

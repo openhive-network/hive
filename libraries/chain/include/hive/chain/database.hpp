@@ -392,13 +392,18 @@ namespace chain {
         * while the relayed pending ahead of it (_pending_tx_relayed_size) holds no more than get_relay_limit().  A
         * transaction beyond that is less likely to make it into a block before it expires.  Transactions this node
         * holds (relay_or_hold()) do not count: only this node has them, so no producer includes them.
+        * A relayed transaction counts until it leaves pending, whether or not the peers it was advertised to fetched
+        * it: this node is not told, and one a peer did not fetch may still reach a producer through another one.
+        * Transactions brought back from popped blocks (a fork switch) count as relayed, held ones included: a block
+        * had them, so the network has them, whether this node advertised them or not.
         */
       bool is_worth_relaying( const full_transaction_type& full_transaction ) const;
       /**
         * is_worth_relaying() for @p full_transaction, just accepted into pending by a caller that relays it only when
         * told to; one not worth relaying is held: kept in pending, left out of _pending_tx_relayed_size, and released
         * (set_transaction_release_callback()) oldest first once the relayed pending falls back to get_relay_limit() as
-        * pending is reapplied.  Unless it leaves pending first (included, expired, failed or dropped by the
+        * pending is reapplied, and only once a reapply has validated it again (one the reapply postponed waits for
+        * the next one).  Unless it leaves pending first (included, expired, failed or dropped by the
         * max-mempool-size trim), then it is never released.
         */
       bool relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction );
@@ -411,9 +416,9 @@ namespace chain {
       /// Sets what release_held_transactions() hands each released transaction to, oldest first, on the writer thread;
       /// it must not block.  Without one, released transactions are only counted as relayed.  Thread safe
       void set_transaction_release_callback( transaction_release_callback release );
-      /// Releases held transactions from the front of _held_tx while the relayed pending ahead of each holds no more
-      /// than get_relay_limit(); returns how many it released
-      size_t release_held_transactions();
+      /// Releases held transactions from the first @p releasable of _held_tx while the relayed pending ahead of each
+      /// holds no more than get_relay_limit(); returns how many it released
+      size_t release_held_transactions( size_t releasable );
       void _push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction );
 
       void pop_block();
@@ -736,6 +741,13 @@ namespace chain {
       size_t                                                   _max_mempool_size = 0;
       // rc-flood-relay-percent, see relay_limit()
       uint16_t                                                 _flood_relay_percent = 100;
+      // how long reapplying pending may apply transactions before it postpones the rest, see
+      // detail::pending_transactions_restorer; none on test-net debug builds, where debugging would trip it
+#if !defined IS_TEST_NET || defined NDEBUG
+      std::optional<fc::microseconds>                          _pending_tx_execution_limit = HIVE_PENDING_TRANSACTION_EXECUTION_LIMIT;
+#else
+      std::optional<fc::microseconds>                          _pending_tx_execution_limit;
+#endif
       // alternative for transaction_index holding ids of pending and popped transactions
       std::unordered_set<transaction_id_type>                  _pending_tx_index;
       // collection of custom operation impacted accounts (related to limit of 5 per user per block);

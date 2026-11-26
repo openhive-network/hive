@@ -737,14 +737,15 @@ bool database::relay_or_hold( const std::shared_ptr<full_transaction_type>& full
   return false;
 }
 
-size_t database::release_held_transactions()
+size_t database::release_held_transactions( size_t releasable )
 {
-  if( _held_tx.empty() )
+  releasable = std::min( releasable, _held_tx.size() );
+  if( releasable == 0 )
     return 0;
   const uint64_t relay_limit = get_relay_limit();
   size_t released = 0;
   std::lock_guard<std::mutex> guard( _transaction_release_mutex );
-  for( ; !_held_tx.empty() && _pending_tx_relayed_size <= relay_limit; ++released )
+  for( ; released < releasable && _pending_tx_relayed_size <= relay_limit; ++released )
   {
     _pending_tx_relayed_size += _held_tx.front()->get_transaction_size();
     if( _transaction_release )
