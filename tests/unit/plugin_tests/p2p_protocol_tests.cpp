@@ -3588,6 +3588,100 @@ BOOST_AUTO_TEST_CASE( transactions_past_the_relay_limit_not_relayed_test )
   } );
 }
 
+/// Held: past the relay limit (rc-flood-level 0) a transfer fetched from a source peer is held, and a peer that
+/// advertises it once the node validated it is not asked for it. The node's blocks then take the relayed pending back
+/// within the limit while the transfer is still pending, so the node releases it at the pace: it is advertised to the
+/// peer that never had it, and neither back to the source nor to the peer that advertised it while it was held. The pool
+/// is filled through the API with a block and a half more than the relay limit, so the second block, not the first,
+/// brings it back within the limit; the transfer is padded at least as large as the fillers, so no block takes it ahead
+/// of them. Blocks are produced only by the case.
+BOOST_AUTO_TEST_CASE( released_transaction_not_advertised_back_to_its_advertisers_test )
+{
+  start_node( "", true, { config_line_t( { "rc-flood-level", { "0" } } ),
+                          config_line_t( { "p2p-transaction-fetch-gate-threshold", { "0" } } ) } );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto source = make_peer( "source" );
+    connect_in_sync( *source );
+    auto late = make_peer( "peer advertising the transfer while it is held" );
+    connect_in_sync( *late );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    // as in transaction_fetch_gate_test, the pool is filled again after a block that was under way when production stopped
+    stop_block_production();
+    const std::string padding( HIVE_MAX_MEMO_SIZE - 64, 'x' );
+    full_transaction_ptr transfer;
+    for( int attempt = 0; attempt < 3 && !transfer; ++attempt )
+    {
+      const uint32_t head = get_block_num();
+      const uint64_t relay_limit = get_chain_plugin().get_published_relay_limit();
+      const uint64_t block_size = get_chain_plugin().get_published_maximum_block_size();
+      const uint64_t pool = relay_limit + block_size + block_size / 2;
+      BOOST_TEST_MESSAGE( "relay limit " << relay_limit << " bytes, pool " << pool << " bytes" );
+      for( uint64_t filled = 0; filled <= pool; )
+      {
+        const full_transaction_ptr filler = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                                            padding + std::to_string( attempt ) + "/" + std::to_string( filled ),
+                                                            get_default_expiration() );
+        schedule_transaction( filler );
+        filled += filler->get_transaction_size();
+      }
+      wait_for_pool_over( pool, head );
+      if( get_block_num() == head )
+        transfer = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ),
+                                   padding + std::string( 40, 'h' ) + std::to_string( attempt ), get_default_expiration() );
+    }
+    BOOST_REQUIRE_MESSAGE( transfer, "a block came before the pool was filled, every time" );
+    const item_hash_t hash = transfer->get_legacy_transaction_message_hash();
+
+    source->provide( { transfer } );
+    source->advertise( { hash } );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      bool pending = false;
+      db->with_read_lock( [&]() { pending = db->is_known_transaction( transfer->get_transaction_id() ); } );
+      return pending;
+    }, reply_timeout ) );
+    late->provide( { transfer } );
+    late->advertise( { hash } );
+    fc::usleep( quiet_period );
+    BOOST_REQUIRE( !observer->was_advertised( hash ) );
+    BOOST_CHECK_EQUAL( times_requested( *late, hash ), 0u );
+
+    const auto included = [&]()
+    {
+      bool in_block = false;
+      db->with_read_lock( [&]() { in_block = db->is_known_transaction( transfer->get_transaction_id(), true ); } );
+      return in_block;
+    };
+    const uint32_t first = get_block_num() + 1;
+    for( uint32_t num = first; num < first + 2; ++num )
+    {
+      fc::usleep( fc::seconds( HIVE_BLOCK_INTERVAL ) );
+      schedule_block();
+      wait_for_block_num( num );
+      BOOST_REQUIRE_MESSAGE( !included(), "block " << num << " included the transfer" );
+      if( num == first )
+      {
+        fc::usleep( quiet_period );
+        BOOST_REQUIRE_MESSAGE( !observer->was_advertised( hash ), "the first block already released the transfer" );
+      }
+    }
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return observer->was_advertised( hash ); }, reply_timeout ), "the transfer was not released" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !source->was_advertised( hash ) );
+    BOOST_CHECK( !late->was_advertised( hash ) );
+    BOOST_CHECK_EQUAL( times_requested( *source, hash ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *late, hash ), 0u );
+    require_kept( *source );
+    require_kept( *late );
+  } );
+}
+
 /// With max-mempool-size 0 a quiet node still relays a burst of many blocks: a transfer fetched from a peer while
 /// pending holds all but one block of the relay limit (rc-flood-relay-percent of rc-flood-level + 1 full blocks, about
 /// 15 blocks with the defaults) is advertised to the peers in sync.  So neither the relay limit nor anything else that

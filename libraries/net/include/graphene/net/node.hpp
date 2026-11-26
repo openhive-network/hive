@@ -117,10 +117,12 @@ namespace graphene { namespace net {
 
   /**
    * Called by the client with a transaction it accepted earlier without relaying it (transaction_validated_callback),
-   * once it wants it relayed; the node then advertises it to its peers.  It may be called from any thread, also after
-   * the node closed, and does not block.
+   * once it no longer holds it: @p released once it wants it relayed, and the node then advertises it to its peers;
+   * not released once it dropped it without relaying it (it was included in a block, expired, failed or was trimmed),
+   * and the node then stops keeping its inventory record for its release.  It may be called from any thread, also
+   * after the node closed, and does not block.
    */
-  typedef std::function<void(const std::shared_ptr<full_transaction_type>& full_transaction)> transaction_release_callback;
+  typedef std::function<void(const std::shared_ptr<full_transaction_type>& full_transaction, bool released)> transaction_release_callback;
 
   /// The client's pending transaction pool: how many bytes of transactions it holds and the transaction fetch gate's threshold
   struct pending_transaction_pool_size
@@ -451,8 +453,8 @@ namespace graphene { namespace net {
           * while it is not known. Called from the p2p thread, so it must not block */
          virtual uint32_t get_maximum_transaction_size() const = 0;
 
-         /** called once the delegate is set, with the function through which the client releases the transactions it
-          * held (transaction_release_callback) */
+         /** called once the delegate is set, with the function through which the client releases or drops the
+          * transactions it held (transaction_release_callback) */
          virtual void set_transaction_release_callback(transaction_release_callback release) = 0;
 
          virtual uint32_t estimate_last_known_fork_from_git_revision_timestamp(uint32_t unix_timestamp) const = 0;
@@ -1273,13 +1275,20 @@ namespace graphene { namespace net {
     /// advertised it instead, so it no longer counts against the peer's limit of advertisements to us
     /// but we still don't advertise it back
     void mark_received(const item_hash_t& item);
-    /// Keeps the record of @p item, if there is one, from expiring until end_hold() or, at the latest, until the
-    /// window has passed since @p until (when the transaction expires, so the record of one that is never released
-    /// goes too)
-    void hold(const item_hash_t& item, fc::time_point_sec until);
+    /// Keeps the record of @p item, if there is one, from expiring until end_hold() or cancel_hold() or, at the latest,
+    /// until the window has passed since @p expiration (when the transaction expires) or since
+    /// GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC after @p now, whichever is earlier, so the record of one that is never
+    /// released goes too
+    void hold(const item_hash_t& item, fc::time_point_sec expiration, fc::time_point_sec now);
     /// Ends the hold on the record of @p item, if there is one, keeping it as if a peer had been recorded in it at
     /// @p now, so it still says who advertised it to us when its transaction is advertised
     void end_hold(const item_hash_t& item, fc::time_point_sec now);
+    /// Ends the hold on the record of @p item, if there is one, whose transaction will not be advertised: the record
+    /// expires a window after a peer was last recorded in it, as if it had never been held
+    void cancel_hold(const item_hash_t& item);
+    /// We have @p item and the peer in @p slot has it too: we don't advertise it to them, and it doesn't count against
+    /// their limit of advertisements to us.  Only an existing record is marked, and it is not made newer
+    void mark_peer_has(slot_type slot, const item_hash_t& item);
 
     /// Forgets the records nobody was recorded in since before @p oldest_to_keep
     void expire(fc::time_point_sec oldest_to_keep);
@@ -1287,6 +1296,8 @@ namespace graphene { namespace net {
     uint32_t advertised_to_us_count(slot_type slot) const;
     uint32_t advertised_to_peer_count(slot_type slot) const;
     size_t size() const { return _records.size(); }
+    /// how many records are held (hold() without end_hold() or cancel_hold() yet), expired holds included until expire()
+    size_t held_count() const { return _held_count; }
 
   private:
     struct slot_state
@@ -1308,9 +1319,11 @@ namespace graphene { namespace net {
     bool set_bit_and_record_time(const record& item_record, slot_type slot, unsigned kind, fc::time_point_sec now);
     void record_time(const record& item_record, fc::time_point_sec now);
     void reset_bit(const record& item_record, slot_type slot, unsigned kind);
+    void cancel_hold(const record& item_record);
 
     record_set_type _records;
     std::vector<slot_state> _slots;
+    size_t _held_count = 0;
   };
 
   /**

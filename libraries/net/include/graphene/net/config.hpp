@@ -666,6 +666,14 @@
 #define GRAPHENE_NET_MAX_ITEM_IDS_PER_INVENTORY_MESSAGE      GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_PER_PEER
 
 /**
+ * How long, at most, the inventory record of a transaction the client holds (transaction_inventory::hold()) outlives
+ * the inventory window, if the client neither releases it nor reports it gone from its held transactions before.
+ * Basis: reasoned (well above the hold of a transaction released at the pace behind a backlog of many blocks, and far
+ * below the hour a transaction may take to expire, which would otherwise bound the records by intake times that hour).
+ */
+#define GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC                600
+
+/**
  * The most transactions one fetch_items message may ask for: twice what we ourselves keep outstanding with a peer
  * (GRAPHENE_NET_MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER).  A peer asking for more is disconnected.
  * Basis: derived.

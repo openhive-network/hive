@@ -773,10 +773,25 @@ size_t database::release_held_transactions( size_t releasable )
     _pending_tx_relayed_size += size;
     _held_release_budget -= std::min< uint64_t >( size, _held_release_budget );
     if( _transaction_release )
-      _transaction_release( _held_tx.front() );
+      _transaction_release( _held_tx.front(), true );
     _held_tx.pop_front();
   }
   return released;
+}
+
+void database::report_unreleased_held_transactions( const std::deque<std::shared_ptr<full_transaction_type>>& previously_held )
+{
+  std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+  if( !_transaction_release )
+    return;
+  auto kept = _held_tx.begin();
+  for( const std::shared_ptr<full_transaction_type>& full_transaction : previously_held )
+  {
+    if( kept != _held_tx.end() && *kept == full_transaction )
+      ++kept;
+    else
+      _transaction_release( full_transaction, false );
+  }
 }
 
 void database::set_transaction_release_callback( transaction_release_callback release )
@@ -945,6 +960,12 @@ void database::clear_pending()
     _pending_tx.clear();
     _pending_tx_size = 0;
     _pending_tx_relayed_size = 0;
+    {
+      std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+      if( _transaction_release )
+        for( const std::shared_ptr<full_transaction_type>& full_transaction : _held_tx )
+          _transaction_release( full_transaction, false );
+    }
     _held_tx.clear();
     _pending_tx_session.reset();
     _pending_tx_index.clear();
