@@ -266,16 +266,36 @@
 // limit.  What is queued with it, while it waits or is written, is held to the limit without it, and a second such
 // message while it is queued or written closes the connection.  Every queued message counts
 // GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its body, so a message with an empty body is not free and the queue
-// holds at most GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES messages.  So
-// a peer holds at most the limit plus that one message; a transaction is written from its shared serialization, and the socket write
-// stages any batch through one GRAPHENE_NET_CONNECTION_BUFFER_SIZE buffer rather than a private copy of it.  A queued block counts only the few bytes of its placeholder
-// (peer_connection::virtual_queued_block_message): it is looked up and built only when it nears the front of the queue
-// (GRAPHENE_NET_BLOCK_MESSAGES_PREPARED_AHEAD), so blocks never use the queue's bytes, and need no share of them.  What
-// does count is transaction traffic and the other messages built when queued (sync item id inventories, address
-// lists, requests).  Transaction traffic is kept to GRAPHENE_NET_TRANSACTION_BUDGET_BYTES of the queue: what goes past
-// it waits outside the queue and is queued as the queue drains, a reply larger than the budget once the place outside
-// the limit is free; inventory waits while any reply does.  The other half is headroom for the other messages, for the one transaction a reply or inventory may queue
-// past the budget, and for an older peer that queues its whole reply at once.
+// holds at most GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES / GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES messages.
+// A queued block counts only the few bytes of its placeholder (peer_connection::virtual_queued_block_message): it is
+// looked up and built only when it nears the front of the queue (GRAPHENE_NET_BLOCK_MESSAGES_PREPARED_AHEAD), so blocks
+// never use the queue's bytes, and need no share of them.  What does count is transaction traffic and the other
+// messages built when queued (sync item id inventories, address lists, requests).  Transaction traffic is kept to
+// GRAPHENE_NET_TRANSACTION_BUDGET_BYTES of the queue: what goes past it waits outside the queue and is queued as the
+// queue drains, a reply larger than the budget once the place outside the limit is free; inventory waits while any
+// reply does, except fast-confirms', which may take GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES.  The
+// other half is headroom for the other messages, for fast-confirm inventory past the budget, for the one transaction a
+// reply or inventory may queue past the budget, and for an older peer that queues its whole reply at once.
+//
+// What one connection holds toward a peer that reads slowly or not at all, beside its read side:
+//  - counted against GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES: the queued messages, each its body (a transaction
+//    reply its serialized size, though shared) and GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES;
+//  - the one message outside that limit, up to HIVE_MAX_BLOCK_SIZE - 256 for a transaction (its shared serialization);
+//  - the batch being written: messages up to GRAPHENE_NET_MAXIMUM_BATCHED_SEND_BYTES and the one that crosses it.  A
+//    transaction is written from its shared serialization, the others from a message built when queued, or at send time
+//    for a block (a copy of its, possibly compressed, serialization);
+//  - the socket's one GRAPHENE_NET_CONNECTION_BUFFER_SIZE write buffer, which stages every batch rather than a private
+//    copy of it;
+//  - transaction ids waiting to be advertised: at most GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER, 20
+//    bytes each;
+//  - requested transactions waiting for the queue: at most GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER of
+//    serialized transactions and GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER shared pointers.  They are shared
+//    with the transaction cache, but keep their transactions alive after the cache evicts them;
+//  - the blocks looked up ahead (GRAPHENE_NET_BLOCK_MESSAGES_PREPARED_AHEAD), each up to HIVE_MAX_BLOCK_SIZE, shared
+//    with the block cache, but kept alive, with the compressed form made for the peer, until written.
+// The queued messages other than transactions, the messages built for the batch, the buffer and the waiting ids are the
+// connection's own memory; the transactions (queued, outside the limit or waiting) and the blocks looked up ahead are
+// shared memory that a slow reader keeps alive.
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Basis: reasoned (inherited from graphene).
@@ -307,10 +327,20 @@
  * GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES, holds at most this many bytes with them; one larger than this takes
  * that place outside the limit once it is free (a transaction may be as large as the voted maximum_block_size - 256
  * bytes, up to HIVE_MAX_BLOCK_SIZE - 256).  The rest of the reply waits outside the queue and is queued, in order, as the queue
- * drains, and transaction inventory isn't queued while any of it waits.
+ * drains, and transaction inventory other than fast-confirms' isn't queued while any of it waits.
  * Basis: derived (GRAPHENE_NET_TRANSACTION_BUDGET_BYTES).
  */
 #define GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES  GRAPHENE_NET_TRANSACTION_BUDGET_BYTES
+/**
+ * A fast-confirm's inventory we advertise to a peer (peer_connection::send_fast_confirm_inventory()) is queued, ahead of
+ * the queued transaction traffic, only while the peer's send queue, not counting its one message outside
+ * GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES, holds at most this many bytes with it; otherwise it waits as other
+ * inventory does.  It is queued while replies wait too, which the rest of the inventory is not, as a fast-confirm
+ * that waits for them may no longer help its block: so it gets the room the replies may fill, and 16 KiB more, enough
+ * for about a hundred inventories of one id while the witnesses broadcast seven fast-confirms a second.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES (GRAPHENE_NET_TRANSACTION_BUDGET_BYTES + 16 * 1024)
 /**
  * A transaction inventory we advertise to a peer is queued only if the peer's send queue holds at most this many
  * bytes with it; otherwise its ids wait outside the queue and are queued, newest first, as the queue drains (see

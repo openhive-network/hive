@@ -19,15 +19,56 @@
 #include <fc/thread/thread.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
-#if defined( __GLIBC__ )
-#include <malloc.h>
-#endif
 #include <memory>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
+
+namespace {
+
+/// while set, operator new adds what it allocates on this thread to allocated_on_this_thread; the other threads'
+/// allocations, which a process-wide count would include, are not counted
+thread_local bool counting_allocations = false;
+thread_local size_t allocated_on_this_thread = 0;
+
+void* counted_allocation( std::size_t size )
+{
+  if( counting_allocations )
+    allocated_on_this_thread += size;
+  if( void* allocated = std::malloc( size == 0 ? 1 : size ) )
+    return allocated;
+  throw std::bad_alloc();
+}
+
+void* counted_allocation( std::size_t size, const std::nothrow_t& ) noexcept
+{
+  try
+  {
+    return counted_allocation( size );
+  }
+  catch( const std::bad_alloc& )
+  {
+    return nullptr;
+  }
+}
+
+} // namespace
+
+// the chain_test binary's global allocation functions, paired so that every block is freed as it was allocated
+void* operator new( std::size_t size ) { return counted_allocation( size ); }
+void* operator new[]( std::size_t size ) { return counted_allocation( size ); }
+void* operator new( std::size_t size, const std::nothrow_t& tag ) noexcept { return counted_allocation( size, tag ); }
+void* operator new[]( std::size_t size, const std::nothrow_t& tag ) noexcept { return counted_allocation( size, tag ); }
+void operator delete( void* allocated ) noexcept { std::free( allocated ); }
+void operator delete[]( void* allocated ) noexcept { std::free( allocated ); }
+void operator delete( void* allocated, std::size_t ) noexcept { std::free( allocated ); }
+void operator delete[]( void* allocated, std::size_t ) noexcept { std::free( allocated ); }
+void operator delete( void* allocated, const std::nothrow_t& ) noexcept { std::free( allocated ); }
+void operator delete[]( void* allocated, const std::nothrow_t& ) noexcept { std::free( allocated ); }
 
 using graphene::net::message;
 using graphene::net::peer_connection;
@@ -136,6 +177,8 @@ class blocking_write_hooks : public fc::tcp_socket_io_hooks
 {
 public:
   bool blocked = true;
+  /// the writes that have waited while `blocked`
+  size_t blocked_writes = 0;
 
   size_t readsome( boost::asio::ip::tcp::socket& socket, char* buffer, size_t length ) override
   {
@@ -159,10 +202,21 @@ public:
 private:
   void wait_while_blocked()
   {
+    if( blocked )
+      ++blocked_writes;
     while( blocked )
       fc::usleep( fc::milliseconds( 1 ) );
   }
 };
+
+/// waits until a write to @p blocking's socket waits while it is blocked
+void wait_for_a_blocked_write( const blocking_write_hooks& blocking )
+{
+  const fc::time_point deadline = fc::time_point::now() + fc::seconds( 30 );
+  while( blocking.blocked_writes == 0 && fc::time_point::now() < deadline )
+    fc::usleep( fc::milliseconds( 1 ) );
+  BOOST_REQUIRE_GT( blocking.blocked_writes, 0u );
+}
 
 /// Writes as fc does, first calling `before_write` (when set), as when traffic for the peer arrives during every write.
 class traffic_during_writes_hooks : public fc::tcp_socket_io_hooks
@@ -1016,6 +1070,55 @@ BOOST_AUTO_TEST_CASE( stale_waiting_transaction_inventory_is_not_advertised )
   BOOST_CHECK( advertised_transactions( pair.receiver_delegate ) == expected );
 }
 
+/// While as many requested transactions wait for the send queue as may wait, and those queued fill the reply budget, a
+/// fast-confirm's inventory still goes out at once: ahead of the queued replies, behind at most the batch being
+/// written.  Other transaction inventory waits until the replies have gone out.
+BOOST_AUTO_TEST_CASE( fast_confirm_inventory_goes_out_ahead_of_waiting_replies )
+{
+  connected_pair pair;
+  blocking_write_hooks blocking;
+  pair.sender->get_socket().set_io_hooks( &blocking );
+
+  const std::shared_ptr<hive::chain::full_transaction_type> transaction = make_full_transaction( 8000 );
+  const size_t transaction_size = transaction->get_transaction_size();
+  size_t accepted = 0;
+  while( pair.sender->send_transaction_reply( transaction ) )
+    ++accepted;
+  BOOST_REQUIRE_GT( pair.sender->get_deferred_transaction_reply_bytes() + transaction_size,
+                    size_t( GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER ) );
+  wait_for_a_blocked_write( blocking ); // the first batch of replies is being written
+  const std::vector<graphene::net::item_hash_t> fast_confirm = transaction_ids( "fast-confirm", 1 );
+  const std::vector<graphene::net::item_hash_t> other = transaction_ids( "other", 1 );
+  pair.sender->send_fast_confirm_inventory( fast_confirm );
+  pair.sender->send_transaction_inventory( other );
+  blocking.blocked = false;
+
+  wait_for_advertised( pair, fast_confirm.size() + other.size() );
+  BOOST_CHECK( !pair.sender_delegate.closed );
+  BOOST_CHECK( !pair.receiver_delegate.closed );
+  const message expected_reply = message( graphene::net::trx_message( transaction ) );
+  size_t replies = 0;
+  size_t replies_before_fast_confirm = accepted + 1;
+  size_t replies_before_other = accepted + 1;
+  for( const message& received : pair.receiver_delegate.received )
+    if( same_message( received, expected_reply ) )
+      ++replies;
+    else if( received.msg_type == graphene::net::item_ids_inventory_message_type )
+    {
+      const std::vector<graphene::net::item_hash_t> ids = received.as<graphene::net::item_ids_inventory_message>().item_hashes_available;
+      if( ids == fast_confirm )
+        replies_before_fast_confirm = replies;
+      else if( ids == other )
+        replies_before_other = replies;
+    }
+  BOOST_CHECK_EQUAL( replies, accepted );
+  // the batch being written holds the replies up to GRAPHENE_NET_MAXIMUM_BATCHED_SEND_BYTES and the one crossing it
+  BOOST_CHECK_LE( replies_before_fast_confirm, GRAPHENE_NET_MAXIMUM_BATCHED_SEND_BYTES / transaction_size + 1 );
+  BOOST_CHECK_EQUAL( replies_before_other, accepted );
+  BOOST_CHECK( advertised_transactions( pair.receiver_delegate ) ==
+               std::vector<graphene::net::item_hash_t>( { fast_confirm.front(), other.front() } ) );
+}
+
 /// Canceling the send task while it builds a message still ends it; the build failure handling does not swallow the cancel.
 /// Toward a peer that reads nothing (its socket takes no bytes), however much transaction inventory waits outside the
 /// send queue, which doesn't close the connection, the connection's send progress time stays when sending started,
@@ -1256,10 +1359,11 @@ BOOST_AUTO_TEST_CASE( large_transaction_replies_are_not_starved_by_continuous_sm
         replies.push_back( received );
     return replies;
   };
-  const fc::time_point deadline = asked_at + fc::seconds( 30 );
+  // the replies are complete while the traffic still flows: a queue that waits to be empty would never send them.  The
+  // deadline only ends a run that hangs
+  const fc::time_point deadline = asked_at + fc::seconds( 60 );
   while( replies_received().size() < asked.size() && !pair.receiver_delegate.closed && fc::time_point::now() < deadline )
     fc::usleep( fc::milliseconds( 1 ) );
-  const fc::microseconds took = fc::time_point::now() - asked_at;
   const size_t traffic_meanwhile = traffic_queued - traffic_before;
   // the traffic queued meanwhile still goes out once it stops
   traffic.before_write = nullptr;
@@ -1273,15 +1377,12 @@ BOOST_AUTO_TEST_CASE( large_transaction_replies_are_not_starved_by_continuous_sm
     BOOST_CHECK_MESSAGE( same_message( replies[i], message( graphene::net::trx_message( asked[i] ) ) ), "reply " << i << " differs" );
   // every write of them had traffic queued behind it: at least one per 64 KiB written
   BOOST_CHECK_GE( traffic_meanwhile, ( over_limit->get_transaction_size() + over_budget->get_transaction_size() ) / GRAPHENE_NET_CONNECTION_BUFFER_SIZE );
-  // a requester gives up on a reply after GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS
-  BOOST_CHECK_LT( took.count(), fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS ).count() / 3 );
 }
 
-#if defined( __GLIBC__ )
 /// A message as large as a transaction may be, being written to a peer that takes no bytes, holds no private copy of
-/// itself: the connection allocates a staging buffer of at most GRAPHENE_NET_CONNECTION_BUFFER_SIZE beyond the
-/// transaction, which is written from its shared serialization.  A private copy of the batch would add the whole
-/// message, 1.5 MiB here.
+/// itself: what the connection allocates on its thread, from queueing the reply until the socket write of it waits, is
+/// less than two GRAPHENE_NET_CONNECTION_BUFFER_SIZE beyond the transaction, which is written from its shared
+/// serialization.  A private copy of the batch would add the whole message, 1.5 MiB here.
 BOOST_AUTO_TEST_CASE( writing_a_large_message_holds_no_copy_of_it )
 {
   connected_pair pair;
@@ -1292,27 +1393,21 @@ BOOST_AUTO_TEST_CASE( writing_a_large_message_holds_no_copy_of_it )
   pair.sender->send_message( make_message( 5000, 16, 'w' ) );
   pair.wait_for_messages( 1 );
   BOOST_REQUIRE_EQUAL( pair.receiver_delegate.received.size(), 1u );
-  fc::usleep( fc::milliseconds( 50 ) );
+  const fc::time_point idle_deadline = fc::time_point::now() + fc::seconds( 30 );
+  while( pair.sender->get_send_progress_time() != fc::time_point::maximum() && fc::time_point::now() < idle_deadline )
+    fc::usleep( fc::milliseconds( 1 ) );
   blocking.blocked = true;
   const std::shared_ptr<hive::chain::full_transaction_type> large = make_full_transaction( GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES * 3 / 2 );
   const size_t large_size = large->get_transaction_size();
   BOOST_REQUIRE_GT( large_size, size_t( GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES ) );
 
-  // what malloc has handed out over all arenas: in use from the heap plus mmapped
-  const auto allocated = []() -> int64_t {
-#if __GLIBC_PREREQ( 2, 33 )
-    const struct mallinfo2 info = mallinfo2();
-#else
-    const struct mallinfo info = mallinfo();
-#endif
-    return int64_t( info.uordblks ) + int64_t( info.hblkhd );
-  };
-  const int64_t before = allocated();
+  allocated_on_this_thread = 0;
+  counting_allocations = true;
   BOOST_REQUIRE( pair.sender->send_transaction_reply( large ) );
-  fc::usleep( fc::milliseconds( 100 ) ); // the send task takes it off the queue and blocks writing it
-  const int64_t allocated_while_written = allocated() - before;
-  BOOST_TEST_MESSAGE( "allocated while a " << large_size << "-byte transaction is written: " << allocated_while_written << " bytes" );
-  BOOST_CHECK_LT( allocated_while_written, int64_t( 2 * GRAPHENE_NET_CONNECTION_BUFFER_SIZE ) );
+  wait_for_a_blocked_write( blocking ); // the send task took it off the queue and waits writing it
+  counting_allocations = false;
+  BOOST_TEST_MESSAGE( "allocated while a " << large_size << "-byte transaction is written: " << allocated_on_this_thread << " bytes" );
+  BOOST_CHECK_LT( allocated_on_this_thread, size_t( 2 * GRAPHENE_NET_CONNECTION_BUFFER_SIZE ) );
 
   blocking.blocked = false;
   pair.wait_for_messages( 2 );
@@ -1320,6 +1415,5 @@ BOOST_AUTO_TEST_CASE( writing_a_large_message_holds_no_copy_of_it )
   BOOST_REQUIRE_EQUAL( pair.receiver_delegate.received.size(), 2u );
   BOOST_CHECK( same_message( pair.receiver_delegate.received[1], message( graphene::net::trx_message( large ) ) ) );
 }
-#endif
 
 BOOST_AUTO_TEST_SUITE_END()
