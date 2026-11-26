@@ -61,10 +61,16 @@ parentheses are with the gate on.
 |---|---|---|---|---|
 | 64 KiB blocks (c48) | hub | 12-19 % (9 %) | about 3 GB (1.2 GB) | fast confirms delivered: 100 % either way |
 | 2 MiB blocks behind a relay (ch24) | relay | 264-297 % (67-78 %) | 6.4-6.6 GB (3.4-3.5 GB) | 2.6-2.9 million transactions dropped from its pool |
-| 2 MiB blocks, the flooded hub is the producer (c48) | hub | 122-130 % (103-106 %) | - | fast confirms delivered best with the gate off (98-100 %) |
+| 2 MiB blocks, the flooded hub is the producer (c48) | hub | 122-130 % (103-106 %) | - | fast confirms delivered with the gate off: 98-100 % |
 
 A node that may be flooded and is short of CPU or memory, such as a relay with large blocks, can turn the gate on. A
 producer that is flooded directly delivers its fast confirms best with the gate off.
+
+In the first blocks of a flood, a flooded producer's fast confirms can reach its peers up to about 27 seconds late,
+then on time again. Builds before this release show the same delay.
+
+A node that relays transactions it held back during a flood releases them as fast as blocks include what it relayed.
+Pacing that release more slowly was deferred to after 1.28.10.
 
 ## node_config.json keeps only what the operator set
 
@@ -78,3 +84,9 @@ defaults. The other values are kept as the operator's. At start the node rewrite
 
 `hived` now logs a warning for each key of `p2p-parameters` it does not know, such as the removed
 `idle_peer_disconnect_timeout`, and goes on without it.
+
+## Going back to 1.28.8 or 1.28.9-rc2
+
+A `node_config.json` rewritten in the new form may hold no `listen_endpoint`. A released node that reads such a
+file listens on port 0, so peers cannot dial it. Before starting a released build on the same data directory, remove
+`node_config.json` (the node then makes a new key) or set `p2p-endpoint`.

@@ -209,19 +209,13 @@ limit doesn't depend on `max-mempool-size`, so a node with `max-mempool-size` 0 
 The client holds the transactions it said not to relay (`database::relay_or_hold()`): they stay in its pending but
 don't count towards the relayed pending, since only this node has them and no producer can include them. Each time a
 block makes it reapply pending, it releases held transactions, oldest first, while the relayed pending is within the
-relay limit and up to the release pace (`database::held_release_pace()`): `held_transaction_release_pace_percent`
-(50) % of `maximum_block_size` for each new head block, one transaction past it at most, and never none while one
-may be released. It hands each to the node (`transaction_release_callback`), which advertises them
-(`handoff.released`) and refreshes them in its message cache so peers can still fetch them. The node caches a
+relay limit, handing each to the node (`transaction_release_callback`), which advertises them (`handoff.released`)
+and refreshes them in its message cache so peers can still fetch them. The node caches a
 transaction it holds too, so it doesn't fetch it again, but as not advertised: at its byte bound
 (`GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES`) the cache drops those before any it advertised, so the held flood
 doesn't push out the transactions (and fast-confirms) its peers were told of and still have to fetch. A flooded node so
-advertises to its peers at most half a block of its backlog for each block, rather than about a block, which is what
-refilling the relayed pending to the relay limit as blocks drain it would cost; a producer that gets transactions only
-from it still gets blocks filled to half, and once the inflow stops a backlog of B bytes drains in
-2 B / `maximum_block_size` blocks (with the defaults, a held `max-mempool-size` of 100M in 100 blocks of 2 MiB, or
-3,200 of 64 KiB, less what expires or is included first). The node never stops relaying because of transactions only
-it has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
+forwards its backlog about as fast as blocks include what it relayed, and never stops relaying because of transactions
+only it has. Held transactions that leave pending first (included, expired, failed, or dropped by the `max-mempool-size` trim
 of the reapply) are never released, and neither is one the reapply postponed (out of sync, or past the pending
 execution limit) until a later reapply validates it. While a transaction is held, the node keeps its inventory record
 past the inventory window (`transaction_inventory::hold()`), so on release it is not advertised back to the peers that
@@ -706,6 +700,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES` | `1` | min | advertised-to-us inventory window | inherited/reasoned |
 | `GRAPHENE_NET_MAX_TRX_PER_SECOND` | `1000` | tx/s | assumed network rate | reasoned: inherited from graphene |
 | `GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_PER_PEER` | `(MAX_INVENTORY_SIZE_IN_MINUTES * MAX_TRX_PER_SECOND * 60)` | ids | inventory a peer may advertise per window | derived: the window times GRAPHENE_NET_MAX_TRX_PER_SECOND |
+| `GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC` | `600` | s | how long the inventory record of a held transaction outlives the inventory window at most | reasoned |
 | `GRAPHENE_NET_MAX_ITEM_IDS_PER_INVENTORY_MESSAGE` | `MAX_TRANSACTION_INVENTORY_PER_PEER` | ids | largest inventory message accepted | derived: the window times GRAPHENE_NET_MAX_TRX_PER_SECOND |
 | `GRAPHENE_NET_MAX_TRANSACTIONS_PER_FETCH_REQUEST` | `(2 * MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER)` | transactions | largest request accepted | derived |
 | `GRAPHENE_NET_INVENTORY_LIMIT_REPORT_INTERVAL_SEC` | `10` | s | log rate | n/a |

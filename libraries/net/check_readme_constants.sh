@@ -2,6 +2,7 @@
 # Lists each define of include/graphene/net/config.hpp that has no row in README.md's tables, and each row that names
 # no such define; exits 1 when there is any.
 set -euo pipefail
+export LC_ALL=C
 cd "$(dirname "$0")"
 
 defines="$(grep -oE '^[[:space:]]*#[[:space:]]*define[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' include/graphene/net/config.hpp |
