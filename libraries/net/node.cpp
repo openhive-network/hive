@@ -7590,10 +7590,11 @@ namespace graphene { namespace net {
       if (!completion.relay)
       {
         // the client keeps it but it is not to spread any further: cached, so no other advertiser is asked for it
-        // again, but not added to the inventory we advertise.  Its record is held, so that when the client releases
-        // it, however much later, it still says who advertised it to us; until then, or until the client reports it
-        // dropped (advertise_released_transactions())
-        _transaction_message_cache.cache_message(completion.full_transaction, propagation_data);
+        // again, but not added to the inventory we advertise, and dropped before the transactions we advertised when
+        // the cache is at its byte bound, so a flood held here doesn't keep peers from fetching those.  Its record is
+        // held, so that when the client releases it, however much later, it still says who advertised it to us; until
+        // then, or until the client reports it dropped (advertise_released_transactions())
+        _transaction_message_cache.cache_unadvertised_message(completion.full_transaction, propagation_data);
         _transaction_inventory.hold(completion.message_hash, completion.full_transaction->get_runtime_expiration(), fc::time_point::now());
         _statistics.record_not_relayed();
         return;
@@ -9616,7 +9617,8 @@ namespace graphene { namespace net {
 
     // queue the transactions the client held when they were validated (apply_transaction_completion()) and has released
     // since for advertisement, as broadcast() does.  They were cached then, so peers that advertised them are not asked
-    // for them again; the cache is refreshed so it still has them when peers ask us for them.  Their inventory records
+    // for them again (unless the byte bound dropped them meanwhile, as it drops the unadvertised first); the cache is
+    // refreshed, and counts them as advertised, so it still has them when peers ask us for them.  Their inventory records
     // were held since then, and are kept a window from now, so they are not advertised back to those peers.  The holds
     // of the ones the client dropped instead end without keeping their records any longer
     void node_impl::advertise_released_transactions()

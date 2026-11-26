@@ -10,6 +10,7 @@
 #include <fc/exception/exception.hpp>
 
 #include <boost/multi_index_container.hpp>
+#include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
@@ -29,7 +30,9 @@ namespace graphene { namespace net {
   //
   // An item expires cache_duration_in_blocks applied blocks after it was cached, or, in a cache
   // given a lifetime, that long after it was cached however many blocks pass.  A cache given a
-  // byte bound drops its oldest items first to stay within it.
+  // byte bound drops its oldest items first to stay within it, those cached as not advertised
+  // (cache_unadvertised_message()) before any advertised one: peers ask for the items we advertised,
+  // so items kept only to recognize them when advertised to us don't push those out.
   //
   // Lookups by message hash run on the p2p thread once per peer per relayed item, so that index
   // is hashed.  The contents-hash index stays ordered: it is off that path, and among items sharing
@@ -44,6 +47,7 @@ namespace graphene { namespace net {
     struct message_contents_hash_index{};
     struct block_clock_index{};
     struct time_index{};
+    struct byte_bound_index{};
 
     struct message_info
     {
@@ -52,6 +56,8 @@ namespace graphene { namespace net {
       fc::time_point time_when_received;
       /// what the item counts against the byte bound; 0 in a cache without one
       size_t bytes;
+      /// false while it is cached by cache_unadvertised_message() only
+      bool advertised;
 
       // for network performance stats
       message_propagation_data propagation_data;
@@ -60,11 +66,13 @@ namespace graphene { namespace net {
                    uint32_t block_clock_when_received,
                    fc::time_point time_when_received,
                    size_t bytes,
+                   bool advertised,
                    const message_propagation_data& propagation_data) :
         item(item),
         block_clock_when_received(block_clock_when_received),
         time_when_received(time_when_received),
         bytes(bytes),
+        advertised(advertised),
         propagation_data(propagation_data)
       {}
     };
@@ -116,7 +124,11 @@ namespace graphene { namespace net {
          boost::multi_index::ordered_non_unique<boost::multi_index::tag<block_clock_index>,
                                                 boost::multi_index::member<message_info, uint32_t, &message_info::block_clock_when_received>>,
          boost::multi_index::ordered_non_unique<boost::multi_index::tag<time_index>,
-                                                boost::multi_index::member<message_info, fc::time_point, &message_info::time_when_received>>>> message_cache_container;
+                                                boost::multi_index::member<message_info, fc::time_point, &message_info::time_when_received>>,
+         boost::multi_index::ordered_non_unique<boost::multi_index::tag<byte_bound_index>,
+                                                boost::multi_index::composite_key<message_info,
+                                                  boost::multi_index::member<message_info, bool, &message_info::advertised>,
+                                                  boost::multi_index::member<message_info, fc::time_point, &message_info::time_when_received>>>>> message_cache_container;
 
     message_cache_container _message_cache;
     uint32_t block_clock = 0;
@@ -132,11 +144,13 @@ namespace graphene { namespace net {
     }
     void expire(fc::time_point now);
     void keep_within_byte_bound();
+    void insert(const smart_ptr_type& item, const message_propagation_data& propagation_data, fc::time_point now, bool advertised);
 
   public:
     /// Sizes the message hash index for @p expected_size items up front, so it does not rehash while the cache fills.
     /// With a nonzero @p lifetime, items expire that long after they were cached instead of by the block clock; with a
-    /// nonzero @p max_bytes, the oldest items are dropped while the items held are larger than that in all.
+    /// nonzero @p max_bytes, the oldest items are dropped while the items held are larger than that in all, the ones
+    /// not advertised first.
     explicit blockchain_tied_message_cache(size_t expected_size = 0, fc::microseconds lifetime = fc::microseconds(),
                                            size_t max_bytes = 0) :
       _lifetime(lifetime),
@@ -147,9 +161,15 @@ namespace graphene { namespace net {
 
     /// a block was applied: it extended our chain or made us switch to its fork
     void block_accepted(fc::time_point now = fc::time_point::now());
+    /// caches @p item as advertised; one already cached keeps its propagation data and its age, and counts as advertised
     void cache_message(const smart_ptr_type& item, const message_propagation_data& propagation_data,
                        fc::time_point now = fc::time_point::now());
-    /// caches @p item as if received @p now, so it stays for another cache duration; one already cached keeps its propagation data
+    /// caches @p item, which is not advertised: the byte bound drops it before any advertised item.  One already cached
+    /// is left as it is
+    void cache_unadvertised_message(const smart_ptr_type& item, const message_propagation_data& propagation_data,
+                                    fc::time_point now = fc::time_point::now());
+    /// caches @p item as advertised and as if received @p now, so it stays for another cache duration; one already cached
+    /// keeps its propagation data
     void refresh_message(const smart_ptr_type& item, const message_propagation_data& propagation_data,
                          fc::time_point now = fc::time_point::now());
     smart_ptr_type get_item(const message_hash_type& message_hash) const;
@@ -176,7 +196,7 @@ namespace graphene { namespace net {
   template <typename smart_ptr_type>
   void blockchain_tied_message_cache<smart_ptr_type>::keep_within_byte_bound()
   {
-    auto& idx = _message_cache.template get<time_index>();
+    auto& idx = _message_cache.template get<byte_bound_index>();
     while (_bytes > _max_bytes && !idx.empty())
       erase_item(idx, idx.begin());
   }
@@ -197,16 +217,34 @@ namespace graphene { namespace net {
   }
 
   template <typename smart_ptr_type>
-  void blockchain_tied_message_cache<smart_ptr_type>::cache_message(const smart_ptr_type& item, const message_propagation_data& propagation_data,
-                                                                    fc::time_point now)
+  void blockchain_tied_message_cache<smart_ptr_type>::insert(const smart_ptr_type& item, const message_propagation_data& propagation_data,
+                                                             fc::time_point now, bool advertised)
   {
     expire(now);
     const size_t bytes = _max_bytes != 0 ? get_item_size(item) : 0;
-    if (_message_cache.insert(message_info(item, block_clock, now, bytes, propagation_data)).second)
+    const auto [iter, inserted] = _message_cache.insert(message_info(item, block_clock, now, bytes, advertised, propagation_data));
+    if (inserted)
     {
       _bytes += bytes;
       keep_within_byte_bound();
     }
+    else if (advertised && !iter->advertised)
+      _message_cache.modify(iter, [](message_info& info) { info.advertised = true; });
+  }
+
+  template <typename smart_ptr_type>
+  void blockchain_tied_message_cache<smart_ptr_type>::cache_message(const smart_ptr_type& item, const message_propagation_data& propagation_data,
+                                                                    fc::time_point now)
+  {
+    insert(item, propagation_data, now, true);
+  }
+
+  template <typename smart_ptr_type>
+  void blockchain_tied_message_cache<smart_ptr_type>::cache_unadvertised_message(const smart_ptr_type& item,
+                                                                                 const message_propagation_data& propagation_data,
+                                                                                 fc::time_point now)
+  {
+    insert(item, propagation_data, now, false);
   }
 
   template <typename smart_ptr_type>
@@ -216,7 +254,7 @@ namespace graphene { namespace net {
     expire(now);
     auto& idx = _message_cache.template get<message_hash_index>();
     if (const auto iter = idx.find(get_message_hash().get_message_hash_from_item(item)); iter != idx.end())
-      idx.modify(iter, [this, now](message_info& info) { info.block_clock_when_received = block_clock; info.time_when_received = now; });
+      idx.modify(iter, [this, now](message_info& info) { info.block_clock_when_received = block_clock; info.time_when_received = now; info.advertised = true; });
     else
       cache_message(item, propagation_data, now);
   }

@@ -81,8 +81,10 @@ typedef fc::static_variant<
 struct write_context
 {
   write_request_ptr             req_ptr;
-  // set for a fast-confirm queued in its own lane: the sender it counts against there
+  // set for a fast-confirm of the shape the node takes: the sender it counts against, in its own lane or, past the
+  // sender's room there, in the ordinary queue
   std::optional< std::string >  fast_confirm_sender;
+  bool                          fast_confirm_in_lane = false;
 };
 
 namespace detail {
@@ -248,7 +250,7 @@ class chain_plugin_impl
 
     std::shared_ptr< std::thread >   write_processor_thread;
 
-    // the queues, `queued_fast_confirms` and `running` are guarded by the queue_mutex
+    // the queues, `queued_fast_confirms`, `overflowed_fast_confirms` and `running` are guarded by the queue_mutex
     std::mutex                       queue_mutex;
     std::condition_variable          queue_condition_variable;
 
@@ -260,6 +262,10 @@ class chain_plugin_impl
     t_write_queue                    write_queue;
     // how many fast-confirms each sender has in fast_confirm_write_queue
     std::map< std::string, uint32_t > queued_fast_confirms;
+    // how many fast-confirms each sender has in write_queue, past its room in the lane.  While it has any, its later ones
+    // follow them there rather than taking the lane again as it drains: a sender's approvals are applied in the order they
+    // came, as one applied ahead of older ones makes their blocks irreversible, and those are then ignored
+    std::map< std::string, uint32_t > overflowed_fast_confirms;
     // A sender's fast-confirms past this many take write_queue, so that the lane holds a bounded number per sender and
     // one sender's do not delay another's.  A peer relays one approval per witness and block, and the lane is served
     // before any other transaction, so its approvals drain as fast as they come; this admits two blocks' worth from
@@ -280,19 +286,31 @@ class chain_plugin_impl
     }
 
     /// queues @p ctx, a request for @p tx_ctrl, in fast_confirm_write_queue if it is a fast-confirm of the shape the
-    /// node takes and its sender has room there, in write_queue otherwise
+    /// node takes, its sender has room there and none of its sender's fast-confirms waits in write_queue, in write_queue
+    /// otherwise
     void add_to_transaction_write_queue( const t_write_context_ptr& ctx, const transaction_flow_control& tx_ctrl )
     {
       const std::shared_ptr< full_transaction_type >& full_transaction = tx_ctrl.get_full_transaction();
       const bool fast_confirm = db.is_fast_confirm_transaction( full_transaction ) &&
                                 hive::chain::has_acceptable_fast_confirm_shape( *full_transaction );
       std::lock_guard<std::mutex> lock( queue_mutex );
-      uint32_t* queued = fast_confirm ? &queued_fast_confirms[ tx_ctrl.get_sender() ] : nullptr;
-      if( queued != nullptr && *queued < max_queued_fast_confirms_per_sender )
+      if( fast_confirm )
       {
-        ++*queued;
-        ctx->fast_confirm_sender = tx_ctrl.get_sender();
-        fast_confirm_write_queue.push( ctx );
+        const std::string& sender = tx_ctrl.get_sender();
+        ctx->fast_confirm_sender = sender;
+        const auto queued = queued_fast_confirms.find( sender );
+        ctx->fast_confirm_in_lane = overflowed_fast_confirms.find( sender ) == overflowed_fast_confirms.end() &&
+                                    ( queued == queued_fast_confirms.end() || queued->second < max_queued_fast_confirms_per_sender );
+        if( ctx->fast_confirm_in_lane )
+        {
+          ++queued_fast_confirms[ sender ];
+          fast_confirm_write_queue.push( ctx );
+        }
+        else
+        {
+          ++overflowed_fast_confirms[ sender ];
+          write_queue.push( ctx );
+        }
       }
       else
         write_queue.push( ctx );
@@ -321,9 +339,10 @@ class chain_plugin_impl
       queue.pop();
       if( cxt->fast_confirm_sender )
       {
-        auto queued = queued_fast_confirms.find( *cxt->fast_confirm_sender );
+        std::map< std::string, uint32_t >& counts = cxt->fast_confirm_in_lane ? queued_fast_confirms : overflowed_fast_confirms;
+        auto queued = counts.find( *cxt->fast_confirm_sender );
         if( --queued->second == 0 )
-          queued_fast_confirms.erase( queued );
+          counts.erase( queued );
       }
       return cxt;
     }

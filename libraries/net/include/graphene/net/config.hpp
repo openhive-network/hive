@@ -1075,7 +1075,9 @@
  * blocks pass: a transaction we advertised stays servable for longer than a peer keeps our advertisement as a fetch
  * candidate (GRAPHENE_NET_MAX_INVENTORY_SIZE_IN_MINUTES), with room for the advertisement's own delay in our inventory
  * loop and the peer's request timeout.  It holds at most GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES of
- * transactions; past that the oldest are dropped first.  The block message cache keeps the block clock
+ * transactions; past that the oldest are dropped first, those the client said not to relay (cached so they are not
+ * fetched again, not advertised) before any we advertised, so a held flood doesn't make the advertised ones leave
+ * the cache before peers ask for them.  The block message cache keeps the block clock
  * (GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS).
  * Basis: derived (the inventory window plus 30 s; GRAPHENE_NET_MAX_TRX_PER_SECOND for 90 s at about 1.4 KiB each).
  */

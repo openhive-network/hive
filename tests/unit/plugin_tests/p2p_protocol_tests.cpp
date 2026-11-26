@@ -4266,6 +4266,73 @@ BOOST_AUTO_TEST_CASE( fast_confirms_served_before_other_transactions_test )
   } );
 }
 
+/// One sender's fast-confirms are served in the order they were queued, also when its lane drains while some of them
+/// wait in the ordinary queue: with the writer held, as many as its lane takes and one more, which takes the ordinary
+/// queue behind a transfer; when the last one of the lane is served, the sender's next one is queued.  It is served after
+/// the one in the ordinary queue, not in the emptied lane before it
+BOOST_AUTO_TEST_CASE( fast_confirms_of_one_sender_served_in_order_past_the_lane_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    // as many as the lane holds for one sender (two blocks' worth from every witness)
+    const size_t lane_count = 2 * HIVE_MAX_WITNESSES;
+    const std::vector< full_transaction_ptr > transfers_queued = transfers( "queued before the overflow", 1 );
+    witness_block_approve_operation approve;
+    approve.witness = HIVE_INIT_MINER_NAME;
+    approve.block_id = head_block_id();
+    std::vector< full_transaction_ptr > approvals;
+    for( size_t i = 0; i < lane_count + 2; ++i )
+      approvals.push_back( build_transaction( approve, get_default_expiration() - i ) );
+    const std::string sender = "relaying sender";
+    const std::string overflowed = "x" + std::to_string( lane_count );
+    const std::string queued_later = "x" + std::to_string( lane_count + 1 );
+    const uint32_t stall_at = get_block_num() + 1;
+
+    write_order order;
+    // queues the sender's next fast-confirm once it is served, so from the writer, while the next one is taken
+    class queueing_next : public recorded_transaction
+    {
+    public:
+      queueing_next( const full_transaction_ptr& transaction, const std::string& sender, const std::string& label, write_order& order,
+                     hive::plugins::chain::chain_plugin& chain, std::shared_ptr< recorded_transaction > next )
+        : recorded_transaction( transaction, sender, label, order ), _chain( chain ), _next( std::move( next ) ) {}
+
+      void on_worker_done( appbase::application& app ) const override
+      {
+        recorded_transaction::on_worker_done( app );
+        _chain.queue_transaction( _next );
+      }
+
+    private:
+      hive::plugins::chain::chain_plugin& _chain;
+      const std::shared_ptr< recorded_transaction > _next;
+    };
+    {
+      chain_stall stall( *db, get_chain_plugin(), stall_at );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+      for( size_t i = 0; i + 1 < lane_count; ++i )
+        get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( approvals[ i ], sender, "x" + std::to_string( i ), order ) );
+      get_chain_plugin().queue_transaction( std::make_shared< queueing_next >( approvals[ lane_count - 1 ], sender, "x" + std::to_string( lane_count - 1 ), order,
+        get_chain_plugin(), std::make_shared< recorded_transaction >( approvals[ lane_count + 1 ], sender, queued_later, order ) ) );
+      get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( transfers_queued[ 0 ], "", "t0", order ) );
+      get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( approvals[ lane_count ], sender, overflowed, order ) );
+      fc::usleep( fc::milliseconds( 200 ) );
+      BOOST_REQUIRE_EQUAL( order.size(), 0u );
+    }
+    BOOST_REQUIRE( wait_until( [&]() { return order.size() == lane_count + 3; }, reply_timeout ) );
+
+    BOOST_CHECK_LT( order.position( "x" + std::to_string( lane_count - 1 ) ), order.position( "t0" ) );
+    BOOST_CHECK_LT( order.position( "t0" ), order.position( overflowed ) );
+    BOOST_CHECK_LT( order.position( overflowed ), order.position( queued_later ) );
+    for( size_t i = 1; i < lane_count; ++i )
+      BOOST_CHECK_LT( order.position( "x" + std::to_string( i - 1 ) ), order.position( "x" + std::to_string( i ) ) );
+  } );
+}
+
 /// A peer that delivered GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER transactions that wait for validation is asked
 /// for no more while the chain is held, although it advertised more, and is kept; once the chain judges some, the node
 /// asks it for the rest
