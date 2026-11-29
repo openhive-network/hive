@@ -18,6 +18,7 @@ void fork_database::reset()
     _head.reset();
     _index.clear();
     _unlinked_index.clear();
+    _sync_block_bytes = 0;
     _discarded_block_ids.clear();
     _discarded_block_id_set.clear();
   });
@@ -45,7 +46,8 @@ void fork_database::start_block(const std::shared_ptr<full_block_type>& full_blo
 /**
   * Pushes the block into the fork database and caches it if it doesn't link
   */
-shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked)
+shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked,
+                                                bool by_sync)
 {
   // A block whose producer name is longer than any account name can never be applied.  Refuse it before it is
   // stored, linked or not: the walks over stored blocks (get_last_block_generated_by_each_witness() and the
@@ -58,6 +60,7 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
   auto item = std::make_shared<fork_item>(full_block);
   item->unchecked = unchecked;
   item->release_pending = unchecked;
+  item->by_sync = unchecked && by_sync;
   return with_write_lock([&]() {
     item->stored_order = _next_stored_order++;
     try 
@@ -116,8 +119,27 @@ bool fork_database::remove_unchecked_block(fork_multi_index_type& index, Iterato
   return true;
 }
 
+bool fork_database::has_room_for_sync_block(const item_ptr& item)
+{
+  if (_index.get<by_sync_block_num>().count(item->get_block_num()) >= MAX_UNCHECKED_BLOCKS_PER_HEIGHT)
+    return false;
+  if (_sync_block_bytes + item->get_sync_block_bytes() <= _sync_block_budget)
+    return true;
+  const fc::time_point now = fc::time_point::now();
+  if (now - _last_sync_block_budget_log_time >= fc::seconds(SYNC_BLOCK_BUDGET_LOG_INTERVAL_SECONDS))
+  {
+    _last_sync_block_budget_log_time = now;
+    wlog("Not storing unchecked sync block ${id} (#${num}) for now: the unchecked blocks stored by sync take ${bytes} of "
+         "their ${budget} bytes (sync-unchecked-blocks-budget); it is requested again once they take less",
+         ("id", item->get_block_id())("num", item->get_block_num())("bytes", _sync_block_bytes)("budget", _sync_block_budget));
+  }
+  return false;
+}
+
 bool fork_database::make_room_for_unchecked_block(fork_multi_index_type& index, const item_ptr& item)
 {
+  if (item->by_sync)
+    return has_room_for_sync_block(item);
   const uint32_t block_num = item->get_block_num();
   if (_head && block_num > _head->get_block_num() + MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD)
     return false;
@@ -156,6 +178,9 @@ bool fork_database::_push_block(const item_ptr& item)
   {
     auto& index = _index.get<block_id>();
     auto itr = index.find(item->previous_id());
+    // a sync brings a branch's blocks in order, so this one builds on a block that wasn't stored; it is asked for again
+    if (itr == index.end() && item->by_sync)
+      return false;
     if (itr == index.end() && item->unchecked && !make_room_for_unchecked_block(_unlinked_index, item))
       return false;
     HIVE_ASSERT(itr != index.end(), unlinkable_block_exception, "block does not link to known chain");
@@ -165,7 +190,8 @@ bool fork_database::_push_block(const item_ptr& item)
   if (item->unchecked && !make_room_for_unchecked_block(_index, item))
     return false;
   
-  _index.insert(item);
+  if (_index.insert(item).second)
+    _sync_block_bytes += item->get_sync_block_bytes();
   // stored again, so what builds on it may be stored too
   if (_discarded_block_id_set.erase(item->get_block_id()))
     _discarded_block_ids.erase(std::find(_discarded_block_ids.begin(), _discarded_block_ids.end(), item->get_block_id()));
@@ -236,7 +262,10 @@ void fork_database::set_max_size( uint32_t s )
       while( itr != by_num_idx.end() )
       {
         if( (*itr)->get_block_num() <= std::max(int64_t(0),int64_t(_head->get_block_num()) - _max_size) )
+        {
+          _sync_block_bytes -= (*itr)->get_sync_block_bytes();
           by_num_idx.erase(itr);
+        }
         else
           break;
         itr = by_num_idx.begin();
@@ -285,6 +314,7 @@ bool fork_database::mark_checked(const block_id_type& id)
     auto itr = index.find(id);
     if (itr == index.end() || !(*itr)->unchecked)
       return false;
+    _sync_block_bytes -= (*itr)->get_sync_block_bytes();
     index.modify(itr, [](item_ptr& item) { item->unchecked = false; });
     return true;
   });
@@ -300,6 +330,30 @@ bool fork_database::mark_released(const block_id_type& id)
     item->release_pending = false;
     return true;
   });
+}
+
+void fork_database::set_sync_block_budget(uint64_t bytes)
+{
+  with_write_lock( [&]() {
+    _sync_block_budget = bytes;
+  });
+}
+
+uint64_t fork_database::get_sync_block_bytes() const
+{
+  return with_read_lock( [&]() {
+    return _sync_block_bytes;
+  });
+}
+
+void fork_database::erase_linked_block(const block_id_type& id)
+{
+  auto& index = _index.get<block_id>();
+  const auto itr = index.find(id);
+  if (itr == index.end())
+    return;
+  _sync_block_bytes -= (*itr)->get_sync_block_bytes();
+  index.erase(itr);
 }
 
 bool fork_database::is_discarded_block(const block_id_type& id)const
@@ -593,7 +647,7 @@ void fork_database::remove(block_id_type id)
   with_write_lock( [&]() {
     if (_head && _head->get_block_id() == id)
       _head = _head->prev.lock();
-    _index.get<block_id>().erase(id);
+    erase_linked_block(id);
   });
 }
 
@@ -612,8 +666,9 @@ void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr
         const auto& prev_idx = index->get<by_previous>();
         for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
           to_remove.push_back( (*itr)->get_block_id() );
-        index->get<block_id>().erase( id );
       }
+      erase_linked_block( id );
+      _unlinked_index.get<block_id>().erase( id );
       if( lasting )
         remember_discarded_block( id );
     }

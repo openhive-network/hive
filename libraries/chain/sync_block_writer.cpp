@@ -85,6 +85,11 @@ void sync_block_writer::pop_block()
   _fork_db.pop_block();
 }
 
+void sync_block_writer::set_sync_unchecked_blocks_budget( uint64_t bytes )
+{
+  _fork_db.set_sync_block_budget( bytes );
+}
+
 void sync_block_writer::set_block_release_callback( block_release_t release )
 {
   std::lock_guard<std::mutex> guard( _block_release_mutex );
@@ -168,7 +173,12 @@ void sync_block_writer::log_refused_block( const full_block_type& full_block )
 item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_type>& full_block,
   const block_flow_control& block_ctrl, bool unchecked )
 {
-  const item_ptr new_head = _fork_db.push_block( full_block, unchecked );
+  const bool by_sync = unchecked && block_ctrl.is_sync_block();
+  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, by_sync );
+  // the p2p layer takes a sync block that doesn't link as one not received yet, and asks for it again
+  HIVE_ASSERT( new_head || !by_sync, unlinkable_block_exception,
+    "Unchecked sync block ${block_id} (#${block_num}) not stored: no room for it among the unchecked blocks",
+    ( "block_id", full_block->get_block_id() )( "block_num", full_block->get_block_num() ) );
   if( !new_head )
     return new_head;
   block_ctrl.on_fork_db_insert();

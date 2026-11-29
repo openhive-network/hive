@@ -190,6 +190,8 @@ public:
   bool kept_unchecked() const { return was_kept_unchecked; }
   /// whether a block from p2p whose producer signature doesn't match on the head is refused without an exception
   virtual bool refuses_mismatched_signature_quietly() const { return false; }
+  /// whether the block was requested from a peer as part of a sync (see fork_database::push_block())
+  virtual bool is_sync_block() const { return false; }
   const fc::exception_ptr& get_exception() const { return except; }
   void rethrow_if_exception() const { if( except ) except->dynamic_rethrow_exception(); }
 
@@ -298,6 +300,8 @@ public:
 
   // the peer listed the block as part of its chain, so that chain is invalid there
   virtual bool refuses_mismatched_signature_quietly() const override { return false; }
+
+  virtual bool is_sync_block() const override { return true; }
 
 private:
   virtual const char* buffer_type() const override final { return "sync"; }

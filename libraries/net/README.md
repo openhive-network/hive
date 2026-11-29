@@ -581,6 +581,24 @@ while most inbound peers come from one host, the warning that reports either nam
 | - | `peer_advertising_disabled` | false | bool | don't share peer addresses |
 | - | `accept_incoming_connections`, `wait_if_endpoint_is_busy`, `private_key` | true, true, generated | - | listening and node identity |
 | `p2p-transaction-fetch-gate-threshold` | - | 0 (off) | bytes | the fetch gate closes above it; 0 = off; suggested value: see "Relaying and the fetch gate" |
+| `sync-unchecked-blocks-budget` (chain plugin) | - | 256M | bytes | serialized size of the sync blocks kept unchecked on another branch, in all; see below |
+
+A block on a branch other than ours whose producer signature can't be checked against our state (its producer is not
+in our current or next schedule, or its key is not the one our state has) is kept unchecked: not relayed, not counted
+as a vote, until the node switches to its branch and applies it. A block received live is held to the fork database's
+bounds of such blocks (`MAX_UNCHECKED_BLOCKS_PER_HEIGHT` 4, `MAX_UNCHECKED_BLOCKS` 128, at most
+`MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD` 32 above our head). A sync block (one `handle_block()` gets with `sync_mode`)
+whose parent is stored and linked is not: those blocks are kept at most 4 at one height among themselves (a sync stores
+one branch, each branch at a height being a fork head the irreversibility check walks) and are bounded by
+`sync-unchecked-blocks-budget` in all, by serialized block size, so a longer branch of any length can be stored up to
+where it is longer than ours, and the node switches to it then; its later blocks build on our head and are applied as
+they come. A sync block past either bound, or whose parent is not stored, is not stored and is reported to the node as
+one that doesn't link: the node asks the peer for block ids again and requests the block again, without blaming the
+peer, and nothing stored of the branch is removed for it, so what is stored is always the branch's lowest part, linked
+to our chain. The budget frees as stored blocks are applied by a
+switch, fall below the last irreversible block or are removed as failed. A switch needs the budget to hold the branch's
+unchecked blocks up to one block above our head; the default holds 4096 blocks of 64 KiB. Reaching the budget is
+logged once a minute at most.
 
 `node_config.json` in the p2p data directory keeps the node's key and the values the operator set: the listening
 settings set through the node's API (`p2p-endpoint` sets them at each start) and any field written into the file by

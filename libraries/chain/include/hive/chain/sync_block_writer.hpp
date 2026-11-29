@@ -59,6 +59,10 @@ namespace hive { namespace chain {
      */
     void set_block_release_callback( block_release_t release );
 
+    /// Sets the bytes the blocks of a sync kept unchecked may take in the fork database (see
+    /// fork_database::set_sync_block_budget())
+    void set_sync_unchecked_blocks_budget( uint64_t bytes );
+
     /**
      * @brief The part of push_block() that the state with the pending transactions decides as the state of the head
      *        block would: called before push_block(), it handles a block that doesn't change the state, so that the
@@ -79,7 +83,9 @@ namespace hive { namespace chain {
      *        stored: refused (block_flow_control::on_fork_refuse()) when the block control refuses such blocks
      *        quietly, left to fail when applied otherwise.  A block on another branch, or one that doesn't link,
      *        unless signed with the key of a witness of the current or the next schedule, is kept unchecked
-     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()).  A block linked by the pushed one
+     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()); one of a sync
+     *        (block_flow_control::is_sync_block()) is kept so within the budget of such blocks, and one not stored
+     *        throws unlinkable_block_exception, so that it is asked for again.  A block linked by the pushed one
      *        that builds on the head once its parent is applied and doesn't match is removed with the blocks built on
      *        it, without an exception.  Without skip_witness_signature only.
      *        A block that builds on a block removed as one that can't be applied (fork_database::is_discarded_block()),
@@ -140,7 +146,9 @@ namespace hive { namespace chain {
     bool is_signed_by_scheduled_witness( const full_block_type& full_block ) const;
     /// Logs, once per height, that @p full_block, built on the head, is not applied: its producer signature doesn't match
     void log_refused_block( const full_block_type& full_block );
-    /// Stores @p full_block in the fork database (see fork_database::push_block()); nothing if it was dropped
+    /// Stores @p full_block in the fork database (see fork_database::push_block()), by sync if @p block_ctrl is one of
+    /// a sync; nothing if it was dropped
+    /// @throws unlinkable_block_exception if it was dropped, unchecked, and of a sync
     item_ptr store_in_fork_db( const std::shared_ptr<full_block_type>& full_block, const block_flow_control& block_ctrl,
                                bool unchecked );
     /// Refuses the switch to the branch of @p new_head_block_id, making the original head the head again

@@ -38,6 +38,12 @@ namespace hive { namespace chain {
       bool                  unchecked = false;
       /// Stored unchecked and not handed over to be relayed since (see fork_database::mark_released())
       bool                  release_pending = false;
+      /**
+        * Stored unchecked as a block of a sync, on a stored parent: held to the byte budget of such blocks
+        * (fork_database::set_sync_block_budget()) instead of the bounds of the other unchecked blocks. Changed only by
+        * the fork_database, which indexes it.
+        */
+      bool                  by_sync = false;
       /// The order the fork_database stored it in among the blocks it stored, the oldest lowest
       uint64_t              stored_order = 0;
       std::shared_ptr<full_block_type> full_block;
@@ -52,8 +58,12 @@ namespace hive { namespace chain {
       const block_id_type& previous_id() { return get_block_header().previous; }
       const block_id_type& get_block_id() { return full_block->get_block_id(); }
       uint32_t get_block_num() { return full_block->get_block_num(); }
-      /// the block number of an unchecked block, 0 for any other
-      uint32_t get_unchecked_block_num() { return unchecked ? get_block_num() : 0; }
+      /// the block number of an unchecked block held to the bounds of unchecked blocks (not by_sync), 0 for any other
+      uint32_t get_unchecked_block_num() { return unchecked && !by_sync ? get_block_num() : 0; }
+      /// the block number of an unchecked block stored by_sync, 0 for any other
+      uint32_t get_sync_block_num() { return unchecked && by_sync ? get_block_num() : 0; }
+      /// what the block counts against the budget of unchecked sync blocks: its serialized size while it is one of them
+      size_t get_sync_block_bytes() { return unchecked && by_sync ? full_block->get_uncompressed_block_size() : 0; }
   };
   typedef shared_ptr<fork_item> item_ptr;
 
@@ -82,12 +92,18 @@ namespace hive { namespace chain {
       /// The maximum number of blocks that may be skipped in an out-of-order push
       const static int MAX_BLOCK_REORDERING = 1024;
       /// Unchecked blocks (see fork_item::unchecked) kept at one height at most, among the linked blocks and among the
-      /// blocks that don't link yet alike
+      /// blocks that don't link yet alike; blocks stored by_sync (see fork_item::by_sync) are counted among themselves
+      /// only, against this bound but not against the two below (each branch at a height is a head that every
+      /// irreversibility check walks)
       constexpr static uint32_t MAX_UNCHECKED_BLOCKS_PER_HEIGHT = 4;
       /// Unchecked blocks kept in all at most, among the linked and among the unlinked blocks alike
       constexpr static uint32_t MAX_UNCHECKED_BLOCKS = 128;
       /// How far above the head an unchecked block may be to be kept
       constexpr static uint32_t MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD = 32;
+      /// Default of the byte budget of the blocks stored by_sync (see set_sync_block_budget())
+      constexpr static uint64_t DEFAULT_SYNC_BLOCK_BUDGET = 256 * 1024 * 1024;
+      /// The least time between two log lines saying that a block was not stored for the budget of sync blocks
+      constexpr static uint32_t SYNC_BLOCK_BUDGET_LOG_INTERVAL_SECONDS = 60;
       /// Ids of blocks removed by discard_branch() remembered at most (see is_discarded_block()), the oldest forgotten first
       constexpr static uint32_t MAX_DISCARDED_BLOCK_IDS = 1024;
 
@@ -125,6 +141,11 @@ namespace hive { namespace chain {
       uint32_t                         get_last_irreversible_block_num() const;
       /// the highest block of each witness, unchecked blocks left out
       std::map<account_name_type, block_id_type> get_last_block_generated_by_each_witness() const;
+      /// Sets the bytes (serialized block sizes) the blocks stored by_sync and still unchecked may take in all; blocks
+      /// stored before are kept
+      void                             set_sync_block_budget(uint64_t bytes);
+      /// the bytes the blocks stored by_sync and still unchecked take (see fork_item::get_sync_block_bytes())
+      uint64_t                         get_sync_block_bytes() const;
 
       // These functions are similar to the corresponding versions in `database`,
       // except the database versions work off the `dynamic_global_properties_object`
@@ -144,10 +165,16 @@ namespace hive { namespace chain {
         *  no stored block builds on is removed to make room (see make_room_for_unchecked_block()); without one, and
         *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
         *  by it that can't be stored either.
+        *  An unchecked block @p by_sync (received as part of a sync) whose parent is stored and linked is stored by_sync
+        *  (see fork_item::by_sync) instead: of those bounds only MAX_UNCHECKED_BLOCKS_PER_HEIGHT applies to it, counted
+        *  among such blocks, and it is dropped when it would take the blocks stored so over their budget (see
+        *  set_sync_block_budget()); nothing is removed to make room for it, so what a sync stored of a branch is the
+        *  lowest part of it, linked. One whose parent is not stored is dropped.
         *  @return the new head block ( the longest fork ), or nothing if the block was dropped
         *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
         */
-      item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked = false);
+      item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked = false,
+                                     bool by_sync = false);
       item_ptr            head()const;
       item_ptr            head_unlocked()const;
       uint32_t                         get_oldest_block_num_unlocked()const;
@@ -186,13 +213,15 @@ namespace hive { namespace chain {
       struct block_num;
       struct by_previous;
       struct by_unchecked_block_num;
+      struct by_sync_block_num;
       typedef boost::multi_index_container<
         item_ptr,
         boost::multi_index::indexed_by<
           boost::multi_index::hashed_unique<boost::multi_index::tag<block_id>, boost::multi_index::mem_fun<fork_item, const block_id_type&, &fork_item::get_block_id>, block_id_hash>,
           boost::multi_index::hashed_non_unique<boost::multi_index::tag<by_previous>, boost::multi_index::mem_fun<fork_item, const block_id_type&, &fork_item::previous_id>, block_id_hash>,
           boost::multi_index::ordered_non_unique<boost::multi_index::tag<block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_block_num>>,
-          boost::multi_index::ordered_non_unique<boost::multi_index::tag<by_unchecked_block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_unchecked_block_num>>
+          boost::multi_index::ordered_non_unique<boost::multi_index::tag<by_unchecked_block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_unchecked_block_num>>,
+          boost::multi_index::ordered_non_unique<boost::multi_index::tag<by_sync_block_num>, boost::multi_index::mem_fun<fork_item, uint32_t, &fork_item::get_sync_block_num>>
         >
       > fork_multi_index_type;
 
@@ -279,9 +308,18 @@ namespace hive { namespace chain {
       template< typename Iterator >
       bool remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item);
       void remember_discarded_block(const block_id_type& id);
+      /// whether _index has room for the block @p item, stored by_sync: at its height, and in the budget of such blocks
+      /// (logged, rate-limited, if not)
+      bool has_room_for_sync_block(const item_ptr& item);
+      /// removes the linked block @p id from _index, keeping _sync_block_bytes in step
+      void erase_linked_block(const block_id_type& id);
 
       uint32_t                 _max_size = 1024;
       uint64_t                 _next_stored_order = 0;
+      uint64_t                 _sync_block_budget = DEFAULT_SYNC_BLOCK_BUDGET;
+      /// the sum of fork_item::get_sync_block_bytes() over _index; the blocks of _unlinked_index are never by_sync
+      uint64_t                 _sync_block_bytes = 0;
+      fc::time_point           _last_sync_block_budget_log_time;
       /// ids of discarded blocks, the oldest first, and the same ids searchable
       std::deque<block_id_type> _discarded_block_ids;
       std::unordered_set<block_id_type, block_id_hash> _discarded_block_id_set;
