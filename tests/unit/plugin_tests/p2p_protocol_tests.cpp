@@ -7659,6 +7659,64 @@ BOOST_AUTO_TEST_CASE( address_messages_over_the_caps_test )
   } );
 }
 
+/// With loopback not exempt from the per-host limit, the addresses two peers in one /24 (127.0.0.2 and 127.0.0.3) give
+/// take at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE places in the peer database between them, those given last
+/// taking the places of those given first; both connections are kept
+BOOST_AUTO_TEST_CASE( addresses_from_one_source_keep_to_its_share_test )
+{
+  start_node( R"("host_limit_exempt_subnets":[])" );
+  run( [&]()
+  {
+    const uint32_t share = GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE;
+    auto first_relay = make_peer( "peer at 127.0.0.2 giving addresses" );
+    first_relay->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE_MESSAGE( first_relay->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+    auto second_relay = make_peer( "peer at 127.0.0.3 giving addresses" );
+    second_relay->connect( node_endpoint(), "127.0.0.3" );
+    BOOST_REQUIRE_MESSAGE( second_relay->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+
+    // loopback addresses nobody listens at, which the node takes from a peer on loopback
+    const auto offer = []( uint32_t first, uint32_t count )
+    {
+      address_message message;
+      for( uint32_t i = 0; i < count; ++i )
+        message.addresses.emplace_back( fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f030000 + first + i ) ), 40000 ),
+                                        fc::time_point::now(), fc::microseconds( 0 ), node_id_t(),
+                                        peer_connection_direction::inbound, firewalled_state::not_firewalled );
+      return message;
+    };
+    const auto offered_stored = [&]()
+    {
+      size_t count = 0;
+      for( const potential_peer_record& record : p2p().get_potential_peers() )
+        count += record.endpoint.get_address().is_ipv4() && ( uint32_t( record.endpoint.get_address() ) & 0xFFFF0000u ) == 0x7f030000u ? 1 : 0;
+      return count;
+    };
+    const auto last_of = []( uint32_t first, uint32_t count )
+    {
+      return fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f030000 + first + count - 1 ) ), 40000 );
+    };
+
+    const uint32_t given = 3 * share;
+    first_relay->send( offer( 0, given ) );
+    BOOST_REQUIRE( wait_until( [&]() { return record_of( p2p(), last_of( 0, given ) ).valid(); }, reply_timeout ) );
+    second_relay->send( offer( given, given ) );
+    BOOST_REQUIRE( wait_until( [&]() { return record_of( p2p(), last_of( given, given ) ).valid(); }, reply_timeout ) );
+
+    // the relays' own records, if any, are of that source too
+    BOOST_CHECK_LE( offered_stored(), size_t( share ) );
+    BOOST_CHECK_GE( offered_stored(), size_t( share - 2 ) );
+    BOOST_CHECK( !record_of( p2p(), last_of( 0, given ) ) );
+    const fc::optional< potential_peer_record > last = record_of( p2p(), last_of( given, given ) );
+    BOOST_REQUIRE( last );
+    BOOST_CHECK( last->source && *last->source == fc::ip::address( "127.0.0.3" ) );
+    require_kept( *first_relay );
+    require_kept( *second_relay );
+    BOOST_CHECK( node_lists( *first_relay ) );
+    BOOST_CHECK( node_lists( *second_relay ) );
+  } );
+}
+
 /// Endpoints no peer may give the node, or not one at the peer's address, are stored from no address message and
 /// recorded or passed on under no hello: here from a peer on loopback, port 0, 0.0.0.0/8, 100.64.0.0/10, 240.0.0.0/4,
 /// IPv4-compatible and translated addresses, and a private one; a loopback one from it is stored. A peer saying it

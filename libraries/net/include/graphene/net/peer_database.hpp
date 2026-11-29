@@ -55,6 +55,11 @@ namespace graphene { namespace net {
     uint32_t                          number_of_successful_connection_attempts;
     uint32_t                          number_of_failed_connection_attempts;
     fc::optional<fc::exception>       last_error;
+    /// the address of the peer that gave us the endpoint, none for an endpoint we came to know otherwise (configured,
+    /// dialed, from a peer exempt from the per-host limit); the one given when the record is first stored is kept
+    fc::optional<fc::ip::address>     source;
+    /// when this node last learned of the endpoint, by its own clock: set by update_entry(), never taken from a peer
+    fc::time_point_sec                last_learned_time;
 
     potential_peer_record() :
       number_of_successful_connection_attempts(0),
@@ -109,6 +114,9 @@ namespace graphene { namespace net {
     peer_database();
     ~peer_database();
 
+    /// Loads the records of @p databaseFilename.  Of more than GRAPHENE_NET_MAX_PEERDB_SIZE, those that answered our
+    /// dial are kept first, then those learned most recently, each source group at most its share as update_entry()
+    /// keeps it; a file larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE is not parsed
     void open(const fc::path& databaseFilename);
     void close();
     void clear();
@@ -116,13 +124,16 @@ namespace graphene { namespace net {
     void erase(const fc::ip::endpoint& endpointToErase);
 
     /// Stores @p updatedRecord, its last_error cut by bounded_peer_error() and its last_seen_time no later than now (as
-    /// open() loads the records).  A new endpoint past
-    /// GRAPHENE_NET_MAX_PEERDB_SIZE records takes the place of one the eviction guard doesn't keep, seen least recently,
-    /// one that never answered our dial first; one that never answered itself takes only such a place.  With no place
-    /// it is stored only if the guard keeps it, else dropped.
+    /// open() loads the records).  The stored record keeps the source it was first stored with; its last_learned_time
+    /// is now when it is new or its last_seen_time advanced, else the stored one.  The database never holds more than
+    /// GRAPHENE_NET_MAX_PEERDB_SIZE records: a new endpoint past that takes the place of one the eviction guard doesn't
+    /// keep, learned least recently, one that never answered our dial first; one that never answered itself takes only
+    /// such a place.  A new endpoint that never answered, from a source whose group already holds
+    /// GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE such records, takes the place of the one of them learned least
+    /// recently that the guard doesn't keep.  With no place it is dropped.
     void update_entry(const potential_peer_record& updatedRecord);
     /// Endpoints @p guard returns true for are never evicted to make room (those we are connected to, those the
-    /// operator configured); it is called during update_entry()
+    /// operator configured); it is called during update_entry().  It lets no record in past the bounds
     void set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard);
     potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
     fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
@@ -144,4 +155,4 @@ namespace graphene { namespace net {
 } } // end namespace graphene::net
 
 FC_REFLECT_ENUM(graphene::net::potential_peer_last_connection_disposition, (never_attempted_to_connect)(last_connection_failed)(last_connection_rejected)(last_connection_handshaking_failed)(last_connection_succeeded))
-FC_REFLECT(graphene::net::potential_peer_record, (endpoint)(last_seen_time)(last_failed_time)(last_connection_disposition)(last_connection_attempt_time)(number_of_successful_connection_attempts)(number_of_failed_connection_attempts)(last_error) )
+FC_REFLECT(graphene::net::potential_peer_record, (endpoint)(last_seen_time)(last_failed_time)(last_connection_disposition)(last_connection_attempt_time)(number_of_successful_connection_attempts)(number_of_failed_connection_attempts)(last_error)(source)(last_learned_time) )

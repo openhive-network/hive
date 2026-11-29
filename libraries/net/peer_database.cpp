@@ -31,7 +31,10 @@
 #include <boost/multi_index/mem_fun.hpp>
 #include <boost/multi_index/tag.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <iterator>
 #include <unordered_set>
 #include <utility>
 
@@ -119,19 +122,114 @@ namespace graphene { namespace net {
       record.last_seen_time = std::min(record.last_seen_time, fc::time_point_sec(fc::time_point::now()));
     }
 
-    /// whether the endpoint of @p record answered a dial of ours at least once
-    bool has_answered(const potential_peer_record& record)
+    /// @p record learned no later than now; a record an older build wrote, with no time learned, counts as learned when
+    /// it was last seen
+    void clamp_last_learned_time(potential_peer_record& record)
     {
-      return record.number_of_successful_connection_attempts != 0 ||
-             record.last_connection_disposition == last_connection_succeeded;
+      if (record.last_learned_time == fc::time_point_sec())
+        record.last_learned_time = record.last_seen_time;
+      record.last_learned_time = std::min(record.last_learned_time, fc::time_point_sec(fc::time_point::now()));
     }
 
-    /// the order records are evicted in: those that never answered before those that did, each least recently seen first
+    /// whether the endpoint of @p record answered a dial of ours at least once.  A completed handshake on a connection
+    /// the peer opened (last_connection_succeeded) is not: the endpoint it is recorded under is the peer's word
+    bool has_answered(const potential_peer_record& record)
+    {
+      return record.number_of_successful_connection_attempts != 0;
+    }
+
+    /// whether @p record counts against its source group's share (GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE)
+    bool counts_against_share(const potential_peer_record& record)
+    {
+      return record.source.valid() && !has_answered(record);
+    }
+
+    /// the group the records from @p source are counted in: the /24 of an IPv4 address (an IPv4-mapped IPv6 address
+    /// counts as the IPv4 address it maps), the GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH prefix of an IPv6 one
+    fc::ip::address source_group_of(const fc::ip::address& source)
+    {
+      static_assert(GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH <= 128,
+                    "the IPv6 host prefix is whole bytes of an address");
+      if (source.is_ipv4() || source.is_ipv4_mapped_ipv6())
+      {
+        const uint32_t ipv4 = source.is_ipv4() ? uint32_t(source) : uint32_t(source.to_ipv4_address());
+        return fc::ip::address(ipv4 & 0xFFFFFF00u);
+      }
+      std::array<uint8_t, 16> prefix;
+      std::copy(source.get_ipv6().addr.begin(), source.get_ipv6().addr.end(), prefix.begin());
+      std::fill(prefix.begin() + GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH / 8, prefix.end(), uint8_t(0));
+      return fc::ip::address(fc::ip::ipv6_address(prefix));
+    }
+
+    /// the order records are evicted in: those that never answered before those that did, each learned least recently
+    /// (by our clock) first, the lower endpoint first of those learned in one second.  Compared member by member:
+    /// fc::ip types convert implicitly to uint32_t and strings, which std::pair and std::tuple would compare by
     struct eviction_order
     {
-      typedef std::pair<bool, fc::time_point_sec> result_type;
-      result_type operator()(const potential_peer_record& record) const { return result_type(has_answered(record), record.last_seen_time); }
+      bool operator()(const potential_peer_record& lhs, const potential_peer_record& rhs) const
+      {
+        if (has_answered(lhs) != has_answered(rhs))
+          return has_answered(rhs);
+        if (lhs.last_learned_time != rhs.last_learned_time)
+          return lhs.last_learned_time < rhs.last_learned_time;
+        return lhs.endpoint < rhs.endpoint;
+      }
     };
+
+    /// the records counted against a share before the others, by source group, each group's learned least recently
+    /// first (all of them unverified, so in eviction order)
+    struct source_share_key
+    {
+      bool counted;
+      fc::ip::address group;
+      fc::time_point_sec last_learned_time;
+      fc::ip::endpoint endpoint;
+    };
+
+    struct source_share_of
+    {
+      typedef source_share_key result_type;
+      result_type operator()(const potential_peer_record& record) const
+      {
+        if (!counts_against_share(record))
+          return result_type{false, fc::ip::address(), record.last_learned_time, record.endpoint};
+        return result_type{true, source_group_of(*record.source), record.last_learned_time, record.endpoint};
+      }
+    };
+
+    /// also compares a key with a source group (a counted key of that group), which share_of() searches by
+    struct source_share_order
+    {
+      bool operator()(const source_share_key& lhs, const source_share_key& rhs) const
+      {
+        if (lhs.counted != rhs.counted)
+          return rhs.counted;
+        if (lhs.group < rhs.group)
+          return true;
+        if (rhs.group < lhs.group)
+          return false;
+        if (lhs.last_learned_time != rhs.last_learned_time)
+          return lhs.last_learned_time < rhs.last_learned_time;
+        return lhs.endpoint < rhs.endpoint;
+      }
+      bool operator()(const source_share_key& key, const fc::ip::address& group) const
+      {
+        return !key.counted || key.group < group;
+      }
+      bool operator()(const fc::ip::address& group, const source_share_key& key) const
+      {
+        return key.counted && group < key.group;
+      }
+    };
+
+    /// the order open() keeps records in when the file holds more than the database may: those that answered first,
+    /// each learned most recently first
+    bool is_kept_on_load_before(const potential_peer_record& lhs, const potential_peer_record& rhs)
+    {
+      if (has_answered(lhs) != has_answered(rhs))
+        return has_answered(lhs);
+      return lhs.last_learned_time > rhs.last_learned_time;
+    }
   }
 
   fc::exception bounded_peer_error(const fc::exception& error)
@@ -191,6 +289,7 @@ namespace graphene { namespace net {
       struct last_seen_time_index {};
       struct endpoint_index {};
       struct eviction_index {};
+      struct source_share_index {};
       // the endpoint index is keyed (p2p_endpoint_hash), so its bucket order is process-specific: it is only searched,
       // the set is walked by the other indexes
       typedef boost::multi_index_container<potential_peer_record, 
@@ -202,7 +301,8 @@ namespace graphene { namespace net {
                                                                            fc::ip::endpoint, 
                                                                            &potential_peer_record::endpoint>, 
                                                                     p2p_endpoint_hash>,
-                                                      ordered_non_unique<tag<eviction_index>, eviction_order>>> potential_peer_set;
+                                                      ordered_non_unique<tag<eviction_index>, identity<potential_peer_record>, eviction_order>,
+                                                      ordered_non_unique<tag<source_share_index>, source_share_of, source_share_order>>> potential_peer_set;
 
     private:
       potential_peer_set _potential_peer_set;
@@ -214,6 +314,9 @@ namespace graphene { namespace net {
 
       bool is_kept(const fc::ip::endpoint& endpoint) const { return _eviction_guard && _eviction_guard(endpoint); }
       bool make_room_for(const potential_peer_record& record);
+      /// the records counted against the share of @p record's source group, learned least recently first
+      std::pair<potential_peer_set::index<source_share_index>::type::iterator,
+                potential_peer_set::index<source_share_index>::type::iterator> share_of(const potential_peer_record& record);
 
     public:
       void open(const fc::path& databaseFilename);
@@ -255,14 +358,16 @@ namespace graphene { namespace net {
         {
           _potential_peer_set.clear();
           const uint64_t file_size = fc::file_size(_peer_database_filename);
-          if (file_size > GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE)
+          if (file_size > GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE)
           {
             wlog("not reading peer database file ${peer_database_filename}: it holds ${size} bytes, more than ${limit}; "
                  "starting with an empty database", ("peer_database_filename", _peer_database_filename)("size", file_size)
-                 ("limit", GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE));
+                 ("limit", GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE));
             return;
           }
           const fc::variants peer_records = fc::json::from_file(_peer_database_filename, fc::json::format_validation_mode::full).get_array();
+          std::vector<potential_peer_record> loaded_records;
+          loaded_records.reserve(std::min(peer_records.size(), size_t(GRAPHENE_NET_MAX_PEERDB_SIZE)));
           // records are converted one by one so that a single unreadable entry (e.g. an endpoint format
           // this build doesn't understand) costs only that entry, not the whole database
           for (const fc::variant& peer_record : peer_records)
@@ -274,6 +379,7 @@ namespace graphene { namespace net {
               if (record.last_error)
                 record.last_error = bounded_peer_error(*record.last_error);
               clamp_last_seen_time(record);
+              clamp_last_learned_time(record);
               // older versions stored the node's own addresses, which it would then keep dialing
               if (is_own_endpoint(record.endpoint))
                 dlog("dropping own endpoint ${endpoint} from peer database", ("endpoint", record.endpoint));
@@ -282,7 +388,7 @@ namespace graphene { namespace net {
               else if (!accepts_exchanged_address(record.endpoint, record.endpoint.get_address()))
                 dlog("dropping ${endpoint} from peer database: it is no endpoint we take from a peer", ("endpoint", record.endpoint));
               else
-                _potential_peer_set.insert(record);
+                loaded_records.push_back(std::move(record));
             }
             catch (const fc::exception& e)
             {
@@ -291,13 +397,24 @@ namespace graphene { namespace net {
             }
           }
 
-          if (_potential_peer_set.size() > GRAPHENE_NET_MAX_PEERDB_SIZE)
+          std::stable_sort(loaded_records.begin(), loaded_records.end(), is_kept_on_load_before);
+          for (potential_peer_record& record : loaded_records)
           {
-            // prune database to a reasonable size
-            auto iter = _potential_peer_set.begin();
-            std::advance(iter, GRAPHENE_NET_MAX_PEERDB_SIZE);
-            _potential_peer_set.erase(iter, _potential_peer_set.end());
+            if (_potential_peer_set.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE)
+              break;
+            if (counts_against_share(record))
+            {
+              const auto share = share_of(record);
+              if (size_t(std::distance(share.first, share.second)) >= GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE)
+                continue;
+            }
+            _potential_peer_set.insert(std::move(record));
           }
+          if (_potential_peer_set.size() < loaded_records.size())
+            ilog("loaded ${loaded} of the ${read} records in peer database file ${peer_database_filename}: those that answered "
+                 "our dial first, then those learned most recently, at most ${per_source} unverified ones from one source",
+                 ("loaded", _potential_peer_set.size())("read", loaded_records.size())
+                 ("peer_database_filename", _peer_database_filename)("per_source", GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE));
         }
         catch (const fc::exception& e)
         {
@@ -379,24 +496,55 @@ namespace graphene { namespace net {
       if (bounded_record.last_error)
         bounded_record.last_error = bounded_peer_error(*bounded_record.last_error);
       clamp_last_seen_time(bounded_record);
+      const fc::time_point_sec now(fc::time_point::now());
       auto& endpoint_idx = _potential_peer_set.get<endpoint_index>();
       auto iter = endpoint_idx.find(bounded_record.endpoint);
       if (iter != endpoint_idx.end())
+      {
+        bounded_record.source = iter->source;
+        bounded_record.last_learned_time = bounded_record.last_seen_time > iter->last_seen_time ? now : iter->last_learned_time;
         endpoint_idx.modify(iter, [&bounded_record](potential_peer_record& record) { record = std::move(bounded_record); });
-      else if (make_room_for(bounded_record))
-        endpoint_idx.insert(std::move(bounded_record));
+      }
       else
       {
-        dlog("not storing ${endpoint}: the peer database is full", ("endpoint", bounded_record.endpoint));
-        return;
+        bounded_record.last_learned_time = now;
+        if (!make_room_for(bounded_record))
+        {
+          dlog("not storing ${endpoint}: the peer database, or the share of its source, is full", ("endpoint", bounded_record.endpoint));
+          return;
+        }
+        endpoint_idx.insert(std::move(bounded_record));
       }
       schedule_write();
     }
 
-    // The guard is asked about the records at the front of the eviction order until one may go, so a call costs at
-    // most one guard call per kept record
+    std::pair<peer_database_impl::potential_peer_set::index<peer_database_impl::source_share_index>::type::iterator,
+              peer_database_impl::potential_peer_set::index<peer_database_impl::source_share_index>::type::iterator>
+    peer_database_impl::share_of(const potential_peer_record& record)
+    {
+      return _potential_peer_set.get<source_share_index>().equal_range(source_group_of(*record.source), source_share_order());
+    }
+
+    // The guard is asked about the records at the front of the share or eviction order until one may go, so a call
+    // costs at most one guard call per kept record.  Whatever the guard keeps, no record is let in past the bounds
     bool peer_database_impl::make_room_for(const potential_peer_record& record)
     {
+      if (counts_against_share(record))
+      {
+        const auto share = share_of(record);
+        if (size_t(std::distance(share.first, share.second)) >= GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE)
+        {
+          for (auto iter = share.first; iter != share.second; ++iter)
+            if (!is_kept(iter->endpoint))
+            {
+              dlog("evicting ${evicted} from the full share of its source ${source} for ${endpoint}",
+                   ("evicted", iter->endpoint)("source", *record.source)("endpoint", record.endpoint));
+              _potential_peer_set.get<source_share_index>().erase(iter);
+              return true;
+            }
+          return false;
+        }
+      }
       if (_potential_peer_set.size() < GRAPHENE_NET_MAX_PEERDB_SIZE)
         return true;
       const bool record_has_answered = has_answered(record);
@@ -412,7 +560,7 @@ namespace graphene { namespace net {
           return true;
         }
       }
-      return is_kept(record.endpoint);
+      return false;
     }
 
     void peer_database_impl::set_eviction_guard(std::function<bool(const fc::ip::endpoint&)> guard)

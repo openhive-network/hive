@@ -861,6 +861,7 @@ namespace graphene { namespace net {
       bool is_exempt_from_host_limit(const peer_connection* peer);
       bool is_operator_configured_peer(const peer_connection* peer);
       bool is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const;
+      fc::optional<fc::ip::address> get_peer_database_source(const peer_connection* peer);
       /// the active and handshaking connections, as select_connection_candidates() sees them
       std::vector<host_limited_connection> get_held_connections();
       bool is_outside_group_limits(const fc::ip::address& address) const;
@@ -876,7 +877,8 @@ namespace graphene { namespace net {
       void dial_new_host_for_connection_over_host_limit();
       void give_way_to_connection_under_host_limit(const peer_connection* new_peer);
       connection_spread get_active_connection_spread();
-      bool merge_address_info_with_potential_peer_database( const std::vector<address_info> addresses );
+      bool merge_address_info_with_potential_peer_database( const std::vector<address_info> addresses,
+                                                            const fc::optional<fc::ip::address>& source );
       void display_current_connections();
       uint32_t calculate_unsynced_block_count_from_all_peers();
       std::vector<item_hash_t> create_blockchain_synopsis_for_peer( const peer_connection* peer );
@@ -3218,6 +3220,16 @@ namespace graphene { namespace net {
       return false;
     }
 
+    // The source a record learned from @p peer is stored with (potential_peer_record::source): its remote address,
+    // none for a peer exempt from the per-host limit, whose records count against no share
+    fc::optional<fc::ip::address> node_impl::get_peer_database_source(const peer_connection* peer)
+    {
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      if (!remote_endpoint || is_exempt_from_host_limit(peer))
+        return fc::optional<fc::ip::address>();
+      return remote_endpoint->get_address();
+    }
+
     std::vector<host_limited_connection> node_impl::get_held_connections()
     {
       VERIFY_CORRECT_THREAD();
@@ -3414,9 +3426,10 @@ namespace graphene { namespace net {
            ("host", connection_host_of(refused_address))("limit", _node_configuration.maximum_connections_per_host));
     }
 
-    // merge addresses received from a peer into our database; a time they were seen that lies ahead is taken as now,
-    // as the database stores it
-    bool node_impl::merge_address_info_with_potential_peer_database(const std::vector<address_info> addresses)
+    // merge addresses received from a peer into our database, those new to it stored from @p source; a time they were
+    // seen that lies ahead is taken as now, as the database stores it
+    bool node_impl::merge_address_info_with_potential_peer_database(const std::vector<address_info> addresses,
+                                                                     const fc::optional<fc::ip::address>& source)
     {
       VERIFY_CORRECT_THREAD();
       bool new_information_received = false;
@@ -3431,6 +3444,7 @@ namespace graphene { namespace net {
           if (last_seen_time > updated_peer_record.last_seen_time)
             new_information_received = true;
           updated_peer_record.last_seen_time = std::max(last_seen_time, updated_peer_record.last_seen_time);
+          updated_peer_record.source = source;
           _potential_peer_db.update_entry(updated_peer_record);
         }
       }
@@ -4144,6 +4158,7 @@ namespace graphene { namespace net {
               if (endpoint_for_db)
               {
                 potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
+                updated_peer_record.source = get_peer_database_source(originating_peer);
                 _potential_peer_db.update_entry(updated_peer_record);
               }
               originating_peer->is_firewalled = firewalled_state::not_firewalled;
@@ -4412,7 +4427,8 @@ namespace graphene { namespace net {
             dlog("not storing ${endpoint} from ${peer}: a local address from a peer outside its network",
                  ("endpoint", address.remote_endpoint)("peer", relayed_from));
         }
-        bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses);
+        bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses,
+                                                                                        get_peer_database_source(originating_peer));
         if (new_information_received)
           trigger_p2p_network_connect_loop();
       }
@@ -4609,6 +4625,7 @@ namespace graphene { namespace net {
         {
           // mark the connection as successful in the database
           potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
+          updated_peer_record.source = get_peer_database_source(originating_peer);
           updated_peer_record.last_connection_disposition = last_connection_succeeded;
           // a completed handshake clears the retry backoff accumulated from earlier
           // failures or rejections
@@ -7826,6 +7843,7 @@ namespace graphene { namespace net {
                 {
                   potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
                   updated_peer_record.last_seen_time = fc::time_point::now();
+                  updated_peer_record.source = get_peer_database_source(originating_peer);
                   _potential_peer_db.update_entry(updated_peer_record);
                 }
               }
