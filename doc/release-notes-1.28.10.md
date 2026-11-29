@@ -1,8 +1,52 @@
 # Hive 1.28.10 release notes: what operators should know
 
-This release changes the peer-to-peer layer of `hived`. It needs no hardfork and no replay. Nodes of 1.28.8 and
-1.28.9-rc2 stay peers of 1.28.10 nodes. The points below are what an operator may notice, or may have to change in
-their configuration. `libraries/net/README.md` describes the p2p layer in full.
+This release changes the peer-to-peer layer of `hived`. It needs no hardfork, but the state must be rebuilt once: a
+1.28.10 node refuses the `shared_memory.bin` of 1.28.8 or 1.28.9-rc2 (see "Upgrading: the state must be rebuilt"
+below). Nodes of 1.28.8 and 1.28.9-rc2 stay peers of 1.28.10 nodes. The points below are what an operator may
+notice, or may have to change in their configuration. `libraries/net/README.md` describes the p2p layer in full.
+
+## Upgrading: the state must be rebuilt
+
+1.28.10 records the layout of every container in `shared_memory.bin` and checks it at each start. 1.28.8 and
+1.28.9-rc2 do not record it, so 1.28.10 refuses their state. It logs `The layout of <container> is not recorded in
+shared_memory_file: it was created by a build that does not record container layouts. A replay (or a snapshot load)
+is needed.` and exits with code 78. The block log is not affected. `doc/state-container-layouts.md` describes the
+check.
+
+The recommended upgrade is through a snapshot. Replaying the block log is the alternative.
+
+### Through a snapshot (recommended)
+
+The `state_snapshot` plugin must be enabled (`plugin = state_snapshot` in `config.ini`) in both builds. A snapshot is
+written to `<snapshot-root-dir>/<name>`; `snapshot-root-dir` defaults to `snapshot` under the data directory. Keep
+the rest of the configuration, the plugins included, the same for both steps.
+
+1. Stop the running 1.28.8 or 1.28.9-rc2 node.
+2. Start the same old build once more, so that it writes a snapshot of its state and exits before it syncs:
+
+   ```
+   hived -d <data-dir> --dump-snapshot=pre-1.28.10 --exit-before-sync
+   ```
+
+3. Start 1.28.10 on the same data directory, loading that snapshot:
+
+   ```
+   hived -d <data-dir> --load-snapshot=pre-1.28.10
+   ```
+
+   The load replaces the old state. The node then syncs the blocks it missed while it was down and follows the
+   network. Later starts need no option.
+
+4. Keep the `pre-1.28.10` snapshot until you are sure you will not go back (see "Going back to 1.28.8 or
+   1.28.9-rc2").
+
+With the docker image, pass the options as arguments to the container; the data directory inside it is
+`/home/hived/datadir`.
+
+### Through a replay
+
+Stop the old node and start 1.28.10 with `--force-replay`. It rebuilds the state from the block log and then syncs.
+A replay of mainnet takes much longer than a snapshot dump and load, and the node is down for all of it.
 
 ## Block requests are capped at 200 blocks
 
@@ -85,8 +129,30 @@ defaults. The other values are kept as the operator's. At start the node rewrite
 `hived` now logs a warning for each key of `p2p-parameters` it does not know, such as the removed
 `idle_peer_disconnect_timeout`, and goes on without it.
 
+## Block producers
+
+Upgrade the backup signing node first, while the primary keeps producing:
+
+1. On the backup node, do the snapshot upgrade above and wait until it is synced and follows the head.
+2. Switch the witness's signing key to the backup node (`witness_set_properties` or `update_witness`) and check that
+   it produces its blocks.
+3. Upgrade the primary node the same way, wait until it follows the head, and switch the signing key back.
+
+A node is down from the moment it is stopped until it has loaded the snapshot and caught up with the network: the
+time of the dump, plus the time of the load, plus the sync of the blocks produced meanwhile. Never let two nodes sign
+with the same key at once.
+
 ## Going back to 1.28.8 or 1.28.9-rc2
 
-A `node_config.json` rewritten in the new form may hold no `listen_endpoint`. A released node that reads such a
+An older build does not check the layout of the state. Never start 1.28.8 or 1.28.9-rc2 on state that 1.28.10
+created: it would read that state through the wrong layout. To go back, give the old build state of its own:
+
+- restore the copy of `shared_memory.bin` kept from before the upgrade, or
+- load the snapshot kept from before the upgrade into the old build: `hived -d <data-dir>
+  --load-snapshot=pre-1.28.10`.
+
+Then the old build syncs the blocks since. Keep the pre-upgrade snapshot until you are sure.
+
+A `node_config.json` rewritten by 1.28.10 may also hold no `listen_endpoint`. A released node that reads such a
 file listens on port 0, so peers cannot dial it. Before starting a released build on the same data directory, remove
 `node_config.json` (the node then makes a new key) or set `p2p-endpoint`.
