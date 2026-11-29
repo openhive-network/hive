@@ -390,13 +390,27 @@ before.
 
 ## The peer database
 
-`peer_database` holds at most `MAX_PEERDB_SIZE` records (1000), in memory as in `peers.json`. A new endpoint past it
-takes the place of the record seen least recently (`last_seen_time`, never later than now: a time a peer gives that
-lies ahead is stored, and loaded from the file, as now), but never that of an endpoint we hold a
-connection to (active, handshaking or closing) or one the operator configured (seed, add-node), and that of an endpoint
-that answered our dial only for another one that did; with no such place an endpoint only heard of is not stored, and
-a kept one is stored anyway. Its endpoint index is keyed with `p2p_endpoint_hash` (SipHash under the per-process key of
-`p2p_item_hash`); it is only searched, never walked.
+`peer_database` holds at most `MAX_PEERDB_SIZE` records (1000), in memory as in `peers.json`; the bound holds as each
+record is stored (`update_entry()`). A record is verified once we dialed its endpoint and it answered
+(`number_of_successful_connection_attempts`); a completed handshake on a connection the peer opened verifies nothing.
+Each record keeps `last_learned_time`, when this node last learned of the endpoint by its own clock (when it was first
+stored, or its `last_seen_time` advanced), and its `source`, the address of the peer that gave it to us in an address
+message or connected to us from it, as first stored. A new endpoint past the bound takes the place of the record
+learned least recently, an unverified one first (the `last_seen_time` a peer gives orders nothing; it is never later
+than now, a time that lies ahead being stored, and loaded from the file, as now), but never that of an endpoint we hold
+a connection to (active, handshaking or closing) or one the operator configured (seed, add-node), and that of a verified
+endpoint only for another verified one; with no such place the new endpoint is not stored, kept by the guard or not.
+
+Of the unverified records, at most `MAX_PEERDB_RECORDS_PER_SOURCE` (100) have a source in one group, an IPv4 /24 or an
+IPv6 /48; a new one past that takes the place of the group's record learned least recently that the guard doesn't
+keep, or is not stored. Records from a peer exempt from the per-host limit (`host_limit_exempt_subnets`, loopback by
+default, seeds, add-node) have no source and no share, and neither do those we came to know ourselves. The endpoint
+index is keyed with `p2p_endpoint_hash` (SipHash under the per-process key of `p2p_item_hash`); it is only searched,
+never walked.
+
+A `peers.json` with more records than the bound, as an older build may have written, is loaded down to it: the verified
+records first, then those learned most recently (a record with no `last_learned_time` counts as learned when last
+seen), each source group at most its share. One larger than `MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed.
 
 From an address message at most `MAX_ADDRESSES_PER_MESSAGE` addresses are taken (1000, a full peer database: released
 nodes answer an address request with their active connections, at most `maximum_number_of_connections`, 200 by
@@ -435,9 +449,9 @@ A record's `last_error`, and a connection's closing reason, keep the text of the
 `MAXIMUM_PEER_ERROR_FIELD_LENGTH` bytes (`bounded_peer_error()`); a rejection reason is cut to
 `MAXIMUM_REJECTION_REASON_LENGTH` before it is logged or recorded, a closing reason to `MAXIMUM_CLOSING_REASON_LENGTH`
 when it is read. A record written by an older build is cut the same way when it is loaded. A `peers.json` larger than
-`MAXIMUM_PEERDB_FILE_SIZE` is not parsed: the node starts with an empty database and warns. A record takes about 8 KB in
-the file when every byte of its error's text and `what()` needs escaping, and under 16 KB with every string of the
-error at its limit, so the file stays within `MAXIMUM_PEERDB_FILE_SIZE`. The write runs on the p2p thread; the worst
+`MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed: the node starts with an empty database and warns. A record takes about
+8 KB in the file when every byte of its error's text and `what()` needs escaping, and under 16 KB with every string of
+the error at its limit, so the file this build writes stays within `MAXIMUM_PEERDB_FILE_SIZE`. The write runs on the p2p thread; the worst
 case measured (`peer_database_tests/full_database_of_largest_records_is_written_within_the_file_limit`, 1000 records of
 7.7 KB, a Release build) took 210 ms.
 
@@ -616,7 +630,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_DEFAULT_DESIRED_CONNECTIONS` | `20` | connections | default desired_number_of_connections | inherited/reasoned |
 | `GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS` | `200` | connections | default maximum_number_of_connections | inherited/reasoned |
 | `GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME` | `30` | s | default peer_connection_retry_timeout | inherited/reasoned |
-| `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json; also bounds the node ids remembered per dialed address | inherited/reasoned |
+| `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json, held as each record is stored; also bounds the node ids remembered per dialed address | inherited/reasoned |
+| `GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE` | `100` | records | unverified records from one source group (IPv4 /24, IPv6 /48) | reasoned |
 | `GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES` | `15` | min | address request interval | inherited/reasoned |
 | `GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES` | `5` | min | firewall check interval | inherited/reasoned |
 | `GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS` | `4` | dials | test dials for firewall checks at a time, one per peer asking | reasoned |
@@ -627,7 +642,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH` | `1024` | bytes | text of an error kept in a peer record or as a closing reason | reasoned |
 | `GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH` | `128` | bytes | name, what() and log context strings of such an error | reasoned |
 | `GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH` | `MAXIMUM_CLOSING_REASON_LENGTH` | bytes | rejection reason logged and recorded | derived: GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH |
-| `GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE` | `(MAX_PEERDB_SIZE * 16 * 1024)` | bytes | larger peers.json is not parsed | derived: 16 KB a record |
+| `GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE` | `(MAX_PEERDB_SIZE * 16 * 1024)` | bytes | the most peers.json this build writes takes | derived: 16 KB a record |
+| `GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE` | `(4 * MAXIMUM_PEERDB_FILE_SIZE)` | bytes | larger peers.json is not parsed; a smaller one is loaded down to MAX_PEERDB_SIZE records | reasoned |
 | `GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE` | `MAX_PEERDB_SIZE` | addresses | taken from one address message | derived: a full peer database |
 | `GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE` | `(2 * MAX_ADDRESSES_PER_MESSAGE)` | addresses | taken from one connection in a minute | derived: two full messages |
 | `GRAPHENE_NET_CONNECT_LOOP_MINIMUM_INTERVAL_MS` | `1000` | ms | bounds how often the connect loop runs on triggers | reasoned |

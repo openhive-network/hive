@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -114,6 +115,30 @@ potential_peer_record answered( const endpoint& ep, uint32_t seen )
   potential_peer_record record( ep, fc::time_point_sec( seen ), graphene::net::last_connection_succeeded );
   record.number_of_successful_connection_attempts = 1;
   return record;
+}
+
+potential_peer_record heard_from( const endpoint& ep, const fc::ip::address& source )
+{
+  potential_peer_record record( ep, fc::time_point_sec( fc::time_point::now() ) );
+  record.source = source;
+  return record;
+}
+
+/// how many records of @p db that never answered our dial have a source of @p sources
+size_t records_from( const peer_database& db, const std::set<fc::ip::address>& sources )
+{
+  size_t count = 0;
+  for( auto iter = db.begin(); iter != db.end(); ++iter )
+    count += iter->source && sources.count( *iter->source ) && iter->number_of_successful_connection_attempts == 0 ? 1 : 0;
+  return count;
+}
+
+/// returns once the time a record is learned at (seconds) has passed the one it is now
+void wait_for_next_second()
+{
+  const fc::time_point_sec started( fc::time_point::now() );
+  while( fc::time_point_sec( fc::time_point::now() ) <= started )
+    fc::usleep( fc::milliseconds( 20 ) );
 }
 
 std::set<endpoint> endpoints_in( const peer_database& db )
@@ -224,7 +249,7 @@ BOOST_AUTO_TEST_CASE( long_error_written_by_older_build_is_cut_on_load )
   BOOST_CHECK_LE( fc::json::to_string( *loaded ).size(), max_record_json_size );
 }
 
-/// A peers.json larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE is not parsed: the database starts empty, with a warning
+/// A peers.json larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE is not parsed: the database starts empty, with a warning
 BOOST_AUTO_TEST_CASE( oversized_file_is_skipped_with_a_warning )
 {
   fc::temp_directory dir( hive::utilities::temp_directory_path() );
@@ -232,7 +257,7 @@ BOOST_AUTO_TEST_CASE( oversized_file_is_skipped_with_a_warning )
   {
     std::ofstream out( peers_file.string() );
     out << R"([{"endpoint":"192.168.1.10:2001","last_seen_time":"2026-01-01T00:00:00","last_connection_disposition":"never_attempted_to_connect","last_connection_attempt_time":"1970-01-01T00:00:00","number_of_successful_connection_attempts":0,"number_of_failed_connection_attempts":0})";
-    out << std::string( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE, ' ' ) << "]";
+    out << std::string( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE, ' ' ) << "]";
   }
 
   log_capture log;
@@ -245,7 +270,7 @@ BOOST_AUTO_TEST_CASE( oversized_file_is_skipped_with_a_warning )
   BOOST_CHECK( boost::algorithm::contains( warnings.front(), peers_file.generic_string() ) );
 }
 
-/// Past GRAPHENE_NET_MAX_PEERDB_SIZE records a new endpoint takes the place of the record seen least recently, never
+/// Past GRAPHENE_NET_MAX_PEERDB_SIZE records a new endpoint takes the place of the record learned least recently, never
 /// that of an endpoint the eviction guard keeps, nor that of one that answered for one only heard of
 BOOST_AUTO_TEST_CASE( full_database_evicts_the_oldest_record_not_kept )
 {
@@ -299,9 +324,9 @@ BOOST_AUTO_TEST_CASE( full_database_evicts_the_oldest_record_not_kept )
   for( size_t i = 0; i < fed.size(); ++i )
     BOOST_CHECK_EQUAL( stored.count( fed[ i ] ), i >= fed.size() - ( bound - 100 ) ? 1u : 0u );
 
-  // with no place left that a record only heard of may take, it is not stored; one that answered takes the oldest
-  // answering place (all seen at the same time, the first stored, which has the lowest address), and a kept one is
-  // stored whatever the size
+  // with no place left that a record only heard of may take, it is not stored, kept by the guard or not; one that
+  // answered takes the oldest answering place (all learned at the same time, the first stored, which has the lowest
+  // address)
   for( const endpoint& ep : stored )
     if( !kept.count( ep ) && !answering.count( ep ) )
     {
@@ -320,7 +345,9 @@ BOOST_AUTO_TEST_CASE( full_database_evicts_the_oldest_record_not_kept )
   const endpoint kept_newcomer = ipv4_endpoint( 0x0c000002, 2001 );
   kept.insert( kept_newcomer );
   db.update_entry( heard_of( kept_newcomer, 300000 ) );
-  BOOST_CHECK( db.lookup_entry_for_endpoint( kept_newcomer ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( kept_newcomer ) );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  kept.erase( kept_newcomer );
   for( const endpoint& ep : kept )
     BOOST_CHECK( db.lookup_entry_for_endpoint( ep ) );
   db.close();
@@ -533,6 +560,199 @@ BOOST_AUTO_TEST_CASE( last_seen_time_ahead_is_stored_as_now )
   const fc::optional<potential_peer_record> record = loaded.lookup_entry_for_endpoint( ipv4_endpoint( 0x0c000000, 2001 ) );
   BOOST_REQUIRE( record.valid() );
   BOOST_CHECK_LE( record->last_seen_time.sec_since_epoch(), fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() );
+}
+
+/// Records learned from one source, however many, take at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE places, the
+/// /24 of an IPv4 source (and the /48 of an IPv6 one) counted as one source, and never one past
+/// GRAPHENE_NET_MAX_PEERDB_SIZE, kept by the eviction guard or not; the records that answered our dial and those from
+/// other sources stay. A completed handshake on a connection the peer opened makes no record one that answered
+BOOST_AUTO_TEST_CASE( one_source_keeps_to_its_share )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  const uint32_t share = GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE;
+  peer_database db;
+  // the endpoints at port 3000 are those of connections held
+  db.set_eviction_guard( []( const endpoint& ep ) { return ep.port() == 3000; } );
+  db.open( dir.path() / "peers.json" );
+
+  std::set<endpoint> answering, from_others;
+  for( uint32_t i = 0; i < 200; ++i )
+  {
+    answering.insert( ipv4_endpoint( 0x0a000000 + ( i << 8 ), 2001 ) );
+    db.update_entry( answered( *answering.rbegin(), 1000 ) );
+  }
+  // ten other sources, 198.18.0.1 to 198.18.9.1, each under its share
+  for( uint32_t i = 0; i < bound - 200 - share; ++i )
+  {
+    from_others.insert( ipv4_endpoint( 0x0c000000 + ( i << 8 ), 2001 ) );
+    db.update_entry( heard_from( *from_others.rbegin(), fc::ip::address( 0xc6120001 + ( ( i % 10 ) << 8 ) ) ) );
+  }
+  // one whose own connection to us completed its handshake
+  const endpoint inbound_only = ipv4_endpoint( 0x0d000001, 2001 );
+  potential_peer_record inbound_record = heard_from( inbound_only, fc::ip::address( "198.51.100.7" ) );
+  inbound_record.last_connection_disposition = graphene::net::last_connection_succeeded;
+  db.update_entry( inbound_record );
+  wait_for_next_second();
+
+  // three of them from connections held
+  const std::set<fc::ip::address> flooding = { fc::ip::address( "198.51.100.7" ), fc::ip::address( "198.51.100.200" ) };
+  for( uint32_t i = 0; i < 15000; ++i )
+  {
+    const endpoint ep = ipv4_endpoint( 0x0b000000 + i, i < 3 ? 3000 : 2001 );
+    db.update_entry( heard_from( ep, i % 2 ? *flooding.begin() : *flooding.rbegin() ) );
+    BOOST_REQUIRE_LE( db.size(), size_t( bound ) );
+  }
+
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  BOOST_CHECK_EQUAL( records_from( db, flooding ), size_t( share ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( inbound_only ) );
+  // those of the connections held and the newest
+  for( uint32_t i = 0; i < 3; ++i )
+    BOOST_CHECK( db.lookup_entry_for_endpoint( ipv4_endpoint( 0x0b000000 + i, 3000 ) ) );
+  for( uint32_t i = 15000 - ( share - 3 ); i < 15000; ++i )
+    BOOST_CHECK( db.lookup_entry_for_endpoint( ipv4_endpoint( 0x0b000000 + i, 2001 ) ) );
+  const std::set<endpoint> stored = endpoints_in( db );
+  for( const endpoint& ep : answering )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), "answering " << std::string( ep ) << " was evicted" );
+  for( const endpoint& ep : from_others )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), std::string( ep ) << " of another source was evicted" );
+
+  // the /48 of an IPv6 source is one source
+  const std::set<fc::ip::address> ipv6_flooding = { fc::ip::address( "2001:db8:1:1::1" ), fc::ip::address( "2001:db8:1:2::1" ) };
+  for( uint32_t i = 0; i < 2 * share; ++i )
+    db.update_entry( heard_from( ipv4_endpoint( 0x0e000000 + i, 2001 ), i % 2 ? *ipv6_flooding.begin() : *ipv6_flooding.rbegin() ) );
+  BOOST_CHECK_EQUAL( records_from( db, ipv6_flooding ), size_t( share ) );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+
+  // a record of the share that answers our dial leaves it, keeping its source, and keeps its place
+  const endpoint dialed = ipv4_endpoint( 0x0e000000 + 2 * share - 1, 2001 );
+  BOOST_REQUIRE( db.lookup_entry_for_endpoint( dialed ) );
+  db.update_entry( answered( dialed, 2000 ) );
+  BOOST_CHECK_EQUAL( records_from( db, ipv6_flooding ), size_t( share - 1 ) );
+  for( uint32_t i = 0; i < share; ++i )
+    db.update_entry( heard_from( ipv4_endpoint( 0x0f000000 + i, 2001 ), *ipv6_flooding.begin() ) );
+  BOOST_CHECK_EQUAL( records_from( db, ipv6_flooding ), size_t( share ) );
+  const fc::optional<potential_peer_record> dialed_record = db.lookup_entry_for_endpoint( dialed );
+  BOOST_REQUIRE( dialed_record );
+  BOOST_CHECK( dialed_record->source && *dialed_record->source == *ipv6_flooding.begin() );
+  for( const endpoint& ep : answering )
+    BOOST_CHECK_MESSAGE( db.lookup_entry_for_endpoint( ep ), "answering " << std::string( ep ) << " was evicted" );
+  db.close();
+}
+
+/// Records are evicted in the order this node learned them, by its own clock: a time a peer gives (last_seen_time),
+/// far ahead or long past, moves no record in it, and one that never answered our dial goes before older ones that did
+BOOST_AUTO_TEST_CASE( eviction_ignores_the_time_a_peer_gives )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  const uint32_t ahead = fc::time_point_sec( fc::time_point::now() + fc::days( 365 ) ).sec_since_epoch();
+  peer_database db;
+  db.open( dir.path() / "peers.json" );
+
+  const endpoint learned_first = ipv4_endpoint( 0x0a000000, 2001 );
+  db.update_entry( heard_of( learned_first, fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() ) );
+  std::set<endpoint> answering;
+  for( uint32_t i = 1; i < bound - 2; ++i )
+  {
+    answering.insert( ipv4_endpoint( 0x0a000000 + i, 2001 ) );
+    db.update_entry( answered( *answering.rbegin(), 1000 ) );
+  }
+  wait_for_next_second();
+  const endpoint said_long_past = ipv4_endpoint( 0x0b000000, 2001 );
+  const endpoint said_ahead = ipv4_endpoint( 0x0b000001, 2001 );
+  db.update_entry( heard_of( said_long_past, 1 ) );
+  db.update_entry( heard_of( said_ahead, ahead ) );
+  BOOST_REQUIRE_EQUAL( db.size(), size_t( bound ) );
+
+  // the one learned first goes first, though seen most recently by what it says
+  const endpoint newcomer = ipv4_endpoint( 0x0c000000, 2001 );
+  db.update_entry( heard_of( newcomer, fc::time_point_sec( fc::time_point::now() ).sec_since_epoch() ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( learned_first ) );
+  BOOST_CHECK( db.lookup_entry_for_endpoint( said_long_past ) );
+  BOOST_CHECK( db.lookup_entry_for_endpoint( said_ahead ) );
+
+  // one that answered evicts those that never did, newer as they are, and no answering one
+  db.update_entry( answered( ipv4_endpoint( 0x0c000001, 2001 ), 1000 ) );
+  db.update_entry( answered( ipv4_endpoint( 0x0c000002, 2001 ), 1000 ) );
+  db.update_entry( answered( ipv4_endpoint( 0x0c000003, 2001 ), 1000 ) );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( said_long_past ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( said_ahead ) );
+  BOOST_CHECK( !db.lookup_entry_for_endpoint( newcomer ) );
+  for( const endpoint& ep : answering )
+    BOOST_CHECK_MESSAGE( db.lookup_entry_for_endpoint( ep ), "answering " << std::string( ep ) << " was evicted" );
+  db.close();
+}
+
+/// A peers.json holding more records than GRAPHENE_NET_MAX_PEERDB_SIZE, and larger than this build writes, is loaded
+/// down to the bound: the records that answered our dial, then those learned most recently (a record with no time
+/// learned, as an older build wrote it, counting as learned when last seen), each source at most its share
+BOOST_AUTO_TEST_CASE( oversized_database_file_loads_the_best_records )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const fc::path peers_file = dir.path() / "peers.json";
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  const uint32_t share = GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE;
+  std::vector<potential_peer_record> records;
+  std::set<endpoint> answering, newest, older, from_one_source;
+  // unverified records seen most recently come first in the order the file is written in
+  for( uint32_t i = 0; i < 3 * bound; ++i )
+  {
+    potential_peer_record record = heard_of( ipv4_endpoint( 0x0b000000 + i, 2001 ), 2000000 );
+    record.last_learned_time = fc::time_point_sec( 1000000 + i );
+    ( i >= 3 * bound - ( bound - 300 - share ) ? newest : older ).insert( record.endpoint );
+    records.push_back( record );
+  }
+  for( uint32_t i = 0; i < 2 * share; ++i )
+  {
+    potential_peer_record record = heard_of( ipv4_endpoint( 0x0c000000 + i, 2001 ), 2000000 );
+    record.last_learned_time = fc::time_point_sec( 1500000 + i );
+    record.source = fc::ip::address( "198.51.100.7" );
+    from_one_source.insert( record.endpoint );
+    records.push_back( record );
+  }
+  for( uint32_t i = 0; i < 300; ++i )
+  {
+    // with no time learned
+    records.push_back( answered( ipv4_endpoint( 0x0a000000 + i, 2001 ), 1000 ) );
+    answering.insert( records.back().endpoint );
+  }
+  // a record of an endpoint that only connected to us
+  potential_peer_record inbound_only = heard_of( ipv4_endpoint( 0x0d000000, 2001 ), 1000 );
+  inbound_only.last_connection_disposition = graphene::net::last_connection_succeeded;
+  records.push_back( inbound_only );
+  fc::json::save_to_file( records, peers_file );
+  {
+    // larger than what this build writes
+    std::string content;
+    {
+      std::ifstream in( peers_file.string() );
+      content.assign( std::istreambuf_iterator<char>( in ), std::istreambuf_iterator<char>() );
+    }
+    content.insert( content.rfind( ']' ), std::string( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE, ' ' ) );
+    write_file( peers_file, content );
+  }
+  BOOST_REQUIRE_GT( fc::file_size( peers_file ), uint64_t( GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE ) );
+
+  peer_database db;
+  db.open( peers_file );
+  BOOST_CHECK_EQUAL( db.size(), size_t( bound ) );
+  const std::set<endpoint> stored = endpoints_in( db );
+  for( const endpoint& ep : answering )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), "answering " << std::string( ep ) << " was not loaded" );
+  for( const endpoint& ep : newest )
+    BOOST_CHECK_MESSAGE( stored.count( ep ), "newest " << std::string( ep ) << " was not loaded" );
+  for( const endpoint& ep : older )
+    BOOST_CHECK_MESSAGE( !stored.count( ep ), "older " << std::string( ep ) << " was loaded" );
+  BOOST_CHECK_EQUAL( records_from( db, { fc::ip::address( "198.51.100.7" ) } ), size_t( share ) );
+  // the newest of that source
+  BOOST_CHECK( stored.count( ipv4_endpoint( 0x0c000000 + 2 * share - 1, 2001 ) ) );
+  BOOST_CHECK( !stored.count( ipv4_endpoint( 0x0c000000, 2001 ) ) );
+  BOOST_CHECK( !stored.count( inbound_only.endpoint ) );
+  // the time learned of a record with none is the time it was last seen
+  BOOST_CHECK( db.lookup_entry_for_endpoint( *answering.begin() )->last_learned_time == fc::time_point_sec( 1000 ) );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

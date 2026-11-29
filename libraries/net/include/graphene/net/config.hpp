@@ -98,12 +98,27 @@
 #define GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS                 200
 #define GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME      30 // seconds
 /**
- * The peer database holds at most GRAPHENE_NET_MAX_PEERDB_SIZE records, in memory and in peers.json.  A new endpoint
- * past it takes the place of the record seen least recently (last_seen_time), but never that of an endpoint we hold a
- * connection to or the operator configured (seed, add-node), and that of an endpoint that answered our dial only for
- * another one that did; with no such place it is not stored (peer_database::update_entry()).
+ * The peer database holds at most GRAPHENE_NET_MAX_PEERDB_SIZE records, in memory and in peers.json, and the bound holds
+ * as each record is stored.  A record is verified once we dialed its endpoint and it answered
+ * (number_of_successful_connection_attempts); any other is unverified.  A new endpoint past the bound takes the place of
+ * the record learned least recently by our own clock (last_learned_time, never the last_seen_time a peer gives), an
+ * unverified one first; an unverified newcomer takes only an unverified place.  An endpoint we hold a connection to or
+ * the operator configured (seed, add-node) is never evicted, but takes no place past the bound either; with no place a
+ * newcomer is not stored (peer_database::update_entry()).
+ * Basis: inherited (the bound releases load peers.json to).
  */
 #define GRAPHENE_NET_MAX_PEERDB_SIZE                           1000
+/**
+ * Of the unverified records, at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE have a source in one group: an IPv4 /24
+ * (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) or an IPv6 /GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH,
+ * the source being the address of the peer that gave us the endpoint in an address message, or that connected to us
+ * from it.  A new one past the share takes the place of the group's record learned least recently.  Records from a
+ * peer exempt from the per-host limit (host_limit_exempt_subnets, seeds, add-node) have no source and no share, and
+ * neither do those we came to know ourselves.  So no source holds more than a tenth of the database, and verified
+ * records are never evicted for unverified ones.
+ * Basis: reasoned (a peer's address message lists its active connections, a few dozen in normal operation).
+ */
+#define GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE             100
 #define GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES 15
 #define GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES   5
 /**
@@ -138,12 +153,19 @@
 #define GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH           128
 #define GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH           GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH
 /**
- * A peers.json larger than this is not parsed: the node starts with an empty peer database and says so.  A record
- * written by this build takes about 8 KB when every byte of its error's text and what() is escaped in JSON (measured:
- * 7.7 KB), under 16 KB with every string of the error at its limit.
+ * The most bytes the peers.json this build writes takes.  A record written by this build takes about 8 KB when every
+ * byte of its error's text and what() is escaped in JSON (measured: 7.7 KB), under 16 KB with every string of the error
+ * at its limit.
  * Basis: derived (GRAPHENE_NET_MAX_PEERDB_SIZE records of 16 KB).
  */
 #define GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE                  (GRAPHENE_NET_MAX_PEERDB_SIZE * 16 * 1024)
+/**
+ * A peers.json larger than this is not parsed: the node starts with an empty peer database and says so.  A smaller one
+ * holding more than GRAPHENE_NET_MAX_PEERDB_SIZE records, as an older build may have written, is loaded down
+ * to the bound (peer_database::open()).  Parsing takes a few times the file's size in memory, once at start.
+ * Basis: reasoned (four times what this build writes, tens of thousands of records as older builds write them).
+ */
+#define GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE             (4 * GRAPHENE_NET_MAXIMUM_PEERDB_FILE_SIZE)
 /**
  * Of an address message, at most GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE addresses are taken, and at most
  * GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE from one connection in a minute; the others are ignored, and the
