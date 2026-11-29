@@ -349,7 +349,10 @@ it hasn't validated), unrequested items, oversized inventory or requests, and th
 per-host limit at hello. A sync message (fetch_blockchain_item_ids, blockchain_item_ids_inventory) of an item type
 other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MAX_BLOCK_IDS_PER_INVENTORY`, ends the
 connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
-over `MAX_BLOCK_IDS_TO_GET_PER_PEER`.
+over `MAX_BLOCK_IDS_TO_GET_PER_PEER`. A synopsis of more than `LONG_BLOCKCHAIN_SYNOPSIS_IDS` ids (honest nodes send at
+most 34) is counted against its sender for `LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC`: past
+`MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES` counted it is left unanswered and the sender is demoted as a block source,
+past `MAX_LONG_BLOCKCHAIN_SYNOPSES` the connection ends.
 
 Inbound connections are admitted at accept (`node_impl::get_inbound_connection_refusal()`). An address in
 `host_limit_exempt_subnets` is always taken on and is neither counted nor closed below. The others that hold no slot,
@@ -748,6 +751,10 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST` | `MAX_BLOCKS_PER_PEER_DURING_SYNCING` | blocks | largest block request accepted | derived |
 | `GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH` | `20000` | ids | sync id prefetch | inherited/reasoned |
 | `GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS` | `1000` | ids | longest fetch_blockchain_item_ids synopsis accepted (honest: at most 34, 29 on mainnet) | reasoned |
+| `GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS` | `64` | ids | a longer synopsis is counted against its sender | derived: about twice the longest honest synopsis (34) |
+| `GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC` | `60` | s | how long a long synopsis is counted | reasoned |
+| `GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES` | `2` | synopses | long synopses per window answered; later ones unanswered, sender demoted as a block source | derived: honest nodes send none |
+| `GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES` | `10` | synopses | long synopses per window before the connection ends | derived: honest nodes send none |
 | `GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY` | `10000` | ids | longest blockchain_item_ids_inventory accepted (the sender's page, `DEFAULT_MAX_BLOCK_IDS_TO_FETCH`) | derived |
 | `GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER` | `(MIN_BLOCK_IDS_TO_PREFETCH + 4 * MAX_BLOCK_IDS_PER_INVENTORY)` | ids | sync block ids kept per peer | derived |
 | `GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_HANDLE_AT_ONE_TIME` | `200` | blocks | sync blocks in processing | inherited/reasoned |

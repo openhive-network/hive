@@ -701,6 +701,22 @@ namespace graphene { namespace net {
   };
 
   /**
+   * The long fetch_blockchain_item_ids synopses (more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids) a peer sent,
+   * each forgotten GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC after it came.  The connection ends past
+   * GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES, so few are kept.  All calls in time order, from one thread.
+   */
+  class long_synopses
+  {
+  public:
+    /// Records one received at @p now; returns how many are not yet forgotten, this one included
+    uint32_t record(fc::time_point now);
+
+  private:
+    /// when each one not yet forgotten came, oldest first
+    std::deque<fc::time_point> _times;
+  };
+
+  /**
    * The item_not_available answers peers gave for items they advertised, waiting to be judged: one is a strike only
    * if another peer delivers the item and the chain accepts it within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC of
    * the answer (see GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC); an answer for an item nobody delivers is forgotten
