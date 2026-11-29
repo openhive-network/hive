@@ -628,7 +628,8 @@ namespace graphene { namespace net {
 
   /**
    * Whether a hello from @p peer_node_id must be rejected as a duplicate when this node, @p my_node_id,
-   * already holds another connection to that node id (or the id is our own).
+   * already holds another connection to the node with the hello's key.  Which node it is the key tells;
+   * the ids only order the two ends, as released nodes order them.
    *
    * Of two nodes that open several connections to each other at once (a dual-stack seed dialed on
    * both address families, or both nodes dialing each other), only the one with the lower node id

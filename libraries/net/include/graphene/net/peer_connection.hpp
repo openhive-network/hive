@@ -67,11 +67,11 @@ namespace graphene { namespace net
 
       // if we're coordinating a firewall check for another node, these are the helper
       // nodes we've already had do the test (if this structure is still relevant, that
-      // that means they have all had indeterminate results
+      // that means they have all had indeterminate results), by node key
       std::set<node_id_t> nodes_already_tested;
 
       // If we're a just a helper node, this is the node we report back to
-      // when we have a result
+      // when we have a result, by node key
       node_id_t        requesting_peer;
     };
 
