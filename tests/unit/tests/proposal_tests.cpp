@@ -3837,6 +3837,115 @@ BOOST_AUTO_TEST_CASE( proposals_removing_with_threshold_after_pop_block )
   FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( proposals_removing_after_resize_and_pop_block )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposals marked `removed` are swept after a resize of the state file and pop_block restoring them" );
+
+    ACTORS( HIVE_asset( 50'000 ), (a00)(a01)(a02)(a03)(a04)(a05) ); // extra vesting to cover RC costs of proposals
+    generate_block();
+
+    set_price_feed( HBD_price( 1000, 1000 ) );
+    generate_block();
+
+    auto receiver = db->get_treasury_name();
+    auto start_date = db->head_block_time() + fc::days( 100 );
+    auto end_date = start_date + fc::days( 101 );
+    auto daily_pay = HBD_asset( 100 );
+
+    const auto nr_proposals = 10;
+    std::vector< int64_t > proposals_id;
+
+    std::vector< std::pair< std::string, fc::ecc::private_key > > voters = {
+      { "a00", a00_private_key }, { "a01", a01_private_key }, { "a02", a02_private_key },
+      { "a03", a03_private_key }, { "a04", a04_private_key }, { "a05", a05_private_key } };
+
+    for( const auto& voter : voters )
+    {
+      ISSUE_FUNDS( voter.first, HBD_asset( 10'000'000 ) );
+    }
+
+    for( auto i = 0; i < nr_proposals; ++i )
+    {
+      proposals_id.push_back( create_proposal( "a00", receiver, start_date, end_date, daily_pay, a00_private_key, a00_post_key ) );
+      generate_block();
+    }
+    // stays in place, so proposal_index can be changed and undone at will
+    const int64_t kept_id = create_proposal( "a01", receiver, start_date, end_date, daily_pay, a01_private_key, a01_post_key );
+    generate_block();
+
+    std::vector< int64_t > v1( proposals_id.begin(), proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER );
+    std::vector< int64_t > v2( proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER, proposals_id.end() );
+
+    for( const auto& voter : voters )
+    {
+      vote_proposal( voter.first, v1, true/*approve*/, voter.second );
+      generate_block();
+      vote_proposal( voter.first, v2, true/*approve*/, voter.second );
+      generate_block();
+    }
+
+    // the indexes live in the state file, so they are looked up again after it is remapped
+    auto count_proposals = [&]()
+    {
+      return calc_proposals( db->get_index< proposal_index >().indices().get< by_proposal_id >(), proposals_id );
+    };
+    auto count_votes = [&]()
+    {
+      return calc_votes( db->get_index< proposal_vote_index >().indices().get< by_proposal_voter >(), proposals_id );
+    };
+
+    auto undo_change_of_proposals = [&]()
+    {
+      auto session = db->start_undo_session();
+      db->modify( *find_proposal( kept_id ), []( proposal_object& p ) { ++p.total_votes; } );
+      session.undo();
+    };
+
+    remove_proposal( "a00", flat_set< int64_t >( v1.begin(), v1.end() ), a00_private_key );
+    remove_proposal( "a00", flat_set< int64_t >( v2.begin(), v2.end() ), a00_private_key );
+    generate_block();
+    const auto proposals_after_first_sweep = count_proposals();
+    const auto votes_after_first_sweep = count_votes();
+    BOOST_REQUIRE_GT( proposals_after_first_sweep, 0 );
+
+    generate_block();
+    BOOST_REQUIRE_EQUAL( count_proposals(), 0 );
+    undo_change_of_proposals(); // so the hint below is set at a nonzero count
+    generate_block(); // sweep finds nothing
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    generate_block(); // sweep is skipped
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    const uint64_t hint_count = db->get_undo_change_count< proposal_index >();
+    BOOST_REQUIRE_GT( hint_count, 0u );
+
+    db->resize( 2 * db->get_max_memory() );
+    BOOST_REQUIRE( db->may_have_removed_proposals() );
+
+    // bring the count of the rebuilt index wrapper back to the value the hint was set at, the last step restoring
+    // proposals marked `removed`
+    BOOST_REQUIRE_EQUAL( db->get_undo_change_count< proposal_index >(), 0u );
+    for( uint64_t i = 1; i < hint_count; ++i )
+      undo_change_of_proposals();
+    db->pop_block();
+    db->pop_block();
+    db->pop_block(); // restores proposals marked `removed` that this block swept
+    BOOST_REQUIRE_EQUAL( db->get_undo_change_count< proposal_index >(), hint_count );
+    BOOST_REQUIRE_EQUAL( count_proposals(), proposals_after_first_sweep );
+    BOOST_REQUIRE_EQUAL( count_votes(), votes_after_first_sweep );
+    BOOST_CHECK( db->may_have_removed_proposals() );
+
+    generate_block();
+    BOOST_CHECK_EQUAL( count_proposals(), 0 );
+    BOOST_CHECK_EQUAL( count_votes(), 0 );
+    BOOST_CHECK( exist_proposal( kept_id ) );
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE( proposal_marked_removed_must_have_ended )
 {
   try
