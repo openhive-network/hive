@@ -35,12 +35,15 @@ the rest of the configuration, the plugins included, the same for both steps.
    ```
 
    The load replaces the old state. The node then syncs the blocks it missed while it was down and follows the
-   network. Later starts need no option.
+   network.
 
-4. Keep the `pre-1.28.10` snapshot until you are sure you will not go back (see "Going back to 1.28.8 or
+4. Restart it later without `--load-snapshot`: later starts need no option. Starting again with the option would
+   load the old snapshot once more.
+
+5. Keep the `pre-1.28.10` snapshot until you are sure you will not go back (see "Going back to 1.28.8 or
    1.28.9-rc2").
 
-With the docker image, pass the options as arguments to the container; the data directory inside it is
+This procedure, and the way back below, were run on the release gate before the release. With the docker image, pass the options as arguments to the container; the data directory inside it is
 `/home/hived/datadir`.
 
 ### Through a replay
@@ -116,6 +119,30 @@ then on time again. Builds before this release show the same delay.
 A node that relays transactions it held back during a flood releases them as fast as blocks include what it relayed.
 Pacing that release more slowly was deferred to after 1.28.10.
 
+## Account history and HAF data: delegate_rc is reported as its own operation
+
+A `delegate_rc_operation` sent inside a `custom_json_operation` (the only way before HF29) is now reported as an
+operation of its own, right after the `custom_json_operation` that carries it, with the carrier's `op_in_trx`. This
+holds for every block since HF26. Operation 37 is named `delegate_rc_operation`. Account history and HAF data built by
+1.28.10 therefore differ from those built by 1.28.9-rc2 or earlier for every block since HF26 that holds such a
+`custom_json`:
+
+- An API node whose account history was built by an older build serves the old form for past blocks and the new
+  form for new ones until it rebuilds its account history (replay, or a snapshot made by 1.28.10).
+- A HAF database built by an older build holds the old form. Rebuild it from 1.28.10, or make the applications that
+  read it handle both forms (an operation 37 row after the carrying `custom_json` row, with the same `op_in_trx`).
+
+## Not in this release
+
+Two known limits of syncing are not addressed in 1.28.10 and are planned for a later release:
+
+- While a node syncs, a peer that is slow to deliver the blocks it was asked for can delay the node's progress
+  through that batch for some time, because a requested block is asked of a second peer only after the first one
+  delivers nothing for several seconds. After the upgrade, start block producers with peers you know until they are
+  in sync.
+- The number of blocks a syncing node lists as still to fetch is bounded by the id lists it receives, not by a
+  separate limit.
+
 ## node_config.json keeps only what the operator set
 
 `node_config.json` in the p2p data directory used to hold the whole p2p configuration of the build that first wrote
@@ -144,8 +171,8 @@ with the same key at once.
 
 ## Going back to 1.28.8 or 1.28.9-rc2
 
-An older build does not check the layout of the state. Never start 1.28.8 or 1.28.9-rc2 on state that 1.28.10
-created: it would read that state through the wrong layout. To go back, give the old build state of its own:
+Do not start 1.28.8 or 1.28.9-rc2 on state that 1.28.10 created: it cannot use it. 1.28.9-rc2 refuses it and exits
+with code 78; 1.28.8 stops at an assertion and exits with code 255. To go back, give the old build state of its own:
 
 - restore the copy of `shared_memory.bin` kept from before the upgrade, or
 - load the snapshot kept from before the upgrade into the old build: `hived -d <data-dir>
