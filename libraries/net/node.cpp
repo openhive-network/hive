@@ -433,6 +433,7 @@ namespace graphene { namespace net {
       /// parsed from _node_configuration.host_limit_exempt_subnets: not limited by maximum_connections_per_host at all
       std::vector<address_subnet> _host_limit_exempt_subnets;
       fc::time_point _last_shared_inbound_host_warning_time;
+      fc::time_point _last_shared_node_key_warning_time;
       /// inbound connections closed at accept (get_inbound_connection_refusal()) since the last warning about them
       uint32_t _refused_inbound_connections_since_warning = 0;
       /// handshaking inbound connections closed to make room for a new one since that warning
@@ -859,6 +860,8 @@ namespace graphene { namespace net {
 
       bool is_already_connected_to_id(const node_id_t& node_id);
       bool is_already_connected_to_key(const node_id_t& node_public_key);
+      bool is_hello_from_self(const peer_connection* peer) const;
+      void warn_of_node_sharing_our_key(const peer_connection* peer);
       /// remote addresses of the active and handshaking connections; with @p accepted_only, of those whose hello we accepted
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
       bool is_exempt_from_host_limit(const peer_connection* peer);
@@ -3166,8 +3169,29 @@ namespace graphene { namespace net {
       return false;
     }
 
+    // Whether @p peer's hello carries our key and our node id, which only a connection to ourselves does: the key alone
+    // is also that of a node sharing it.  The node id can be compared once the key is proven
+    bool node_impl::is_hello_from_self(const peer_connection* peer) const
+    {
+      return peer->node_public_key == _node_public_key && peer->node_id == _node_id;
+    }
+
+    void node_impl::warn_of_node_sharing_our_key(const peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      if (_last_shared_node_key_warning_time != fc::time_point() &&
+          now - _last_shared_node_key_warning_time < fc::seconds(GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC))
+        return;
+      _last_shared_node_key_warning_time = now;
+      wlog("Peer ${peer} (node id ${id}) uses this node's key ${key}, so it is refused: each node needs a key of its own. "
+           "Give one of the two another private_key (in node_config.json in its p2p data directory, or in p2p-parameters); "
+           "a node whose node_config.json holds none generates one at start",
+           ("peer", peer->get_remote_endpoint())("id", peer->node_id)("key", peer->node_public_key));
+    }
+
     // Whether @p node_public_key is our key or that of an active or handshaking connection: a hello naming it comes from
-    // ourselves or from a node we hold a connection to
+    // ourselves, a node sharing our key or a node we hold a connection to
     bool node_impl::is_already_connected_to_key(const node_id_t& node_public_key)
     {
       VERIFY_CORRECT_THREAD();
@@ -4079,20 +4103,36 @@ namespace graphene { namespace net {
         {
 
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
-          if (originating_peer->node_public_key == _node_public_key)
+          if (is_hello_from_self(originating_peer))
+          {
             send_connection_rejected_message(originating_peer,
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::connected_to_self,
                                              "I'm connecting to myself");
+            wlog("Received a hello_message from peer ${peer} with my own key and node id, rejection",
+                 ("peer", originating_peer->get_remote_endpoint()));
+          }
+          else if (originating_peer->node_public_key == _node_public_key)
+          {
+            // a node with our key and a node id of its own is another node, so its endpoint is not ours; the code is
+            // one any dialer counts as a failed attempt, so it backs off
+            send_connection_rejected_message(originating_peer,
+                                             originating_peer->get_socket().remote_endpoint(),
+                                             rejection_reason_code::unspecified,
+                                             "You use my node key; each node needs a key of its own");
+            warn_of_node_sharing_our_key(originating_peer);
+          }
           else
+          {
             send_connection_rejected_message(originating_peer,
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::already_connected,
                                              "I'm already connected to you");
-          wlog("Received a hello_message from peer ${peer} that I'm already connected to (with key ${key}, id ${id}), rejection",
-               ("peer", originating_peer->get_remote_endpoint())
-               ("key", originating_peer->node_public_key)
-               ("id", originating_peer->node_id));
+            wlog("Received a hello_message from peer ${peer} that I'm already connected to (with key ${key}, id ${id}), rejection",
+                 ("peer", originating_peer->get_remote_endpoint())
+                 ("key", originating_peer->node_public_key)
+                 ("id", originating_peer->node_id));
+          }
         }
         else if (!is_exempt_from_host_limit(originating_peer) &&
                  exceeds_connections_per_host(originating_peer->get_socket().remote_endpoint().get_address(),
@@ -4315,7 +4355,8 @@ namespace graphene { namespace net {
 
         if (connection_rejected_message_received.reason_code == rejection_reason_code::connected_to_self)
         {
-          if (dialed)
+          // only a dial that reached us is ours: its hello, which comes before the rejection, carries our key and node id
+          if (dialed && is_hello_from_self(originating_peer))
           {
             // the endpoint we dialed, which may not be the one the socket reports (0.0.0.0 is reported as the
             // loopback address it reached), and the one the socket reports
@@ -6409,7 +6450,7 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       if (node_public_key == _node_public_key)
-        return; // connected_to_self remembers the endpoint as our own instead
+        return; // connected_to_self remembers the endpoint as our own instead, and a node sharing our key is refused
       if (_node_public_key_by_dialed_endpoint.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE && !_node_public_key_by_dialed_endpoint.count(endpoint))
       {
         for (auto iter = _node_public_key_by_dialed_endpoint.begin(); iter != _node_public_key_by_dialed_endpoint.end();)
@@ -7552,7 +7593,7 @@ namespace graphene { namespace net {
             dlog("passing message containing transaction ${trx} to client", ("trx", full_transaction->get_transaction_id()));
             transaction_completion completion{full_transaction, message_hash, message_receive_time, originating_peer->node_id,
                                               originating_peer->node_public_key, submitted_time};
-            _delegate->submit_transaction(full_transaction, originating_peer->node_id,
+            _delegate->submit_transaction(full_transaction, originating_peer->node_public_key,
               [completions = _transaction_completions, completion](const fc::exception_ptr& error, bool relay, bool ignored) {
                 transaction_completion validated = completion;
                 validated.validated_time = fc::time_point::now();

@@ -351,7 +351,8 @@ namespace graphene { namespace net {
           *
           *  Transactions are validated in the order they are submitted, but for fast-confirms, which the client may
           *  validate ahead of the others.  Once one is validated, @p on_validated is called; if it reports no error,
-          *  the transaction is safe to broadcast on.  @p originating_peer is the peer that delivered it
+          *  the transaction is safe to broadcast on.  @p originating_peer is the node key of the peer that delivered it,
+          *  which its hello proved (not the node id the hello carries, which is not signed)
           *
           *  @throws exception if the transaction can't be submitted (e.g. the client is shutting down);
           *          @p on_validated is not called then

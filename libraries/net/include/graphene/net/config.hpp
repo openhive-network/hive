@@ -361,6 +361,12 @@
  * from the refused peer's host, which is what a proxy rewriting source addresses looks like.
  */
 #define GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC 600
+
+/**
+ * How often, at most, a node refusing a hello that carries its own key with another node id warns that the two nodes
+ * share a key.
+ */
+#define GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC 600
 /**
  * How often, at most, a node says that it let connections past a relaxed per-host limit, which it does while no
  * candidates on other hosts fill its desired connections.

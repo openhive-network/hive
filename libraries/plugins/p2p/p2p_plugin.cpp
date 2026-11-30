@@ -288,6 +288,7 @@ void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full
       action_catcher ac( shutdown_helper, hive_p2p_handler_type::HIVE_P2P_TRANSACTION_HANDLER );
 
       auto trx_ctrl = std::make_shared<p2p_transaction_flow_control>(full_transaction, std::move(on_validated));
+      // the peer's proven node key: the chain counts each sender's fast-confirms under it
       trx_ctrl->set_sender(std::string(originating_peer.begin(), originating_peer.end()));
       chain.queue_transaction(trx_ctrl, chain::chain_plugin::lock_type::fc);
 
