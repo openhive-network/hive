@@ -1152,6 +1152,8 @@ BOOST_AUTO_TEST_CASE( send_progress_stops_while_the_peer_reads_nothing )
   while( pair.sender->get_send_progress_time() != fc::time_point::maximum() && fc::time_point::now() < deadline )
     fc::usleep( fc::milliseconds( 1 ) );
   BOOST_CHECK( pair.sender->get_send_progress_time() == fc::time_point::maximum() );
+  // everything is written once the send progress time is the maximum; the receiver reads it on its own task
+  wait_for_advertised( pair, 1 );
   BOOST_CHECK( !pair.receiver_delegate.closed );
   BOOST_CHECK( !advertised_transactions( pair.receiver_delegate ).empty() );
 }

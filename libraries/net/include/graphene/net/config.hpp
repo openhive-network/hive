@@ -894,9 +894,10 @@
 // set the next request's deadline, and they are the outstanding ones.  At most
 // GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests for a block are outstanding: then we wait for a copy
 // or until one of them ends or turns that old.  A block is propagated in well under a second, so k peers that
-// withhold one in a row cost us 0.4 s, 1.4 s, 3.4 s for k = 1, 2, 3; with three, the next is asked once the first
-// request is too old to count (with the default 6 s timeout), and the deadlines start again from the requests that
-// still count.  A request that old no longer keeps the block from being overdue either, however long a download
+// withhold one in a row cost us 0.4 s and 1.4 s for k = 1, 2; with three, three requests are outstanding (the third
+// one's deadline passes 3.4 s after the first request), and the next advertiser is asked only once the first request
+// is too old to count, 6 s after it with the default timeout; the deadlines start again from the requests that still
+// count.  A request that old no longer keeps the block from being overdue either, however long a download
 // still arriving keeps it alive.  Deadlines run from when a request was written to the socket; one still in our send
 // queue (the peer doesn't read what we send) is overdue GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS after it was made,
 // or at its deadline if that is later.  While a copy from a peer with an outstanding request is arriving at a rate
@@ -907,10 +908,11 @@
 // GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS: a transfer that stalls is asked of another advertiser then.  A copy that
 // completes after its request's deadline, when another peer's copy of the block came first, is late: it is no strike,
 // it only leaves the peer deprioritized for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, so others are asked first next
-// time (see node_impl::record_late_block_copy()).  The first copy to arrive restores its peer's priority however late
-// it is, since no source asked was faster.  A slow peer is asked later, not punished: a slow link of ours makes every
-// copy late, and the copies can't be told from withheld ones.  A block only one peer advertised is no comparison, so
-// its copy is never late.
+// time (see node_impl::record_late_block_copy()).  The first copy to arrive is pushed whenever it comes, but restores
+// its peer's priority only if it came within its deadline: a peer deprioritized when its block was asked of another
+// advertiser stays so.  A slow peer is asked later, not punished: a slow link of ours makes every copy late, and the
+// copies can't be told from withheld ones.  A block only one peer advertised is no comparison, so its copy is never
+// late.
 // Basis: reasoned.
 #define GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS                    1000
 #define GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK            3
@@ -925,18 +927,36 @@
 
 // how much a peer's latest block delivery time (from our request being written to its copy completing) counts in the
 // running average a block's sources are ranked by (see block_delivery_average, choose_block_source()): one part in this
-// many.  The average halves for every GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a new copy, so a peer that was
-// slow is tried first again in time.  Only copies of blocks another peer advertised too are counted.  A peer whose
-// average is above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS is a slow source: while a proven peer that is neither
-// slow nor deprioritized is connected, it is asked first for a block, as one deprioritized, only once
-// GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS passed without a better advertiser.
+// many.  Only copies of blocks another peer advertised too are counted; a peer with none counted is unmeasured.
+// Without a new copy the average moves halfway towards the median of the averages of the connected proven peers for
+// every GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, so a peer that was slow or fast once is taken for a typical one in
+// time: an average left alone never turns into the fastest.
 // Basis: reasoned.
 #define GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT                 4
 
-// a block nobody was asked for yet is asked of a peer that never delivered us a block on its connection, that is
-// deprioritized for block fetching, or that is a slow source (GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT), only this
-// long after the block was queued to be fetched (when a peer first advertised it), so a better peer that advertises
-// it within that time is asked instead (see judge_fetch_candidate()).
+// a peer is a slow block source while its delivery average (GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT) is more than
+// GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR times that of the fastest connected proven peer that is not deprioritized, plus
+// GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS (see is_slow_block_source()).  The fastest peer sets the measure, not a
+// fixed deadline: a source that holds each block just under the first request's deadline
+// (GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS) is never late, but next to a peer that delivers in tens of ms it is
+// slow.  The margin keeps peers that all deliver within a few tens of ms, whose averages differ by jitter, from
+// counting as slow next to each other.  A block's sources are ranked by speed before idleness: measured and not slow
+// first, then unmeasured, then slow (see choose_block_source())
+// Basis: reasoned.
+#define GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR                      2
+#define GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS                   50
+
+// a block nobody was asked for yet whose only advertisers are slow sources (GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR) is
+// asked of one only this long after the block was queued to be fetched (when a peer first advertised it), while a
+// connected proven peer that is not slow could advertise it meanwhile and be asked instead (see
+// judge_fetch_candidate()).  It is short next to the first request's deadline, so a block only slow sources have is
+// asked little later than it would be at once
+// Basis: reasoned.
+#define GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS                   100
+
+// a block nobody was asked for yet is asked of a peer that never delivered us a block on its connection, or that is
+// deprioritized for block fetching, only this long after the block was queued to be fetched (when a peer first
+// advertised it), so a proven peer that advertises it within that time is asked instead (see judge_fetch_candidate()).
 // Advertisements of a new block reach us from our peers within about one hop's latency of each other, well inside it.
 // Basis: reasoned.
 #define GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS                   250

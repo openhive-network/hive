@@ -47,6 +47,12 @@ public:
   void set_sender( std::string _sender ) { sender = std::move( _sender ); }
   const std::string& get_sender() const { return sender; }
 
+  // set by chain_plugin::accept_transaction() for a transaction a local caller (an API) submitted and waits for: a
+  // fast-confirm of it that the chain ignores is checked in full, so the caller is told what is wrong with it.  The
+  // sender says nothing about that
+  void set_submitted_by_api() { submitted_by_api = true; }
+  bool was_submitted_by_api() const { return submitted_by_api; }
+
   const std::shared_ptr<full_transaction_type>& get_full_transaction() const { return tx; }
   const fc::exception_ptr& get_exception() const { return except; }
   bool should_relay() const { return relay; }
@@ -59,6 +65,7 @@ private:
   std::string                            sender;
   bool                                   relay = true;
   bool                                   ignored = false;
+  bool                                   submitted_by_api = false;
 };
 
 } } // hive::chain

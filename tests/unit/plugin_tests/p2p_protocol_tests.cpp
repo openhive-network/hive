@@ -639,14 +639,15 @@ class chain_stall
 public:
   chain_stall( hive::chain::database& db, hive::plugins::chain::chain_plugin& chain, uint32_t block_num )
   {
-    _connection = db.add_pre_apply_block_handler( [this, block_num]( const hive::chain::block_notification& note )
+    // the handler owns the state: the write thread, woken by open(), still uses it after the stall may be gone
+    _connection = db.add_pre_apply_block_handler( [state = _state, block_num]( const hive::chain::block_notification& note )
     {
       if( note.block_num != block_num )
         return;
-      std::unique_lock< std::mutex > lock( _mutex );
-      _holding = true;
-      _released.wait( lock, [this]() { return _open; } );
-      _holding = false;
+      std::unique_lock< std::mutex > lock( state->mutex );
+      state->holding = true;
+      state->released.wait( lock, [&]() { return state->open; } );
+      state->holding = false;
     }, chain, 0 );
   }
   ~chain_stall()
@@ -656,22 +657,26 @@ public:
   }
 
   /// whether the write thread is held now
-  bool holding() const { std::lock_guard< std::mutex > guard( _mutex ); return _holding; }
+  bool holding() const { std::lock_guard< std::mutex > guard( _state->mutex ); return _state->holding; }
 
   void open()
   {
     {
-      std::lock_guard< std::mutex > guard( _mutex );
-      _open = true;
+      std::lock_guard< std::mutex > guard( _state->mutex );
+      _state->open = true;
     }
-    _released.notify_all();
+    _state->released.notify_all();
   }
 
 private:
-  mutable std::mutex _mutex;
-  std::condition_variable _released;
-  bool _holding = false;
-  bool _open = false;
+  struct state
+  {
+    std::mutex mutex;
+    std::condition_variable released;
+    bool holding = false;
+    bool open = false;
+  };
+  const std::shared_ptr< state > _state = std::make_shared< state >();
   hive::chain::database::signal_connection_ptr _connection;
 };
 
@@ -4563,6 +4568,67 @@ BOOST_AUTO_TEST_CASE( unrecorded_fast_confirm_refused_at_the_api_test )
   } );
 }
 
+/// A fast-confirm the chain ignores (not newer than the one recorded for its witness) is checked in full, so a wrong
+/// signature is reported, only when it was submitted through the API (transaction_flow_control::set_submitted_by_api()),
+/// whatever its sender; one handed over with an empty sender, as with any other, is ignored without that check
+BOOST_AUTO_TEST_CASE( ignored_fast_confirm_checked_only_when_submitted_by_api_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    witness_block_approve_operation ahead;
+    ahead.witness = HIVE_INIT_MINER_NAME;
+    ahead.block_id = fake_block_id( get_block_num() + 2, "approval recorded first" );
+    const fc::ecc::private_key other_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "not the witness" ) ) );
+    write_order order;
+    // each one expires a second before the one queued before it, so they differ
+    const auto signed_by = [&]( const fc::ecc::private_key& key )
+    {
+      signed_transaction unsigned_tx;
+      db->with_read_lock( [&]()
+      {
+        unsigned_tx.set_expiration( db->head_block_time() + get_default_expiration() - order.size() );
+        unsigned_tx.set_reference_block( db->head_block_id() );
+      } );
+      unsigned_tx.operations.emplace_back( ahead );
+      const full_transaction_ptr transaction =
+        hive::chain::full_transaction_type::create_from_signed_transaction( unsigned_tx, hive::protocol::pack_type::hf26, false );
+      transaction->sign_transaction( { key }, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+      return transaction;
+    };
+    const auto queued = [&]( const fc::ecc::private_key& key, const std::string& sender, bool by_api, const std::string& label )
+    {
+      auto transaction = std::make_shared< recorded_transaction >( signed_by( key ), sender, label, order );
+      if( by_api )
+        transaction->set_submitted_by_api();
+      const size_t served = order.size();
+      get_chain_plugin().queue_transaction( transaction );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return order.size() > served; }, reply_timeout ), label << " was not served" );
+      return transaction;
+    };
+
+    const auto recorded = queued( init_account_priv_key, "", true, "recorded" );
+    BOOST_REQUIRE( !recorded->get_exception() );
+    BOOST_REQUIRE( !recorded->was_ignored() );
+
+    for( const std::string& sender : { std::string(), std::string( "peer key" ) } )
+    {
+      BOOST_TEST_CONTEXT( "sender '" << sender << "'" )
+      {
+        const auto from_peer = queued( other_key, sender, false, "from a peer, sender '" + sender + "'" );
+        BOOST_CHECK( from_peer->was_ignored() );
+        BOOST_CHECK( !from_peer->get_exception() );
+        const auto by_api = queued( other_key, sender, true, "through the api, sender '" + sender + "'" );
+        BOOST_CHECK( by_api->was_ignored() );
+        BOOST_CHECK( by_api->get_exception() );
+      }
+    }
+  } );
+}
+
 /// The chain's writer serves the blocks first, then the fast-confirms, then the other transactions, each in the order
 /// they were queued.  With the writer held inside a block: transfers, then a block, then more fast-confirms from one sender
 /// than its lane takes, then one from another sender.  The block is served first, the second sender's fast-confirm before
@@ -6702,6 +6768,163 @@ BOOST_AUTO_TEST_CASE( holding_first_block_source_replaced_test )
     BOOST_CHECK( !prompt_info[ "block_fetching_deprioritized" ].as_bool() );
     require_kept( *holding );
     require_kept( *prompt );
+  } );
+}
+
+/// A proven peer that advertises every block first and holds each one it is asked for 0.35 s, just under the first
+/// request's deadline, is never late; but once its delivery time is measured next to that of a proven peer answering in
+/// 20 ms, it is a slow source (GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR): the node waits up to
+/// GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS for the fast peer, which advertises each block 50 ms after the holding one,
+/// and asks it instead. From then on each block comes within the fast peer's time plus that wait, and the holding peer is
+/// asked for none. Neither is deprioritized, struck or disconnected
+BOOST_AUTO_TEST_CASE( slow_first_block_advertiser_asked_after_a_faster_one_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 13 );
+  const fc::microseconds held_for = fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS - 50 );
+  const fc::microseconds answers_in = fc::milliseconds( 20 );
+  const fc::microseconds advertised_later = fc::milliseconds( 50 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    // each delivers a block, so both are proven sources
+    auto holding = connect_live_peer( "first advertiser holding every block just under the deadline", chain );
+    holding->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto fast = connect_live_peer( "second advertiser answering in 20 ms", chain );
+    fast->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    holding->answer_after( fetch_items_message_type, held_for );
+    fast->answer_after( fetch_items_message_type, answers_in );
+
+    // the fast peer's time is measured: the holding peer advertises the block while its copy is on the way
+    fast->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *fast, id( 8 ) ) != 0; }, reply_timeout ) );
+    holding->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    BOOST_REQUIRE_EQUAL( times_requested( *holding, id( 8 ) ), 0u );
+
+    for( uint32_t num = 9; num <= 13; ++num )
+    {
+      BOOST_TEST_CONTEXT( "block " << num )
+      {
+        const fc::time_point advertised = fc::time_point::now();
+        holding->advertise( block_message_type, { id( num ) } );
+        fc::usleep( advertised_later );
+        fast->advertise( block_message_type, { id( num ) } );
+        BOOST_REQUIRE_MESSAGE( head_reaches( num ), "head is " << get_block_num() );
+        const fc::microseconds took = fc::time_point::now() - advertised;
+        // the first one measures the holding peer, which the node knows nothing slow of yet
+        if( num == 9 )
+          BOOST_REQUIRE_EQUAL( times_requested( *holding, id( num ) ), 1u );
+        else
+        {
+          BOOST_CHECK_EQUAL( times_requested( *holding, id( num ) ), 0u );
+          BOOST_CHECK_EQUAL( times_requested( *fast, id( num ) ), 1u );
+          BOOST_CHECK_MESSAGE( took < fc::milliseconds( GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS ) + answers_in + fc::milliseconds( 150 ),
+                               "the block arrived " << took.count() / 1000 << " ms after it was first advertised" );
+        }
+        // a held copy has come
+        fc::usleep( held_for + fc::milliseconds( 100 ) );
+      }
+    }
+    const fc::variant_object info = peer_info( *holding );
+    const fc::variant_object fast_info = peer_info( *fast );
+    BOOST_CHECK_GT( info[ "block_delivery_ms" ].as_int64(),
+                    GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR * fast_info[ "block_delivery_ms" ].as_int64() + GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS );
+    for( const fc::variant_object& peer : { info, fast_info } )
+    {
+      BOOST_CHECK( !peer[ "block_fetching_deprioritized" ].as_bool() );
+      BOOST_CHECK_EQUAL( peer[ "withholding_strikes" ].as_uint64(), 0u );
+    }
+    require_kept( *holding );
+    require_kept( *fast );
+  } );
+}
+
+/// When the first source asked for a block keeps the node waiting past the first request's deadline, of the other
+/// advertisers a proven peer whose delivery time is measured and fast is asked, not a proven one that delivered a block
+/// only it advertised and so is unmeasured, although that one advertised the block first
+BOOST_AUTO_TEST_CASE( unmeasured_block_source_ranked_after_a_measured_fast_one_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 10 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    auto withholding = connect_live_peer( "first advertiser that withholds the block", chain );
+    withholding->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto fast = connect_live_peer( "peer measured fast", chain );
+    fast->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    // measured: another peer advertises the block while its copy is on the way
+    fast->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
+    fast->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *fast, id( 8 ) ) != 0; }, reply_timeout ) );
+    withholding->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    auto unmeasured = connect_live_peer( "proven peer not measured", chain );
+    unmeasured->advertise( block_message_type, { id( 9 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
+    const fc::variant_object fast_info = peer_info( *fast );
+    const fc::variant_object unmeasured_info = peer_info( *unmeasured );
+    BOOST_REQUIRE( fast_info.find( "block_delivery_ms" ) != fast_info.end() );
+    BOOST_REQUIRE( unmeasured_info.find( "block_delivery_ms" ) == unmeasured_info.end() );
+
+    withholding->ignore( fetch_items_message_type );
+    withholding->advertise( block_message_type, { id( 10 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *withholding, id( 10 ) ) != 0; }, reply_timeout ) );
+    unmeasured->advertise( block_message_type, { id( 10 ) } );
+    fast->advertise( block_message_type, { id( 10 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 10 ), "head is " << get_block_num() );
+    BOOST_CHECK_EQUAL( times_requested( *fast, id( 10 ) ), 1u );
+    BOOST_CHECK_EQUAL( times_requested( *unmeasured, id( 10 ) ), 0u );
+    require_kept( *unmeasured );
+  } );
+}
+
+/// A proven peer asked for a block first that delivers it 0.6 s after the request, past the first request's deadline:
+/// at the deadline the other advertiser, which answers in 0.7 s, is asked and the first peer is deprioritized. The late
+/// copy is the first to come and is pushed, but it lifts no demotion: the peer stays deprioritized, and is neither struck
+/// nor disconnected
+BOOST_AUTO_TEST_CASE( late_first_block_copy_keeps_its_source_deprioritized_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const fc::microseconds first_answers_in = fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + 200 );
+  const fc::microseconds other_answers_in = fc::milliseconds( 700 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    auto late = connect_live_peer( "first source answering past its deadline", chain );
+    late->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto other = connect_live_peer( "other advertiser answering slower still", chain );
+    late->answer_after( fetch_items_message_type, first_answers_in );
+    other->answer_after( fetch_items_message_type, other_answers_in );
+
+    late->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *late, id( 7 ) ) != 0; }, reply_timeout ) );
+    other->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    BOOST_REQUIRE_EQUAL( times_requested( *other, id( 7 ) ), 1u );
+    const fc::time_point late_asked = first_request_time( *late, id( 7 ) );
+    BOOST_REQUIRE_LT( ( fc::time_point::now() - late_asked ).count(),
+                      ( first_request_time( *other, id( 7 ) ) - late_asked + other_answers_in ).count() );
+    BOOST_CHECK( peer_info( *late )[ "block_fetching_deprioritized" ].as_bool() );
+
+    // the other copy has come too
+    fc::usleep( first_request_time( *other, id( 7 ) ) + other_answers_in + fc::milliseconds( 300 ) - fc::time_point::now() );
+    const fc::variant_object info = peer_info( *late );
+    BOOST_CHECK( info[ "block_fetching_deprioritized" ].as_bool() );
+    BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 0u );
+    BOOST_CHECK_EQUAL( peer_info( *other )[ "withholding_strikes" ].as_uint64(), 0u );
+    require_kept( *late );
+    require_kept( *other );
   } );
 }
 
