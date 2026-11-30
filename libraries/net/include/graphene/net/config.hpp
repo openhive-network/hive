@@ -99,26 +99,63 @@
 #define GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME      30 // seconds
 /**
  * The peer database holds at most GRAPHENE_NET_MAX_PEERDB_SIZE records, in memory and in peers.json, and the bound holds
- * as each record is stored.  A record is verified once we dialed its endpoint and it answered
- * (number_of_successful_connection_attempts); any other is unverified.  A new endpoint past the bound takes the place of
- * the record learned least recently by our own clock (last_learned_time, never the last_seen_time a peer gives), an
- * unverified one first; an unverified newcomer takes only an unverified place.  An endpoint we hold a connection to or
- * the operator configured (seed, add-node) is never evicted, but takes no place past the bound either; with no place a
- * newcomer is not stored (peer_database::update_entry()).
+ * as each record is stored.  A record is verified while it holds a last_verified_time: an outbound connection of ours
+ * to its endpoint completed the hello exchange (a key exchange alone, or a connection the peer opened, does not), it
+ * lost it again after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS failed dials in a row or
+ * GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC without a success; any other is unverified.  A new endpoint past the bound
+ * takes the place of the unverified record learned least recently by our own clock (last_learned_time, never the
+ * last_seen_time a peer gives), of the verified one verified least recently where GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS
+ * calls for it.  An endpoint we hold a connection to or the operator configured (seed, add-node) is never evicted,
+ * and a new one takes the place of any record the guard doesn't keep; with no place a newcomer is not stored
+ * (peer_database::update_entry()).
  * Basis: inherited (the bound releases load peers.json to).
  */
 #define GRAPHENE_NET_MAX_PEERDB_SIZE                           1000
 /**
+ * Places of the peer database that verified records don't take from unverified ones: a new unverified endpoint takes
+ * the place of a verified record while fewer unverified ones are held, and a new verified one takes the place of an
+ * unverified record only while more are held.  So new addresses are learned however many records are verified.
+ * Basis: reasoned (a quarter of the database).
+ */
+#define GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS          (GRAPHENE_NET_MAX_PEERDB_SIZE / 4)
+/**
+ * Dials of ours to a verified record's endpoint that fail in a row (refused, timed out, rejected or closed before the
+ * hello exchange completed) before the record counts as unverified again.  The connect loop's backoff makes this
+ * about half an hour of failures at the default peer_connection_retry_timeout.
+ * Basis: reasoned (longer than a node's restart for an upgrade).
+ */
+#define GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS          10
+/**
+ * How long a record stays verified after an outbound connection to its endpoint last completed the hello exchange or
+ * last closed after doing so; it counts as unverified from then on, until such a connection again.
+ * Basis: reasoned (two weeks: a node offline for a while keeps its verified peers, an endpoint gone for good loses it).
+ */
+#define GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC              (14 * 24 * 60 * 60)
+/**
  * Of the unverified records, at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE have a source in one group: an IPv4 /24
  * (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) or an IPv6 /GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH,
  * the source being the address of the peer that gave us the endpoint in an address message, or that connected to us
- * from it.  A new one past the share takes the place of the group's record learned least recently.  Records from a
- * peer exempt from the per-host limit (host_limit_exempt_subnets, seeds, add-node) have no source and no share, and
- * neither do those we came to know ourselves.  So no source holds more than a tenth of the database, and verified
- * records are never evicted for unverified ones.
+ * from it, exempt from the per-host limit or not.  A new one past the share takes the place of the group's record
+ * learned least recently.  Only the endpoints the operator configured (seeds, add-node) and those we came to know
+ * ourselves have no source and no share.  An endpoint given again refreshes its time learned only when a peer of
+ * another group than the one it was first stored from gives it, so a group cannot keep its records the freshest.
  * Basis: reasoned (a peer's address message lists its active connections, a few dozen in normal operation).
  */
 #define GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE             100
+/**
+ * Of the unverified records, at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK have a source in one wider
+ * network: an IPv4 /16 or an IPv6 /GRAPHENE_NET_IPV6_SOURCE_NETWORK_PREFIX_LENGTH, however many groups of
+ * GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE it holds.  A new one past it takes the place of the network's record
+ * learned least recently.
+ * Basis: reasoned (a fifth of the database: one provider's block holds no more).
+ */
+#define GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK     200
+/**
+ * The prefix length of the IPv6 network GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK counts as one, as a /16 is
+ * for IPv4: the block a regional registry gives one provider.  A multiple of 8.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_IPV6_SOURCE_NETWORK_PREFIX_LENGTH         32
 #define GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES 15
 #define GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES   5
 /**
