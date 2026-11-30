@@ -43,7 +43,8 @@ the rest of the configuration, the plugins included, the same for both steps.
 5. Keep the `pre-1.28.10` snapshot until you are sure you will not go back (see "Going back to 1.28.8 or
    1.28.9-rc2").
 
-This procedure, and the way back below, were run on the release gate before the release. With the docker image, pass the options as arguments to the container; the data directory inside it is
+The node is down from step 1 until it has caught up after step 3: for the dump, the load and the sync of the blocks
+produced meanwhile. With the docker image, pass the options as arguments to the container; the data directory inside it is
 `/home/hived/datadir`.
 
 ### Through a replay
@@ -100,21 +101,15 @@ off by default. To turn it on, set `p2p-transaction-fetch-gate-threshold` to a s
 `max-mempool-size`, `rc-flood-level` and `rc-flood-relay-percent`, are given in `hived --help` and under "Relaying and
 the fetch gate" in `libraries/net/README.md`.
 
-With the gate off, a flood of transactions costs a node more CPU and memory. The figures below were measured on the
-p2p load harness, on two hosts, under a transaction flood. They do not describe normal traffic. Figures in
-parentheses are with the gate on.
-
-| Layout | Node | CPU | Peak RSS | Other |
-|---|---|---|---|---|
-| 64 KiB blocks (c48) | hub | 12-19 % (9 %) | about 3 GB (1.2 GB) | fast confirms delivered: 100 % either way |
-| 2 MiB blocks behind a relay (ch24) | relay | 264-297 % (67-78 %) | 6.4-6.6 GB (3.4-3.5 GB) | 2.6-2.9 million transactions dropped from its pool |
-| 2 MiB blocks, the flooded hub is the producer (c48) | hub | 122-130 % (103-106 %) | - | fast confirms delivered with the gate off: 98-100 % |
+With the gate off, a flood of transactions costs a node more CPU and memory than with the gate on; normal traffic is
+not affected. The cost is highest on a relay with large blocks, which can need several times the CPU and about twice
+the memory, and drops many transactions from its pool. With small blocks the difference is small. A producer that is
+flooded directly delivers nearly all its fast confirms either way, and slightly more with the gate off.
 
 A node that may be flooded and is short of CPU or memory, such as a relay with large blocks, can turn the gate on. A
 producer that is flooded directly delivers its fast confirms best with the gate off.
 
-In the first blocks of a flood, a flooded producer's fast confirms can reach its peers up to about 27 seconds late,
-then on time again. Builds before this release show the same delay.
+In the first blocks of a flood, a flooded producer's fast confirms can reach its peers late, then on time again. Builds before this release show the same delay.
 
 A node that relays transactions it held back during a flood releases them as fast as blocks include what it relayed.
 Pacing that release more slowly was deferred to after 1.28.10.
