@@ -93,6 +93,11 @@ ignored it. The node ignores it when its witness is not on the schedule, when it
 when an approval at least as new from that witness is already recorded. The node decides this before checking the
 signature. Approvals that can still help their block are relayed as before.
 
+An approval sent through the API (`network_broadcast_api`, `condenser_api` and the other broadcast calls) that the
+node does not record for one of these reasons is now refused with an error and not relayed. 1.28.9-rc2 accepted some
+of them, for example one that is not newer than the approval already recorded, without an error. A witness's own
+approvals are not affected.
+
 ## The transaction fetch gate is off by default
 
 While its pending transactions are larger than a threshold, the fetch gate lets the node request only a small, fixed
@@ -150,6 +155,34 @@ defaults. The other values are kept as the operator's. At start the node rewrite
 
 `hived` now logs a warning for each key of `p2p-parameters` it does not know, such as the removed
 `idle_peer_disconnect_timeout`, and goes on without it.
+
+## Each node needs a key of its own
+
+A node is told apart from others by the key its hello proves (the key in `node_config.json`, or `private_key` in
+`p2p-parameters`), no longer by the node id the hello carries, which is not signed. A connection that claims another
+node's node id with a key of its own no longer keeps that node out of a 1.28.10 node. Released 1.28.8 and 1.28.9-rc2
+peers still judge connections by node id.
+
+Two nodes that share a key, for example because one data directory was copied from the other, now refuse each other
+as a duplicate key, and the node logs a warning that names the setting to change. Give one of them another key:
+remove `node_config.json` from its p2p data directory (the node then makes a new key) or set `private_key`.
+
+## Peer database
+
+The peer database (`peers.json` in the p2p data directory) holds at most 1,000 records. Addresses learned from one
+address group (an IPv4 /24 or an IPv6 /48), and from one larger network (an IPv4 /16 or an IPv6 /32), are each held to a
+share of it. Addresses of seed nodes and `add_node` targets are always kept. A file written by 1.28.8 or 1.28.9-rc2
+loads, and the file 1.28.10 writes loads in those releases.
+
+Behind a proxy that rewrites the source address of every inbound connection (docker-proxy, or rootless Docker with its
+default port forwarding), all addresses learned from inbound peers count as learned from the proxy's address, so they
+share one group's share. Exempting the proxy from the per-host limit does not lift that. Publishing the p2p port
+without the proxy, for example with host networking, does.
+
+## Long sync synopses are limited
+
+A peer that sends many long sync synopses in a short time (more than 64 block ids each, which honest nodes, released
+ones included, never send) is first answered no more and demoted as a block source, then disconnected.
 
 ## Block producers
 
