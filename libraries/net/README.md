@@ -368,11 +368,13 @@ its slot is not after its parent's, or in the branch's first two schedule groups
 ends the connection of the peer that delivered it (behind the invalid-block breaker) and bans that peer, its node key
 and the endpoint it listens at, from a slot, dialed or dialing us, for `REFUSED_PRODUCER_PEER_BAN_SEC`, kept in memory
 only, so a restart lifts it (a live copy of such a block is no strike: honest peers relay blocks of other branches
-unchecked; a block that only fails a rule that depends on the state, a key not found, the share of the most voted
+unchecked; a block that only fails a rule that depends on the state, a key not found or not followed (a block of the
+branch too large, or with too many operations that change keys or authorities), the share of the most voted
 witnesses or the order of a schedule group past the first two, is kept unchecked, `block_handling_result::kept_unchecked`,
-and bans no one; past `MAX_REFUSED_LIVE_BLOCKS_PER_PEER` live blocks of one peer refused within
-`REFUSED_LIVE_BLOCKS_WINDOW_SEC`, its live blocks that don't build on our head are ignored until the window ends,
-without a strike), unrequested items, oversized inventory or requests, and the
+and bans no one; past `MAX_REFUSED_LIVE_BLOCKS_PER_PEER` live blocks of one peer refused, or past
+`MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER` kept unchecked, within `REFUSED_LIVE_BLOCKS_WINDOW_SEC`, its live blocks that
+don't build on our head are ignored until the window ends, without a strike), unrequested items, oversized inventory or
+requests, and the
 per-host limit at hello. A sync message (fetch_blockchain_item_ids, blockchain_item_ids_inventory) of an item type
 other than blocks, or holding more ids than `MAX_BLOCKCHAIN_SYNOPSIS_IDS` or `MAX_BLOCK_IDS_PER_INVENTORY`, ends the
 connection before any of its ids is looked up, and so does a reply that would take the ids kept to fetch from the peer
@@ -869,6 +871,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC` | `3600` | s | ban of a peer that delivered a sync block refused for its producer | reasoned |
 | `GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER` | `20` | blocks | live blocks of a peer refused per window; past it, its blocks not on our head are ignored | reasoned |
 | `GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC` | `60` | s | its window | reasoned |
+| `GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER` | `40` | blocks | live blocks of a peer kept unchecked per window; past it, its blocks not on our head are ignored | reasoned |
 | `GRAPHENE_NET_BREAKER_STALL_OVERRIDE_SEC` | `60` | s | stall rule 1: breaker override | reasoned |
 | `GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC` | `60` | s | stall rule 2: sync restart | reasoned |
 | `GRAPHENE_NET_DEFAULT_PEER_EXPANSION_TIMEOUT_SEC` | `90` | s | stall rule 3: default peer_expansion_timeout (0 = off) | measured: live check, no peer that delivered blocks closed |

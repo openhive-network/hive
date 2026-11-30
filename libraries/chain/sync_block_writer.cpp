@@ -156,7 +156,7 @@ fork_block_check_result sync_block_writer::check_fork_block( const full_block_ty
   try
   {
     check = _fork_block_checker.check( _db, full_block, parent, _fork_db.fetch_block( state_head_block_id, true ),
-                                       _fork_db.fetch_block_by_number( full_block.get_block_num() ) );
+                                       [&]( uint32_t height ) { return _fork_db.fetch_block_by_number( height ); } );
   }
   catch( const fc::exception& e )
   {
@@ -215,6 +215,8 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
   // blocks stored before it that don't link yet were not checked; those that link to it now are, as they link
   fork_database::link_check_type link_check;
   item_ptr state_head;
+  // what the linked blocks that passed carry to be marked checked, once the fork database is no longer locked
+  std::vector< block_id_type > promoted;
   if( linked_blocks != nullptr )
   {
     using link_check_result = fork_database::link_check_result;
@@ -229,7 +231,7 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
       {
         // under the fork database's write lock
         check = _fork_block_checker.check( _db, *item->full_block, item->prev.lock(), state_head,
-                                           _fork_db.fetch_block_by_number_unlocked( item->get_block_num() ) );
+          [&]( uint32_t height ) { return _fork_db.fetch_block_by_number_unlocked( height ); } );
       }
       catch( const fc::exception& e )
       {
@@ -240,6 +242,7 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
       {
         case fork_block_check_result::verdict::passed:
           linked_blocks->push_back( item );
+          promoted.insert( promoted.end(), check.promoted_blocks.begin(), check.promoted_blocks.end() );
           return link_check_result::checked;
         case fork_block_check_result::verdict::unchecked:
           log_refused_fork_block( *item->full_block, check );
@@ -251,6 +254,8 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
     };
   }
   const item_ptr new_head = _fork_db.push_block( full_block, unchecked, link_check );
+  if( linked_blocks != nullptr )
+    promote_blocks( promoted, *linked_blocks );
   if( !new_head )
     return new_head;
   block_ctrl.on_fork_db_insert();
@@ -281,6 +286,14 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
     }
   }
   return new_head;
+}
+
+void sync_block_writer::promote_blocks( const std::vector< block_id_type >& ids, std::vector< item_ptr >& released )
+{
+  for( const block_id_type& id : ids )
+    if( _fork_db.mark_checked( id ) )
+      if( item_ptr item = _fork_db.fetch_block( id, true ) )
+        released.push_back( std::move( item ) );
 }
 
 bool sync_block_writer::mark_checked( const item_ptr& item, uint32_t skip )
@@ -390,6 +403,8 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
   // branch before it is stored, below the last checkpoint (skip_witness_signature) as well; one whose parent is not
   // stored waits unchecked until it links
   bool unchecked = false;
+  // the blocks below it its check lets pass as well, once it is stored
+  std::vector< block_id_type > promoted;
   // a copy of a block stored already (of our chain, maybe) is not checked again, nor refused
   if( !on_head && !_fork_db.is_known_block( full_block->get_block_id() ) )
   {
@@ -398,7 +413,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
       unchecked = true;
     else
     {
-      const fork_block_check_result check = check_fork_block( *full_block, parent, state_head_block_id );
+      fork_block_check_result check = check_fork_block( *full_block, parent, state_head_block_id );
       if( check.result == fork_block_check_result::verdict::unchecked )
       {
         log_refused_fork_block( *full_block, check );
@@ -409,6 +424,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
         refuse_fork_block( *full_block, check, block_ctrl );
         return false;
       }
+      promoted = std::move( check.promoted_blocks );
     }
   }
   _last_fork_block_check.reset();
@@ -437,6 +453,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
       block_ctrl.on_fork_unchecked();
       return false;
     }
+    promote_blocks( promoted, linked_blocks );
 
     // If the new head block is actually older one, the new block is on a shorter fork
     // (or duplicate), so don't validate it.

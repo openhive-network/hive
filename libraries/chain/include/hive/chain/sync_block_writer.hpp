@@ -176,6 +176,9 @@ namespace hive { namespace chain {
     /// (fork_database::refuse_branch()), if it builds on a block discarded as one that can't be applied
     /// (fork_database::is_discarded_block()); true if it did
     bool refuse_block_on_discarded_block( const full_block_type& full_block, const block_flow_control& block_ctrl );
+    /// Clears the unchecked mark of the stored blocks @p ids that a check of a block of their schedule group let pass
+    /// (fork_block_check_result::promoted_blocks), adding those it cleared to @p released, to be handed over
+    void promote_blocks( const std::vector< block_id_type >& ids, std::vector< item_ptr >& released );
     /// Clears the unchecked mark of the applied block @p item; true if its producer signature was checked as it was applied
     bool mark_checked( const item_ptr& item, uint32_t skip );
     /// Hands those of @p items not handed over yet (fork_item::release_pending) to the block release callback

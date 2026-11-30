@@ -5,6 +5,8 @@
 #include <hive/chain/full_transaction.hpp>
 #include <hive/chain/detail/state/account_object_multiindex.hpp>
 #include <hive/chain/detail/state/block_summary_object_multiindex.hpp>
+#include <hive/chain/detail/state/global_property_object_multiindex.hpp>
+#include <hive/chain/detail/state/hardfork_property_object_multiindex.hpp>
 #include <hive/chain/detail/state/transaction_object_multiindex.hpp>
 #include <hive/chain/detail/state/witness_objects_multiindex.hpp>
 
@@ -29,32 +31,141 @@ struct branch_key
   bool            followed = true; ///< false once a change of its key couldn't be followed: the key is not known
 };
 
-using branch_keys = std::map< account_name_type, branch_key >;
+/// The blocks of a schedule group: of top voted witnesses signed with their keys on the branch, and of other witnesses
+struct block_count
+{
+  uint32_t of_top_voted = 0;
+  uint32_t of_others = 0;
+  void add( bool is_top_voted, bool keyed )
+  {
+    if( !is_top_voted )
+      ++of_others;
+    else if( keyed )
+      ++of_top_voted;
+  }
+  bool carried_by_top_voted() const { return of_others <= of_top_voted; }
+};
+
+/// The first block number of the schedule group of block @p block_num, less one
+uint32_t group_start_of( uint32_t block_num )
+{
+  return ( ( block_num - 1 ) / HIVE_MAX_WITNESSES ) * HIVE_MAX_WITNESSES;
+}
 
 } // namespace
 
-/// What the branch up to and including one of its blocks changed, as far as the check of a later block goes. The
-/// sets and maps are shared with the summary of the block below as long as the block changes nothing in them
+/// What the state at the fork point of a branch tells for its check
+struct fork_block_checker::fork_point
+{
+  block_id_type id;
+  uint32_t      num = 0;
+  /// hardfork_property_object::processed_hardforks at it: the hardforks with a lower number are in force
+  uint32_t      hardforks = 0;
+  uint32_t      maximum_block_size = 0;
+  /// the first block number past the exactly checked schedule groups
+  uint32_t      first_unscheduled = 0;
+  /// the witnesses of the last schedule at it, the positions of the groups past the exactly checked ones
+  uint32_t      positions = 0;
+  /// the top voted witnesses at it, set for a block past the exactly checked groups
+  const std::set< account_name_type >* top_voted = nullptr;
+
+  bool has_hardfork( uint32_t hardfork ) const { return hardfork < hardforks; }
+};
+
+/**
+ * What one block of a branch changed, as far as the check of a later block goes, and what is told of the branch up to
+ * it. What the blocks below changed is in the summaries of those that changed anything, each kept by the next one
+ * above it that did (changed_below). Counts the bytes it takes in the checker's total while it exists
+ */
 struct fork_block_checker::branch_block
 {
+  explicit branch_block( std::shared_ptr< size_t > bytes ) : _bytes( std::move( bytes ) ) {}
+  branch_block( const branch_block& ) = delete;
+  branch_block& operator=( const branch_block& ) = delete;
+  ~branch_block();
+
   block_id_type fork_point_id; ///< none if the branch can't be followed down to our chain
   uint32_t      fork_point_num = 0;
   block_id_type lowest_block_id; ///< the block of the branch built on the fork point (the lowest one reached, without one)
+  uint32_t      block_num = 0; ///< none of the fork point
   /// whether the block is signed with the key its witness has on the branch below it (none of the fork point)
   bool          signed_with_key_in_force = false;
-  /// the keys the branch set, of the witnesses whose keys an operation of the branch changed or may have changed
-  std::shared_ptr< const branch_keys > keys = std::make_shared< branch_keys >();
-  /// the witnesses a witness_update_operation of the branch names, whether it counts or not
-  std::shared_ptr< const std::set< account_name_type > > updated_witnesses = std::make_shared< std::set< account_name_type > >();
-  /// the transactions of the branch that change a signing key or may change an authority: no later copy is applied
-  std::shared_ptr< const std::set< protocol::transaction_id_type > > transactions = std::make_shared< std::set< protocol::transaction_id_type > >();
-  /// accounts whose owner or active authority an operation of the branch may have changed
-  std::shared_ptr< const std::set< account_name_type > > changed_authorities = std::make_shared< std::set< account_name_type > >();
+  /// whether the transactions of the branch up to the block were read; once not, the keys on the branch are not known
+  bool          followed = true;
+  /// the operations that change a signing key or may change an authority read on the branch up to the block
+  uint32_t      key_operations = 0;
+  /// the blocks of its schedule group up to it, past the exactly checked groups
+  block_count   group;
+  /// the keys the block set, in its order, of the witnesses whose keys an operation changed or may have changed
+  std::vector< std::pair< account_name_type, branch_key > > keys;
+  /// the transactions of the block that change a signing key or may change an authority: no later copy is applied
+  std::vector< protocol::transaction_id_type > transactions;
+  /// accounts whose owner or active authority an operation of the block may have changed
+  std::vector< account_name_type > changed_authorities;
+  /// the summary of the highest block below that changed any of these
+  std::shared_ptr< const branch_block > changed_below;
+
+  bool changes() const { return !keys.empty() || !transactions.empty() || !changed_authorities.empty(); }
+  /// Adds the bytes it takes, complete, to the checker's total
+  void count_bytes()
+  {
+    keys.shrink_to_fit();
+    transactions.shrink_to_fit();
+    changed_authorities.shrink_to_fit();
+    // with the control block make_shared allocates with it
+    const size_t bytes = sizeof( branch_block ) + 2 * sizeof( void* ) +
+                         keys.capacity() * sizeof( decltype( keys )::value_type ) +
+                         transactions.capacity() * sizeof( protocol::transaction_id_type ) +
+                         changed_authorities.capacity() * sizeof( account_name_type );
+    *_bytes += bytes - _counted;
+    _counted = bytes;
+  }
+
+private:
+  std::shared_ptr< size_t > _bytes;
+  size_t                    _counted = 0;
+};
+
+fork_block_checker::branch_block::~branch_block()
+{
+  *_bytes -= _counted;
+  // the summaries below that only this one keeps go one by one, not by a recursion as deep as the branch
+  std::shared_ptr< const branch_block > below = std::move( changed_below );
+  while( below && below.use_count() == 1 )
+  {
+    // no one else holds it, and it goes with the next assignment
+    std::shared_ptr< const branch_block > next = std::move( const_cast< branch_block& >( *below ).changed_below );
+    below = std::move( next );
+  }
+}
+
+/**
+ * The transactions the undo states keep as removed, by id: those that expired since a fork point the state there
+ * still knew. Built of the undo states of our chain's blocks, each read once while the undo states keep it
+ */
+struct fork_block_checker::removed_transactions
+{
+  /// Reads the undo states of our chain's blocks not read yet, and forgets those no longer kept or replaced
+  void refresh( const database& db, fork_block_check_stats& stats );
+  /// Whether the state at @p fork_point_num, which the undo states reach back to, knew the transaction @p trx_id
+  bool is_known_at( const database& db, const protocol::transaction_id_type& trx_id, uint32_t fork_point_num ) const;
+
+private:
+  struct removal
+  {
+    uint32_t                    revision;
+    transaction_object::id_type id;
+  };
+  /// the revisions read: the block of our chain whose undo state each is, and the transactions it removed
+  std::map< uint32_t, std::pair< block_id_type, std::vector< protocol::transaction_id_type > > > _revisions;
+  std::multimap< protocol::transaction_id_type, removal > _by_id;
+  block_id_type _refreshed_at_head;
 };
 
 namespace {
 
 using branch_block = fork_block_checker::branch_block;
+using fork_point = fork_block_checker::fork_point;
 
 fork_block_check_result outcome( verdict result, std::string reason )
 {
@@ -128,8 +239,9 @@ private:
   const int64_t   _revision;
 };
 
-/// Whether the transaction @p trx is signed so that the active authority of @p account in @p authorities is met
-bool is_authorized_by_active( const database& db, const authority_getter_at_revision& authorities,
+/// Whether the transaction @p trx is signed so that the active authority of @p account in @p authorities is met, under
+/// the rules of the hardforks in force at @p at
+bool is_authorized_by_active( const fork_point& at, const authority_getter_at_revision& authorities,
                               const full_transaction_type& trx, const account_name_type& account )
 {
   try
@@ -137,7 +249,7 @@ bool is_authorized_by_active( const database& db, const authority_getter_at_revi
     protocol::required_authorities_type required;
     required.required_active.insert( account );
     // the transaction's other operations may need other signatures
-    return protocol::has_authorization( db.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ), true,
+    return protocol::has_authorization( at.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ), true,
                                         required, trx.get_signature_keys(), authorities );
   }
   catch( const fc::exception& )
@@ -160,7 +272,7 @@ bool is_signed_with( const full_transaction_type& trx, const public_key_type& ke
 }
 
 /// Adds to @p accounts those whose owner or active authority @p op may set
-void add_accounts_given_authorities( const protocol::operation& op, std::set< account_name_type >& accounts )
+void add_accounts_given_authorities( const protocol::operation& op, std::vector< account_name_type >& accounts )
 {
   using namespace protocol;
   switch( op.which() )
@@ -169,27 +281,27 @@ void add_accounts_given_authorities( const protocol::operation& op, std::set< ac
     {
       const auto& update = op.get< account_update_operation >();
       if( update.owner || update.active )
-        accounts.insert( update.account );
+        accounts.push_back( update.account );
       break;
     }
     case operation::tag< account_update2_operation >::value:
     {
       const auto& update = op.get< account_update2_operation >();
       if( update.owner || update.active )
-        accounts.insert( update.account );
+        accounts.push_back( update.account );
       break;
     }
     case operation::tag< recover_account_operation >::value:
-      accounts.insert( op.get< recover_account_operation >().account_to_recover );
+      accounts.push_back( op.get< recover_account_operation >().account_to_recover );
       break;
     case operation::tag< account_create_operation >::value:
-      accounts.insert( op.get< account_create_operation >().new_account_name );
+      accounts.push_back( op.get< account_create_operation >().new_account_name );
       break;
     case operation::tag< account_create_with_delegation_operation >::value:
-      accounts.insert( op.get< account_create_with_delegation_operation >().new_account_name );
+      accounts.push_back( op.get< account_create_with_delegation_operation >().new_account_name );
       break;
     case operation::tag< create_claimed_account_operation >::value:
-      accounts.insert( op.get< create_claimed_account_operation >().new_account_name );
+      accounts.push_back( op.get< create_claimed_account_operation >().new_account_name );
       break;
     default:
       break;
@@ -199,62 +311,119 @@ void add_accounts_given_authorities( const protocol::operation& op, std::set< ac
 /// Whether @p op changes a signing key or may change an authority
 bool changes_key_or_authority( const protocol::operation& op )
 {
-  std::set< account_name_type > accounts;
-  add_accounts_given_authorities( op, accounts );
-  return !accounts.empty() || op.which() == protocol::operation::tag< protocol::witness_update_operation >::value ||
-         op.which() == protocol::operation::tag< protocol::witness_set_properties_operation >::value;
+  using namespace protocol;
+  switch( op.which() )
+  {
+    case operation::tag< account_update_operation >::value:
+    {
+      const auto& update = op.get< account_update_operation >();
+      return update.owner || update.active;
+    }
+    case operation::tag< account_update2_operation >::value:
+    {
+      const auto& update = op.get< account_update2_operation >();
+      return update.owner || update.active;
+    }
+    case operation::tag< recover_account_operation >::value:
+    case operation::tag< account_create_operation >::value:
+    case operation::tag< account_create_with_delegation_operation >::value:
+    case operation::tag< create_claimed_account_operation >::value:
+    case operation::tag< witness_update_operation >::value:
+    case operation::tag< witness_set_properties_operation >::value:
+      return true;
+    default:
+      return false;
+  }
 }
 
-/// The signing key of witness @p witness in force after the blocks of the branch that set @p keys: none if it had no
-/// witness object at the fork point and the branch made it none
-std::optional< branch_key > key_on_branch( const database& db, const branch_keys& keys, const account_name_type& witness,
-                                           uint32_t fork_point_num )
+/// The operations of @p block that change a signing key or may change an authority
+uint32_t key_operations_of( const full_block_type& block )
 {
-  const auto itr = keys.find( witness );
-  if( itr != keys.end() )
-    return itr->second;
-  if( const witness_object* then = witness_at( db, witness, fork_point_num ) )
+  uint32_t count = 0;
+  for( const auto& trx : block.get_full_transactions() )
+    for( const protocol::operation& op : trx->get_transaction().operations )
+      count += changes_key_or_authority( op ) ? 1 : 0;
+  return count;
+}
+
+/// Why the transactions of @p block are not read (see fork_block_checker::check()); empty if they are
+std::string why_not_read( const full_block_type& block, const fork_point& at )
+{
+  if( block.get_uncompressed_block_size() > at.maximum_block_size )
+    return "it is larger than the maximum block size at #" + std::to_string( at.num );
+  const uint32_t key_operations = key_operations_of( block );
+  if( key_operations > FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK )
+    return "it has " + std::to_string( key_operations ) + " operations that change signing keys or authorities";
+  return {};
+}
+
+/// Calls @p visit with the summary @p tip and those below it that changed anything, the highest first, until it
+/// returns true; whether it did
+template< typename Visit >
+bool visit_changes( const branch_block& tip, Visit&& visit )
+{
+  for( const branch_block* block = tip.changes() ? &tip : tip.changed_below.get(); block != nullptr;
+       block = block->changed_below.get() )
+    if( visit( *block ) )
+      return true;
+  return false;
+}
+
+/// The signing key of witness @p witness in force after the blocks of @p branch: none if it had no witness object at the
+/// fork point and the branch made it none
+std::optional< branch_key > key_on_branch( const database& db, const branch_block& branch, const account_name_type& witness )
+{
+  std::optional< branch_key > set;
+  visit_changes( branch, [&]( const branch_block& block )
+  {
+    const auto itr = std::find_if( block.keys.rbegin(), block.keys.rend(), [&]( const auto& key ) { return key.first == witness; } );
+    if( itr != block.keys.rend() )
+      set = itr->second;
+    return set.has_value();
+  } );
+  if( set )
+    return set;
+  if( const witness_object* then = witness_at( db, witness, branch.fork_point_num ) )
     return branch_key{ then->signing_key, true };
   return {};
 }
 
-/// Whether the transaction @p trx was applied on our chain at or below @p fork_point_num (the state then knows it)
-bool is_known_at( const database& db, const protocol::transaction_id_type& trx_id, uint32_t fork_point_num )
+/// Whether a block of @p branch carried the transaction @p trx_id, as one that changes a key or an authority
+bool is_on_branch( const branch_block& branch, const protocol::transaction_id_type& trx_id )
 {
-  const auto& index = db.get_index< transaction_index >();
-  if( const transaction_object* known = db.find< transaction_object, by_trx_id >( trx_id ) )
-    if( index.find_at_revision( known->get_id(), fork_point_num ) != nullptr )
-      return true;
-  // expired since
-  return index.find_removed_since_revision( fork_point_num,
-    [&]( const transaction_object& trx ) { return trx.trx_id == trx_id; } ) != nullptr;
+  return visit_changes( branch, [&]( const branch_block& block )
+  {
+    return std::find( block.transactions.begin(), block.transactions.end(), trx_id ) != block.transactions.end();
+  } );
 }
 
 /**
  * Whether the transaction @p trx can be applied in the block @p item of the branch @p below tells (up to its parent),
- * as database::validate_transaction() has it: not expired at the time of the parent, the head while the block is
- * applied, within the expiration window then, its TaPoS block one of the branch or of our chain at or below the fork
- * point, and not applied before on the branch or on our chain up to the fork point. Its operations are not checked
+ * as database::validate_transaction() has it under the hardforks in force at the fork point @p at: not expired at the
+ * time of the parent, the head while the block is applied, within the expiration window then, its TaPoS block one of
+ * the branch or of our chain at or below the fork point, and not applied before on the branch or on our chain up to
+ * the fork point. Its operations are not checked
  */
-bool can_be_applied( const database& db, const full_transaction_type& trx, const item_ptr& item, const branch_block& below )
+bool can_be_applied( const database& db, const fork_block_checker::removed_transactions& removed,
+                     const full_transaction_type& trx, const item_ptr& item, const branch_block& below, const fork_point& at )
 {
   const item_ptr parent = item->prev.lock();
   if( !parent )
     return false;
   const protocol::signed_transaction& transaction = trx.get_transaction();
   const fc::time_point_sec now = parent->get_block_header().timestamp;
-  const uint32_t window = db.has_hardfork( HIVE_HARDFORK_1_28_EXPIRATION_TIME ) ? HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION :
+  const uint32_t window = at.has_hardfork( HIVE_HARDFORK_1_28_EXPIRATION_TIME ) ? HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION :
                                                                                 HIVE_MAX_TIME_UNTIL_EXPIRATION;
   if( transaction.expiration > now + window )
     return false;
-  if( db.has_hardfork( HIVE_HARDFORK_0_9 ) ? now >= transaction.expiration : now > transaction.expiration )
+  if( at.has_hardfork( HIVE_HARDFORK_0_9 ) ? now >= transaction.expiration : now > transaction.expiration )
     return false;
 
   // the block summary of ref_block_num holds the last block of that number modulo 2^16 at or below the parent
   const uint32_t parent_num = parent->get_block_num();
   const uint32_t ref_num = parent_num - ( ( parent_num - transaction.ref_block_num ) & 0xffff );
   block_id_type ref_id;
-  if( ref_num > below.fork_point_num && ref_num <= parent_num )
+  if( ref_num > at.num && ref_num <= parent_num )
   {
     item_ptr ref = parent;
     while( ref && ref->get_block_num() > ref_num )
@@ -266,7 +435,7 @@ bool can_be_applied( const database& db, const full_transaction_type& trx, const
   else
   {
     const block_summary_object* summary = db.get_index< block_summary_index >().find_at_revision(
-      block_summary_object::id_type( transaction.ref_block_num ), below.fork_point_num );
+      block_summary_object::id_type( transaction.ref_block_num ), at.num );
     if( summary == nullptr )
       return false;
     ref_id = summary->block_id;
@@ -275,85 +444,50 @@ bool can_be_applied( const database& db, const full_transaction_type& trx, const
     return false;
 
   const protocol::transaction_id_type& trx_id = trx.get_transaction_id();
-  return below.transactions->count( trx_id ) == 0 && !is_known_at( db, trx_id, below.fork_point_num );
+  return !is_on_branch( below, trx_id ) && !removed.is_known_at( db, trx_id, at.num );
 }
 
 /// Whether a change of an authority of @p account, or of one of the accounts in its owner or active authority at the
-/// fork point, may have been made on the branch, so that a transaction it signs can't be told valid
-bool is_authority_changed( const std::set< account_name_type >& changed, const authority_getter_at_revision& authorities,
+/// fork point, may have been made on @p branch, so that a transaction it signs can't be told valid
+bool is_authority_changed( const branch_block& branch, const authority_getter_at_revision& authorities,
                            const account_name_type& account )
 {
-  if( changed.count( account ) )
-    return true;
+  std::set< account_name_type > accounts{ account };
   for( const std::optional< protocol::authority >& auth : { authorities.get_owner( account ), authorities.get_active( account ) } )
     if( auth )
       for( const auto& [ name, weight ] : auth->account_auths )
-        if( changed.count( name ) )
-          return true;
-  return false;
+        accounts.insert( name );
+  return visit_changes( branch, [&]( const branch_block& block )
+  {
+    return std::any_of( block.changed_authorities.begin(), block.changed_authorities.end(),
+                        [&]( const account_name_type& name ) { return accounts.count( name ) != 0; } );
+  } );
 }
 
-/// The summary of the branch @p below up to the block @p item built on it
-std::shared_ptr< const branch_block > summarize_block( const database& db, const item_ptr& item, const branch_block& below,
-                                                        const authority_getter_at_revision& authorities )
+/// Reads into @p summary, of the block @p item on the branch it tells, what the transactions of the block change
+void read_transactions( const database& db, const fork_block_checker::removed_transactions& removed, const item_ptr& item,
+                        branch_block& summary, const fork_point& at, const authority_getter_at_revision& authorities )
 {
-  auto summary = std::make_shared< branch_block >( below );
-  summary->signed_with_key_in_force = false;
-  try
-  {
-    const std::optional< branch_key > in_force = key_on_branch( db, *below.keys, item->get_block_header().witness,
-                                                                below.fork_point_num );
-    summary->signed_with_key_in_force = in_force && in_force->followed && in_force->key == item->full_block->get_signing_key();
-  }
-  catch( const fc::exception& )
-  {
-    // no key is recovered from its signature
-  }
-  std::shared_ptr< branch_keys > keys;
-  std::shared_ptr< std::set< account_name_type > > updated;
-  std::shared_ptr< std::set< protocol::transaction_id_type > > transactions;
-  std::shared_ptr< std::set< account_name_type > > changed;
-  // copied on the first change the block makes, so the summary below keeps its own
-  const auto set_key = [&]( const account_name_type& witness, const branch_key& key )
-  {
-    if( !keys )
-    {
-      keys = std::make_shared< branch_keys >( *below.keys );
-      summary->keys = keys;
-    }
-    keys->insert_or_assign( witness, key );
-  };
-
   for( const auto& trx : item->full_block->get_full_transactions() )
   {
     const auto& operations = trx->get_transaction().operations;
     if( std::none_of( operations.begin(), operations.end(), changes_key_or_authority ) )
       continue;
     // the transactions before it in the block count as of the branch below it
-    if( !can_be_applied( db, *trx, item, *summary ) )
+    if( !can_be_applied( db, removed, *trx, item, summary, at ) )
       continue;
-    if( !transactions )
-    {
-      transactions = std::make_shared< std::set< protocol::transaction_id_type > >( *below.transactions );
-      summary->transactions = transactions;
-    }
-    transactions->insert( trx->get_transaction_id() );
+    summary.transactions.push_back( trx->get_transaction_id() );
 
     for( const protocol::operation& op : operations )
     {
       if( op.which() == protocol::operation::tag< protocol::witness_update_operation >::value )
       {
         const auto& update = op.get< protocol::witness_update_operation >();
-        if( !updated )
-        {
-          updated = std::make_shared< std::set< account_name_type > >( *below.updated_witnesses );
-          summary->updated_witnesses = updated;
-        }
-        updated->insert( update.owner );
-        if( is_authorized_by_active( db, authorities, *trx, update.owner ) )
-          set_key( update.owner, branch_key{ update.block_signing_key, true } );
-        else if( is_authority_changed( *summary->changed_authorities, authorities, update.owner ) )
-          set_key( update.owner, branch_key{ public_key_type(), false } );
+        // a witness the branch made one is told by the key set for it, followed or not
+        if( is_authorized_by_active( at, authorities, *trx, update.owner ) )
+          summary.keys.emplace_back( update.owner, branch_key{ update.block_signing_key, true } );
+        else if( is_authority_changed( summary, authorities, update.owner ) )
+          summary.keys.emplace_back( update.owner, branch_key{ public_key_type(), false } );
       }
       else if( op.which() == protocol::operation::tag< protocol::witness_set_properties_operation >::value )
       {
@@ -368,12 +502,11 @@ std::shared_ptr< const branch_block > summarize_block( const database& db, const
           fc::raw::unpack_from_vector( key_itr->second, key );
           public_key_type new_key;
           fc::raw::unpack_from_vector( new_key_itr->second, new_key );
-          const std::optional< branch_key > in_force = key_on_branch( db, *summary->keys, set_properties.owner,
-                                                                      below.fork_point_num );
+          const std::optional< branch_key > in_force = key_on_branch( db, summary, set_properties.owner );
           // as witness_set_properties_evaluator has it: 'key' is the witness's signing key then, and signed it
           if( !in_force || !in_force->followed || in_force->key != key || !is_signed_with( *trx, key ) )
             continue;
-          set_key( set_properties.owner, branch_key{ new_key, true } );
+          summary.keys.emplace_back( set_properties.owner, branch_key{ new_key, true } );
         }
         catch( const fc::exception& )
         {
@@ -381,77 +514,127 @@ std::shared_ptr< const branch_block > summarize_block( const database& db, const
         }
       }
       else
-      {
-        std::set< account_name_type > accounts;
-        add_accounts_given_authorities( op, accounts );
-        if( accounts.empty() )
-          continue;
-        if( !changed )
-        {
-          changed = std::make_shared< std::set< account_name_type > >( *below.changed_authorities );
-          summary->changed_authorities = changed;
-        }
-        changed->insert( accounts.begin(), accounts.end() );
-      }
+        add_accounts_given_authorities( op, summary.changed_authorities );
     }
   }
+}
+
+/// The summary of the block @p item built on the branch @p below tells; @p bytes counts the bytes it takes
+std::shared_ptr< const branch_block > summarize_block( const database& db, const fork_block_checker::removed_transactions& removed,
+  const item_ptr& item, const std::shared_ptr< const branch_block >& below, const fork_point& at,
+  const authority_getter_at_revision& authorities, const std::shared_ptr< size_t >& bytes )
+{
+  auto summary = std::make_shared< branch_block >( bytes );
+  summary->fork_point_id = below->fork_point_id;
+  summary->fork_point_num = below->fork_point_num;
+  summary->lowest_block_id = below->lowest_block_id;
+  summary->block_num = item->get_block_num();
+  summary->followed = below->followed;
+  summary->key_operations = below->key_operations;
+  summary->changed_below = below->changes() ? below : below->changed_below;
+  const account_name_type& witness = item->get_block_header().witness;
+  if( summary->followed )
+  {
+    try
+    {
+      const std::optional< branch_key > in_force = key_on_branch( db, *below, witness );
+      summary->signed_with_key_in_force = in_force && in_force->followed && in_force->key == item->full_block->get_signing_key();
+    }
+    catch( const fc::exception& )
+    {
+      // no key is recovered from its signature
+    }
+  }
+  if( summary->block_num >= at.first_unscheduled )
+  {
+    if( below->block_num > group_start_of( summary->block_num ) )
+      summary->group = below->group;
+    summary->group.add( at.top_voted->count( witness ) != 0, summary->signed_with_key_in_force );
+  }
+
+  if( summary->followed )
+  {
+    const uint32_t key_operations = key_operations_of( *item->full_block );
+    if( !why_not_read( *item->full_block, at ).empty() ||
+        summary->key_operations + key_operations > FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH )
+      summary->followed = false;
+    else
+    {
+      summary->key_operations += key_operations;
+      read_transactions( db, removed, item, *summary, at, authorities );
+    }
+  }
+  summary->count_bytes();
   return summary;
 }
 
-fork_block_check_result check_signing_key( const database& db, const full_block_type& block,
-                                           const public_key_type& signing_key, const branch_block& branch )
-{
-  const account_name_type witness_name = block.get_block_header().witness;
-  const std::optional< branch_key > in_force = key_on_branch( db, *branch.keys, witness_name, branch.fork_point_num );
-  if( in_force && in_force->followed && in_force->key == signing_key )
-    return {};
-  if( in_force && !in_force->followed )
-    return outcome( verdict::unchecked, "the signing key of witness " + std::string( witness_name ) + " was changed on "
-                                        "the branch with an authority that may have changed on the branch" );
-  return outcome( verdict::unchecked, "it is not signed with the key witness " + std::string( witness_name ) +
-                                      " has on the branch" );
-}
-
 /// The current schedule at the fork point @p fork_point_num, or with @p future the future one, none if it was empty or
-/// not there then
-const witness_schedule_object* schedule_at_fork_point( const database& db, bool future, uint32_t fork_point_num )
+/// not there then; @p hardforks are those in force there (see fork_block_checker::fork_point)
+const witness_schedule_object* schedule_at_fork_point( const database& db, bool future, uint32_t fork_point_num,
+                                                       uint32_t hardforks )
 {
-  // since the hardfork each reshuffle makes the future schedule the current one; the hardfork created it, so it is
-  // kept for the fork point if the hardfork was in force there
-  if( future && !db.has_hardfork( HIVE_HARDFORK_1_26_FUTURE_WITNESS_SCHEDULE ) )
+  // since the hardfork each reshuffle makes the future schedule the current one; the hardfork created it
+  if( future && hardforks <= HIVE_HARDFORK_1_26_FUTURE_WITNESS_SCHEDULE )
     return nullptr;
   const witness_schedule_object& now = future ? db.get_future_witness_schedule_object() : db.get_witness_schedule_object();
   const witness_schedule_object* schedule = db.get_index< witness_schedule_index >().find_at_revision( now.get_id(), fork_point_num );
   return schedule != nullptr && schedule->num_scheduled_witnesses != 0 ? schedule : nullptr;
 }
 
-/// The first block number past the exactly checked schedule groups of a branch leaving our chain at @p fork_point_num
-uint32_t first_unscheduled_block_num( const database& db, uint32_t fork_point_num )
+/// What the state at the block @p id, of number @p num, of our chain tells for the check of a branch leaving it there;
+/// the undo states reach back to it
+fork_point fork_point_at( const database& db, const block_id_type& id, uint32_t num )
 {
+  fork_point at;
+  at.id = id;
+  at.num = num;
+  const hardfork_property_object* hardforks = db.get_index< hardfork_property_index >().find_at_revision(
+    db.get_hardfork_property_object().get_id(), num );
+  at.hardforks = hardforks != nullptr ? uint32_t( hardforks->processed_hardforks.size() ) : 0;
+  const dynamic_global_property_object* properties = db.get_index< dynamic_global_property_index >().find_at_revision(
+    db.get_dynamic_global_properties().get_id(), num );
+  at.maximum_block_size = properties != nullptr ? properties->get_maximum_block_size() : 0;
   // the schedule is shuffled after the blocks whose number is a multiple of HIVE_MAX_WITNESSES: that block is the last
   // one of the old schedule
-  const uint32_t first_reshuffle = ( fork_point_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
-  return first_reshuffle + 1 +
-         ( schedule_at_fork_point( db, true, fork_point_num ) != nullptr ? HIVE_MAX_WITNESSES : 0 );
+  const uint32_t first_reshuffle = ( num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+  const witness_schedule_object* future = schedule_at_fork_point( db, true, num, at.hardforks );
+  at.first_unscheduled = first_reshuffle + 1 + ( future != nullptr ? HIVE_MAX_WITNESSES : 0 );
+  // one schedule is in force for the blocks of a group; it has as many witnesses as the last one known at the fork point
+  const witness_schedule_object* last = future != nullptr ? future : schedule_at_fork_point( db, false, num, at.hardforks );
+  at.positions = last != nullptr ? last->num_scheduled_witnesses : 0;
+  return at;
+}
+
+fork_block_check_result check_signing_key( const full_block_type& block, const public_key_type& signing_key,
+                                           const branch_key& in_force )
+{
+  const account_name_type witness_name = block.get_block_header().witness;
+  if( in_force.followed && in_force.key == signing_key )
+    return {};
+  if( !in_force.followed )
+    return outcome( verdict::unchecked, "the signing key of witness " + std::string( witness_name ) + " was changed on "
+                                        "the branch with an authority that may have changed on the branch" );
+  return outcome( verdict::unchecked, "it is not signed with the key witness " + std::string( witness_name ) +
+                                      " has on the branch" );
 }
 
 /**
  * The exact schedule check of @p block (see fork_block_checker::check()), in the first two schedule groups after the
- * fork point: passed or violates; unswitchable without a schedule at the fork point.  Passed past those groups
+ * fork point @p at: passed or violates; unswitchable without a schedule at the fork point.  Passed past those groups
  */
-fork_block_check_result check_schedule( const database& db, const full_block_type& block, uint32_t fork_point_num )
+fork_block_check_result check_schedule( const database& db, const full_block_type& block, const fork_point& at )
 {
-  const witness_schedule_object* current = schedule_at_fork_point( db, false, fork_point_num );
+  const witness_schedule_object* current = schedule_at_fork_point( db, false, at.num, at.hardforks );
   if( current == nullptr )
-    return outcome( verdict::unswitchable, "no witness schedule is kept for #" + std::to_string( fork_point_num ) );
-  const witness_schedule_object* future = schedule_at_fork_point( db, true, fork_point_num );
+    return outcome( verdict::unswitchable, "no witness schedule is kept for #" + std::to_string( at.num ) );
+  const witness_schedule_object* future = schedule_at_fork_point( db, true, at.num, at.hardforks );
   const account_name_type witness_name = block.get_block_header().witness;
   const uint32_t block_num = block.get_block_num();
   const int64_t slot = absolute_slot( db, block.get_block_header().timestamp );
   if( slot < 0 )
     return outcome( verdict::violates, "its time is before the first block" );
 
-  const uint32_t first_reshuffle = ( fork_point_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+  const uint32_t first_reshuffle = ( at.num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
   const witness_schedule_object* exact = nullptr;
   if( block_num <= first_reshuffle )
     exact = current;
@@ -465,6 +648,46 @@ fork_block_check_result check_schedule( const database& db, const full_block_typ
     return outcome( verdict::violates, "its slot is one of witness " + std::string( scheduled ) + ", not of " +
                                        std::string( witness_name ) );
   }
+  return {};
+}
+
+/// Why the schedule group of @p group's counts is not carried by the top voted witnesses (see check())
+std::string not_carried( const block_count& group, const char* of_top_voted )
+{
+  return "its schedule group has " + std::to_string( group.of_others ) + " blocks of witnesses outside the " +
+         std::to_string( FORK_BLOCK_TOP_VOTED_WITNESSES ) + " with the most votes, and " +
+         std::to_string( group.of_top_voted ) + " of them" + of_top_voted;
+}
+
+/**
+ * The order of the schedule group of @p block, on @p parent, past the exactly checked groups after the fork point @p at,
+ * and its share of the top voted witnesses, told from the block headers alone, as if every block of a top voted
+ * witness were signed with its key (see fork_block_checker::check()): passed or unchecked
+ */
+fork_block_check_result check_group_order( const database& db, const full_block_type& block, const item_ptr& parent,
+                                           const fork_point& at )
+{
+  const account_name_type witness_name = block.get_block_header().witness;
+  const int64_t slot = absolute_slot( db, block.get_block_header().timestamp );
+  const uint32_t group_start = group_start_of( block.get_block_num() );
+  block_count group;
+  group.add( at.top_voted->count( witness_name ) != 0, true );
+  // all of the group's blocks are above the fork point
+  for( item_ptr item = parent; item && item->get_block_num() > group_start; item = item->prev.lock() )
+  {
+    const account_name_type other_name = item->get_block_header().witness;
+    const int64_t other_slot = absolute_slot( db, item->get_block_header().timestamp );
+    const bool same_position = other_slot >= 0 && other_slot % at.positions == slot % at.positions;
+    if( same_position != ( other_name == witness_name ) )
+      return outcome( verdict::unchecked, same_position ?
+        "its slot is at the position of witness " + std::string( other_name ) + " in the schedule of block #" +
+          std::to_string( item->get_block_num() ) :
+        "witness " + std::string( witness_name ) + " has another position in the schedule of block #" +
+          std::to_string( item->get_block_num() ) );
+    group.add( at.top_voted->count( other_name ) != 0, true );
+  }
+  if( !group.carried_by_top_voted() )
+    return outcome( verdict::unchecked, not_carried( group, "" ) );
   return {};
 }
 
@@ -490,7 +713,86 @@ fork_block_check_result check_blocks_at_height( const database& db, const full_b
   return {};
 }
 
+/// The bytes an entry of the kept summaries takes besides its summary: its map node (the id, the summary's pointer and
+/// the use's iterator, and the tree's links) and its node in the order of use (the id and the list's links)
+constexpr size_t KEPT_SUMMARY_ENTRY_BYTES = ( sizeof( block_id_type ) + 3 * sizeof( void* ) + 4 * sizeof( void* ) ) +
+                                            ( sizeof( block_id_type ) + 2 * sizeof( void* ) );
+
 } // namespace
+
+void fork_block_checker::removed_transactions::refresh( const database& db, fork_block_check_stats& stats )
+{
+  const block_id_type head_id = db.head_block_id();
+  if( head_id == _refreshed_at_head )
+    return;
+  const auto& index = db.get_index< transaction_index >();
+  const uint32_t head_num = db.head_block_num();
+  // the undo state of a revision up to the head's is the one of our chain's block of that number
+  for( auto itr = _revisions.begin(); itr != _revisions.end(); )
+  {
+    const uint32_t revision = itr->first;
+    if( revision <= head_num && index.reaches_back_to( revision - 1 ) && is_on_our_chain( db, itr->second.first, revision ) )
+    {
+      ++itr;
+      continue;
+    }
+    for( const protocol::transaction_id_type& trx_id : itr->second.second )
+    {
+      auto [ begin, end ] = _by_id.equal_range( trx_id );
+      while( begin != end )
+        begin = begin->second.revision == revision ? _by_id.erase( begin ) : std::next( begin );
+    }
+    itr = _revisions.erase( itr );
+  }
+  for( uint32_t revision = head_num; revision > 0 && index.reaches_back_to( revision - 1 ); --revision )
+  {
+    if( _revisions.count( revision ) != 0 )
+      continue;
+    auto& [ block_id, trx_ids ] = _revisions[ revision ];
+    block_id = db.get< block_summary_object >( block_summary_object::id_type( revision & 0xffff ) ).block_id;
+    index.for_each_removed_at_revision( revision, [&]( const transaction_object& trx )
+    {
+      trx_ids.push_back( trx.trx_id );
+      _by_id.emplace( trx.trx_id, removal{ revision, trx.get_id() } );
+      ++stats.removed_transactions_read;
+    } );
+  }
+  _refreshed_at_head = head_id;
+}
+
+bool fork_block_checker::removed_transactions::is_known_at( const database& db, const protocol::transaction_id_type& trx_id,
+                                                            uint32_t fork_point_num ) const
+{
+  const auto& index = db.get_index< transaction_index >();
+  if( const transaction_object* known = db.find< transaction_object, by_trx_id >( trx_id ) )
+    if( index.find_at_revision( known->get_id(), fork_point_num ) != nullptr )
+      return true;
+  // expired since
+  for( auto [ itr, end ] = _by_id.equal_range( trx_id ); itr != end; ++itr )
+    if( itr->second.revision > fork_point_num && index.find_at_revision( itr->second.id, fork_point_num ) != nullptr )
+      return true;
+  // the undo states above the head's, of the pending transactions, which are not read into the index
+  bool known = false;
+  for( int64_t revision = int64_t( db.head_block_num() ) + 1; revision <= index.revision() && !known; ++revision )
+    index.for_each_removed_at_revision( revision, [&]( const transaction_object& trx )
+    {
+      known = known || ( trx.trx_id == trx_id && index.find_at_revision( trx.get_id(), fork_point_num ) != nullptr );
+    } );
+  return known;
+}
+
+fork_block_checker::fork_block_checker( size_t cached_bytes )
+  : _max_cached_bytes( cached_bytes ), _summary_bytes( std::make_shared< size_t >( 0 ) ),
+    _removed_transactions( std::make_unique< removed_transactions >() )
+{
+}
+
+fork_block_checker::~fork_block_checker() = default;
+
+size_t fork_block_checker::cached_bytes() const
+{
+  return *_summary_bytes + _summaries.size() * KEPT_SUMMARY_ENTRY_BYTES;
+}
 
 bool fork_block_checker::is_current( const database& db, const branch_block& summary ) const
 {
@@ -498,18 +800,38 @@ bool fork_block_checker::is_current( const database& db, const branch_block& sum
          !is_on_our_chain( db, summary.lowest_block_id, summary.fork_point_num + 1 );
 }
 
-void fork_block_checker::forget_old_summaries( uint32_t last_irreversible_block_num )
+std::shared_ptr< const branch_block > fork_block_checker::find_summary( const block_id_type& id )
 {
-  if( _summaries.size() <= FORK_BLOCK_CHECK_CACHED_BLOCKS )
-    return;
-  for( auto itr = _summaries.begin(); itr != _summaries.end(); )
-    itr = protocol::block_header::num_from_id( itr->first ) <= last_irreversible_block_num ? _summaries.erase( itr ) : std::next( itr );
-  if( _summaries.size() > FORK_BLOCK_CHECK_CACHED_BLOCKS )
-    _summaries.clear();
+  const auto itr = _summaries.find( id );
+  if( itr == _summaries.end() )
+    return {};
+  _summary_use.splice( _summary_use.end(), _summary_use, itr->second.use );
+  return itr->second.summary;
+}
+
+void fork_block_checker::keep_summary( const block_id_type& id, std::shared_ptr< const branch_block > summary )
+{
+  const auto itr = _summaries.find( id );
+  if( itr != _summaries.end() )
+  {
+    itr->second.summary = std::move( summary );
+    _summary_use.splice( _summary_use.end(), _summary_use, itr->second.use );
+  }
+  else
+  {
+    _summary_use.push_back( id );
+    _summaries.emplace( id, kept_summary{ std::move( summary ), std::prev( _summary_use.end() ) } );
+  }
+  // a summary another one keeps stays as long as that one does
+  while( cached_bytes() > _max_cached_bytes && !_summary_use.empty() )
+  {
+    _summaries.erase( _summary_use.front() );
+    _summary_use.pop_front();
+  }
 }
 
 std::shared_ptr< const branch_block > fork_block_checker::summarize_branch( const database& db, const item_ptr& parent,
-                                                                           bool with_transactions )
+                                                                           const fork_point* at_fork_point )
 {
   // down to a block of our chain, or one whose summary still tells its branch
   std::vector< item_ptr > unsummarized;
@@ -517,10 +839,10 @@ std::shared_ptr< const branch_block > fork_block_checker::summarize_branch( cons
   item_ptr item = parent;
   while( item && !is_on_our_chain( db, item->get_block_id(), item->get_block_num() ) )
   {
-    const auto cached = _summaries.find( item->get_block_id() );
-    if( cached != _summaries.end() && is_current( db, *cached->second ) )
+    std::shared_ptr< const branch_block > kept = find_summary( item->get_block_id() );
+    if( kept && is_current( db, *kept ) )
     {
-      below = cached->second;
+      below = std::move( kept );
       break;
     }
     unsummarized.push_back( item );
@@ -528,23 +850,25 @@ std::shared_ptr< const branch_block > fork_block_checker::summarize_branch( cons
   }
   if( !below )
   {
-    auto fork_point = std::make_shared< branch_block >();
+    auto fork_point_summary = std::make_shared< branch_block >( _summary_bytes );
     if( !unsummarized.empty() )
-      fork_point->lowest_block_id = unsummarized.back()->get_block_id();
+      fork_point_summary->lowest_block_id = unsummarized.back()->get_block_id();
     if( !item )
-      return fork_point;
-    fork_point->fork_point_id = item->get_block_id();
-    fork_point->fork_point_num = item->get_block_num();
-    below = std::move( fork_point );
+      return fork_point_summary;
+    fork_point_summary->fork_point_id = item->get_block_id();
+    fork_point_summary->fork_point_num = item->get_block_num();
+    below = std::move( fork_point_summary );
   }
-  if( unsummarized.empty() || !with_transactions )
+  if( unsummarized.empty() || at_fork_point == nullptr )
     return below;
 
+  _removed_transactions->refresh( db, _stats );
   const authority_getter_at_revision authorities( db, below->fork_point_num );
   for( auto itr = unsummarized.rbegin(); itr != unsummarized.rend(); ++itr )
   {
-    below = summarize_block( db, *itr, *below, authorities );
-    _summaries.insert_or_assign( ( *itr )->get_block_id(), below );
+    below = summarize_block( db, *_removed_transactions, *itr, below, *at_fork_point, authorities, _summary_bytes );
+    ++_stats.summarized_blocks;
+    keep_summary( ( *itr )->get_block_id(), below );
   }
   return below;
 }
@@ -552,8 +876,12 @@ std::shared_ptr< const branch_block > fork_block_checker::summarize_branch( cons
 const std::set< account_name_type >& fork_block_checker::top_voted_at( const database& db, const block_id_type& fork_point_id,
                                                                        uint32_t fork_point_num )
 {
-  if( fork_point_id == _top_voted_fork_point )
-    return _top_voted;
+  for( auto itr = _top_voted.begin(); itr != _top_voted.end(); ++itr )
+    if( itr->first == fork_point_id )
+    {
+      _top_voted.splice( _top_voted.begin(), _top_voted, itr );
+      return _top_voted.front().second;
+    }
   // the witnesses as they were then, in the order update_witness_schedule4() elects them: the most votes, then the name
   std::vector< std::tuple< share_type, account_name_type, bool > > witnesses;
   const auto& index = db.get_index< witness_index >();
@@ -564,100 +892,30 @@ const std::set< account_name_type >& fork_block_checker::top_voted_at( const dat
   {
     return std::get< 0 >( a ) != std::get< 0 >( b ) ? std::get< 0 >( a ) > std::get< 0 >( b ) : std::get< 1 >( a ) < std::get< 1 >( b );
   } );
-  _top_voted.clear();
+  std::set< account_name_type > top_voted;
   for( const auto& [ votes, owner, disabled ] : witnesses )
   {
-    if( _top_voted.size() == FORK_BLOCK_TOP_VOTED_WITNESSES )
+    if( top_voted.size() == FORK_BLOCK_TOP_VOTED_WITNESSES )
       break;
     if( !disabled )
-      _top_voted.insert( owner );
+      top_voted.insert( owner );
   }
-  _top_voted_fork_point = fork_point_id;
-  return _top_voted;
-}
-
-fork_block_check_result fork_block_checker::check_group( const database& db, const full_block_type& block,
-  const item_ptr& parent, const branch_block& fork_point, bool signed_with_key_in_force )
-{
-  const uint32_t block_num = block.get_block_num();
-  const uint32_t first_unscheduled = first_unscheduled_block_num( db, fork_point.fork_point_num );
-  if( block_num < first_unscheduled )
-    return {};
-  const witness_schedule_object* last_schedule = schedule_at_fork_point( db, true, fork_point.fork_point_num );
-  if( last_schedule == nullptr )
-    last_schedule = schedule_at_fork_point( db, false, fork_point.fork_point_num );
-  const uint32_t positions = last_schedule->num_scheduled_witnesses;
-  const std::set< account_name_type >& top_voted = top_voted_at( db, fork_point.fork_point_id, fork_point.fork_point_num );
-  const account_name_type witness_name = block.get_block_header().witness;
-  const int64_t slot = absolute_slot( db, block.get_block_header().timestamp );
-  const uint32_t group_start = ( ( block_num - 1 ) / HIVE_MAX_WITNESSES ) * HIVE_MAX_WITNESSES;
-
-  // blocks of a group: of top voted witnesses signed with their keys on the branch, and of other witnesses
-  struct block_count
-  {
-    uint32_t of_top_voted = 0;
-    uint32_t of_others = 0;
-    void add( bool is_top_voted, bool keyed )
-    {
-      if( !is_top_voted )
-        ++of_others;
-      else if( keyed )
-        ++of_top_voted;
-    }
-    bool carried_by_top_voted() const { return of_others <= of_top_voted; }
-  };
-  const auto is_keyed = [&]( const item_ptr& item )
-  {
-    const auto summary = _summaries.find( item->get_block_id() );
-    return summary != _summaries.end() && summary->second->signed_with_key_in_force;
-  };
-
-  // one schedule is in force for the blocks of its group, all of them above the fork point; it has as many witnesses
-  // as the last one known at the fork point
-  block_count group;
-  group.add( top_voted.count( witness_name ) != 0, signed_with_key_in_force );
-  item_ptr item = parent;
-  for( ; item && item->get_block_num() > group_start; item = item->prev.lock() )
-  {
-    const account_name_type other_name = item->get_block_header().witness;
-    const int64_t other_slot = absolute_slot( db, item->get_block_header().timestamp );
-    const bool same_position = other_slot >= 0 && other_slot % positions == slot % positions;
-    if( same_position != ( other_name == witness_name ) )
-      return outcome( verdict::unchecked, same_position ?
-        "its slot is at the position of witness " + std::string( other_name ) + " in the schedule of block #" +
-          std::to_string( item->get_block_num() ) :
-        "witness " + std::string( witness_name ) + " has another position in the schedule of block #" +
-          std::to_string( item->get_block_num() ) );
-    group.add( top_voted.count( other_name ) != 0, is_keyed( item ) );
-  }
-  if( group.carried_by_top_voted() )
-    return {};
-  // the blocks of a group come in the order of its shuffled schedule, so the first ones may all be of other witnesses:
-  // the group before, complete, carries it then.  Not one of the exactly checked groups, whose witnesses the
-  // schedule at the fork point names
-  block_count previous;
-  if( group_start >= first_unscheduled )
-    for( ; item && item->get_block_num() > group_start - HIVE_MAX_WITNESSES; item = item->prev.lock() )
-      previous.add( top_voted.count( item->get_block_header().witness ) != 0, is_keyed( item ) );
-  if( group_start >= first_unscheduled && previous.carried_by_top_voted() )
-    return {};
-  return outcome( verdict::unchecked, "its schedule group has " + std::to_string( group.of_others ) + " blocks of "
-    "witnesses outside the " + std::to_string( FORK_BLOCK_TOP_VOTED_WITNESSES ) + " with the most votes, and " +
-    std::to_string( group.of_top_voted ) + " of them signed with their keys" +
-    ( group_start >= first_unscheduled ? ", as the group before had " + std::to_string( previous.of_others ) + " and " +
-                                         std::to_string( previous.of_top_voted ) : std::string() ) );
+  ++_stats.top_voted_computations;
+  _top_voted.emplace_front( fork_point_id, std::move( top_voted ) );
+  if( _top_voted.size() > FORK_BLOCK_CHECK_CACHED_FORK_POINTS )
+    _top_voted.pop_back();
+  return _top_voted.front().second;
 }
 
 fork_block_check_result fork_block_checker::check( const database& db, const full_block_type& block,
                                                    const item_ptr& parent, const item_ptr& state_head,
-                                                   const std::vector< item_ptr >& stored_at_height )
+                                                   const stored_blocks_at_height& stored_at )
 {
   if( !state_head )
     return outcome( verdict::unchecked, "the head of the state is not stored, so there is nothing to check it against" );
-  forget_old_summaries( db.get_last_irreversible_block_num() );
 
   // the fork point first, without reading the branch's transactions
-  std::shared_ptr< const branch_block > branch = summarize_branch( db, parent, false );
+  std::shared_ptr< const branch_block > branch = summarize_branch( db, parent, nullptr );
   const auto unswitchable = [&]( std::string reason )
   {
     fork_block_check_result result = outcome( verdict::unswitchable, std::move( reason ) );
@@ -674,7 +932,9 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
       !db.get_index< witness_schedule_index >().reaches_back_to( fork_point_num ) ||
       !db.get_index< account_authority_index >().reaches_back_to( fork_point_num ) ||
       !db.get_index< block_summary_index >().reaches_back_to( fork_point_num ) ||
-      !db.get_index< transaction_index >().reaches_back_to( fork_point_num ) )
+      !db.get_index< transaction_index >().reaches_back_to( fork_point_num ) ||
+      !db.get_index< hardfork_property_index >().reaches_back_to( fork_point_num ) ||
+      !db.get_index< dynamic_global_property_index >().reaches_back_to( fork_point_num ) )
     return unswitchable( "the state at #" + std::to_string( fork_point_num ) + ", where its branch leaves our chain, is not kept" );
 
   // what no state changes
@@ -694,27 +954,61 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
       parent->get_block_header().timestamp.sec_since_epoch() / HIVE_BLOCK_INTERVAL )
     return outcome( verdict::violates, "its slot is not after its parent's" );
 
-  // the exact schedule before the transactions of the branch are read
-  const fork_block_check_result schedule = check_schedule( db, block, fork_point_num );
+  // the exact schedule, then the order and share of the group, before the transactions of the branch are read
+  fork_point at = fork_point_at( db, branch->fork_point_id, fork_point_num );
+  const fork_block_check_result schedule = check_schedule( db, block, at );
   if( schedule.result != verdict::passed )
     return schedule;
+  const bool past_exact_groups = block.get_block_num() >= at.first_unscheduled;
+  if( past_exact_groups )
+  {
+    at.top_voted = &top_voted_at( db, at.id, at.num );
+    const fork_block_check_result order = check_group_order( db, block, parent, at );
+    if( order.result != verdict::passed )
+      return order;
+  }
+  const std::string not_read = why_not_read( block, at );
+  if( !not_read.empty() )
+    return outcome( verdict::unchecked, "its transactions are not read, as " + not_read +
+                                        ", so the signing keys on its branch are not followed from it on" );
 
-  const block_id_type fork_point_id = branch->fork_point_id;
-  branch = summarize_branch( db, parent, true );
+  branch = summarize_branch( db, parent, &at );
   const account_name_type witness_name = block.get_block_header().witness;
-  if( witness_at( db, witness_name, fork_point_num ) == nullptr && branch->updated_witnesses->count( witness_name ) == 0 )
+  if( !branch->followed )
+    return outcome( verdict::unchecked, "the signing keys on its branch are not followed: a block of it has too many "
+                                        "operations that change signing keys or authorities, or is too large" );
+  const std::optional< branch_key > in_force = key_on_branch( db, *branch, witness_name );
+  if( !in_force )
     return outcome( verdict::violates, "witness " + std::string( witness_name ) + " is no witness at #" +
                                        std::to_string( fork_point_num ) + ", nor made one on the branch" );
-  const fork_block_check_result key = check_signing_key( db, block, signing_key, *branch );
-  branch_block fork_point;
-  fork_point.fork_point_id = fork_point_id;
-  fork_point.fork_point_num = fork_point_num;
-  const fork_block_check_result group = check_group( db, block, parent, fork_point, key.result == verdict::passed );
-  if( group.result != verdict::passed )
-    return group;
+  const fork_block_check_result key = check_signing_key( block, signing_key, *in_force );
+  if( past_exact_groups )
+  {
+    // only the blocks of its own group count
+    block_count group;
+    if( branch->block_num > group_start_of( block.get_block_num() ) )
+      group = branch->group;
+    group.add( at.top_voted->count( witness_name ) != 0, key.result == verdict::passed );
+    if( !group.carried_by_top_voted() )
+      return outcome( verdict::unchecked, not_carried( group, " signed with their keys" ) );
+  }
   if( key.result != verdict::passed )
     return key;
-  return check_blocks_at_height( db, block, stored_at_height );
+  fork_block_check_result checked = check_blocks_at_height( db, block, stored_at( block.get_block_num() ) );
+  if( checked.result != verdict::passed || !past_exact_groups )
+    return checked;
+  // the order of all of the group's blocks was checked above, and their keys as the branch was summarized
+  const uint32_t group_start = group_start_of( block.get_block_num() );
+  for( item_ptr item = parent; item && item->get_block_num() > group_start; item = item->prev.lock() )
+  {
+    if( !item->unchecked )
+      continue;
+    const std::shared_ptr< const branch_block > summary = find_summary( item->get_block_id() );
+    if( summary && is_current( db, *summary ) && summary->signed_with_key_in_force &&
+        check_blocks_at_height( db, *item->full_block, stored_at( item->get_block_num() ) ).result == verdict::passed )
+      checked.promoted_blocks.push_back( item->get_block_id() );
+  }
+  return checked;
 }
 
 } } // hive::chain

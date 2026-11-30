@@ -7351,19 +7351,22 @@ namespace graphene { namespace net {
         if (!block_has_been_accepted &&
             _message_ids_currently_being_processed.find(block_id) == _message_ids_currently_being_processed.end())
         {
-          // past its rate of refused live blocks, a block of the peer that the client would check against its branch
-          // is not handed over; one on our head is
+          // past its rate of refused live blocks, or of those kept unchecked, a block of the peer that the client would
+          // check against its branch is not handed over; one on our head is
           if (message_receive_time - originating_peer->refused_live_blocks_window_start >= fc::seconds(GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC))
           {
             originating_peer->refused_live_blocks_window_start = message_receive_time;
             originating_peer->refused_live_blocks_in_window = 0;
+            originating_peer->unchecked_live_blocks_in_window = 0;
           }
-          if (originating_peer->refused_live_blocks_in_window >= GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER &&
+          if ((originating_peer->refused_live_blocks_in_window >= GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER ||
+               originating_peer->unchecked_live_blocks_in_window >= GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER) &&
               item_hash_t(full_block->get_block_header().previous) != _delegate->get_head_block_id())
           {
-            dlog("ignoring block ${block_num} (id:${block_id}) from peer ${peer}: ${count} of its live blocks were refused within ${window}s",
+            dlog("ignoring block ${block_num} (id:${block_id}) from peer ${peer}: ${refused} of its live blocks were refused and ${unchecked} kept unchecked within ${window}s",
                  (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())
-                 ("count", originating_peer->refused_live_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
+                 ("refused", originating_peer->refused_live_blocks_in_window)
+                 ("unchecked", originating_peer->unchecked_live_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
             return;
           }
           _message_ids_currently_being_processed.insert(legacy_block_message_hash);
@@ -7387,6 +7390,8 @@ namespace graphene { namespace net {
               record_refused_block(full_block);
               ++originating_peer->refused_live_blocks_in_window;
             }
+            else
+              ++originating_peer->unchecked_live_blocks_in_window;
             dlog("block ${block_num} (id:${block_id}) was not accepted to be relayed", (block_num)(block_id));
             return;
           }
