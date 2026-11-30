@@ -48,6 +48,7 @@ set( SOURCES
 
              witness_schedule.cpp
              fork_database.cpp
+             fork_block_check.cpp
 
              shared_authority.cpp
              block_compression_dictionaries.cpp

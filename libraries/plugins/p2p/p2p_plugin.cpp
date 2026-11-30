@@ -212,7 +212,9 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
         else
           p2p_block_ctrl = std::make_shared<chain::p2p_block_flow_control>(full_block, skip_flags);
         const bool switched_forks = chain.accept_block(p2p_block_ctrl, sync_mode);
-        if (p2p_block_ctrl->refused())
+        if (p2p_block_ctrl->producer_refused())
+          result = graphene::net::block_handling_result::refused_producer;
+        else if (p2p_block_ctrl->refused())
           result = graphene::net::block_handling_result::refused;
         else if (p2p_block_ctrl->kept_unchecked())
           result = graphene::net::block_handling_result::kept_unchecked;

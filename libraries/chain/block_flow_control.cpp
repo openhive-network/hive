@@ -86,6 +86,12 @@ void block_flow_control::on_fork_refuse() const
   on_fork_ignore();
 }
 
+void block_flow_control::on_fork_producer_refuse() const
+{
+  was_producer_refused = true;
+  on_fork_refuse();
+}
+
 void block_flow_control::on_fork_unchecked() const
 {
   was_kept_unchecked = true;

@@ -7434,13 +7434,15 @@ BOOST_AUTO_TEST_CASE( block_with_mismatched_signature_refused_quietly_test )
   } );
 }
 
-/// A block on another branch signed with a key its witness doesn't have is kept unchecked: it is not advertised to an
-/// in-sync peer, while a block of that branch signed with the witness's key is, as before, and its sender is not
-/// blamed. A peer asking for it gets it. Recent blocks, so the node would advertise them.
-BOOST_AUTO_TEST_CASE( unchecked_block_served_but_not_advertised_test )
+/// A live block on another branch signed with a key its witness doesn't have is refused for its producer without
+/// blaming its sender (honest peers relay such blocks unchecked): it is neither stored nor advertised to an in-sync
+/// peer, nor fetched again when another peer advertises it, while a block of that branch whose producer fits is
+/// advertised, as before. A block whose parent the node doesn't have is kept unchecked: not advertised, and a peer
+/// asking for it gets it. Recent blocks, so the node would advertise them.
+BOOST_AUTO_TEST_CASE( fork_block_refused_for_its_producer_and_unlinked_block_served_but_not_advertised_test )
 {
   set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
-  const std::vector< block_ptr > fork = generate_chain( 6, 6 );
+  const std::vector< block_ptr > fork = generate_chain( 7, 6 );
   const std::vector< block_ptr > chain = generate_chain( 6 );
   BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
   start_node();
@@ -7451,15 +7453,26 @@ BOOST_AUTO_TEST_CASE( unchecked_block_served_but_not_advertised_test )
     connect_in_sync( *observer );
 
     const block_ptr checked = fork[ 5 ];
-    const block_ptr unchecked = with_bad_signature( fork[ 5 ] );
-    auto sender = connect_live_peer( "peer relaying another branch", { checked, unchecked } );
-    sender->advertise( block_message_type, { item_hash_t( checked->get_block_id() ), item_hash_t( unchecked->get_block_id() ) } );
-    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( unchecked->get_block_id() ); }, reply_timeout ) );
+    const block_ptr refused = with_bad_signature( fork[ 5 ] );
+    const block_ptr unchecked = block_on( fork[ 6 ], fake_block_id( 6, "parent the node doesn't have" ), init_account_priv_key );
+    auto sender = connect_live_peer( "peer relaying another branch", { checked, refused } );
+    sender->advertise( block_message_type, { item_hash_t( checked->get_block_id() ), item_hash_t( refused->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( refused->get_block_id() ); }, reply_timeout ) );
     BOOST_REQUIRE( wait_until( [&]() { return block_advertised( *observer, checked->get_block_id() ); }, reply_timeout ) );
     require_kept( *sender );
-    BOOST_CHECK( !block_advertised( *observer, unchecked->get_block_id() ) );
-    BOOST_CHECK( get_block_reader().is_known_block( unchecked->get_block_id() ) );
+    BOOST_CHECK( !block_advertised( *observer, refused->get_block_id() ) );
+    BOOST_CHECK( !get_block_reader().is_known_block( refused->get_block_id() ) );
+    auto second = connect_live_peer( "second peer relaying the refused block", { refused } );
+    second->advertise( block_message_type, { item_hash_t( refused->get_block_id() ) } );
+    require_kept( *second );
+    BOOST_CHECK_EQUAL( times_requested( *second, refused->get_block_id() ), 0u );
     BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
+
+    auto unlinked_sender = connect_live_peer( "peer relaying a block whose parent the node doesn't have", { unchecked } );
+    unlinked_sender->advertise( block_message_type, { item_hash_t( unchecked->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !block_advertised( *observer, unchecked->get_block_id() ) );
 
     observer->send( fetch_items_message( block_message_type, { unchecked->get_block_id() } ) );
     BOOST_REQUIRE( observer->wait_for( compressed_block_message_type, reply_timeout ) );
@@ -7471,10 +7484,9 @@ BOOST_AUTO_TEST_CASE( unchecked_block_served_but_not_advertised_test )
 }
 
 /// Two nodes: a peer that reaches only the node under test (a hived node connected to it alone) ends on another branch
-/// once that branch wins, although the node held a block of it unchecked (its producer changed its signing key on that
-/// branch) and didn't advertise it: the peer gets the block through the node's advertisement of it after the switch,
-/// or through its sync restart with the node, whose main branch it is then. Recent blocks, so the node advertises them.
-BOOST_AUTO_TEST_CASE( isolated_peer_follows_switch_to_unchecked_block_test )
+/// once that branch wins. The node stores a block of that branch whose producer changed its signing key on that branch
+/// as checked, and advertises it as any block of another branch. Recent blocks, so the node advertises them.
+BOOST_AUTO_TEST_CASE( isolated_peer_follows_switch_to_block_signed_with_key_set_on_branch_test )
 {
   set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
   const fc::ecc::private_key new_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "new signing key" ) ) );
@@ -7495,31 +7507,31 @@ BOOST_AUTO_TEST_CASE( isolated_peer_follows_switch_to_unchecked_block_test )
                            "the isolated node did not sync from the node, its head is #" << isolated.get_block_num() );
 
     const block_ptr& parent = branch[ 5 ];
-    const block_ptr& unchecked = branch[ 6 ];
+    const block_ptr& with_new_key = branch[ 6 ];
     const block_ptr& tip = branch[ 7 ];
     auto sender = connect_live_peer( "peer relaying the other branch", branch );
     sender->advertise( block_message_type, { item_hash_t( parent->get_block_id() ) } );
     BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( parent->get_block_id() ); }, reply_timeout ) );
-    sender->advertise( block_message_type, { item_hash_t( unchecked->get_block_id() ) } );
-    BOOST_REQUIRE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ); }, reply_timeout ) );
-    fc::usleep( quiet_period );
+    sender->advertise( block_message_type, { item_hash_t( with_new_key->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( with_new_key->get_block_id() ); }, reply_timeout ) );
+    BOOST_CHECK( !get_chain_plugin().is_unchecked_block( with_new_key->get_block_id() ) );
     BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
-    BOOST_CHECK( !isolated.get_block_reader().is_known_block( unchecked->get_block_id() ) );
 
     sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
     BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == tip->get_block_id(); }, reply_timeout ),
                            "the node did not switch to the other branch, its head is #" << get_block_num() );
-    BOOST_CHECK( !get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ) );
     BOOST_CHECK_MESSAGE( wait_until( [&]() { return isolated.head_block_id() == tip->get_block_id(); }, fc::seconds( 30 ) ),
                          "the isolated node did not follow the switch, its head is #" << isolated.get_block_num() );
     require_kept( *sender );
   } );
 }
 
-/// A switch that applies a block kept unchecked releases it: the node advertises it to an in-sync peer that doesn't
-/// have it, which it didn't while the block was unchecked. A switch that fails before such a block releases none: the
-/// node removes the branch and advertises the block to no peer. Recent blocks, so the node advertises them.
-BOOST_AUTO_TEST_CASE( unchecked_block_advertised_after_switch_applies_it_test )
+/// A block of another branch whose producer set a new signing key on that branch, signed with that key, is advertised
+/// to an in-sync peer as soon as it is stored, before a switch applies it, as any block of another branch whose
+/// producer fits; a copy signed with another key is advertised to no peer, and its sender is kept. A block on the head
+/// built on a block whose slot is not after its parent's is refused as well. The node switches when the branch gets
+/// longer. Recent blocks, so the node advertises them.
+BOOST_AUTO_TEST_CASE( fork_block_advertised_when_stored_if_its_producer_fits_test )
 {
   set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
   const fc::ecc::private_key new_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "new signing key" ) ) );
@@ -7527,11 +7539,9 @@ BOOST_AUTO_TEST_CASE( unchecked_block_advertised_after_switch_applies_it_test )
   const std::vector< block_ptr > chain = generate_chain( 7 );
   BOOST_REQUIRE( branch[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
   BOOST_REQUIRE( branch[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
-  // a branch that fails at its first block (not after its parent), the blocks above it signed with a key no witness has
-  const block_ptr failing = with_timestamp( chain[ 5 ], chain[ 4 ]->get_block_header().timestamp, init_account_priv_key );
-  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
-  const block_ptr failing_unchecked = block_on( chain[ 6 ], failing->get_block_id(), foreign_key );
-  const block_ptr failing_tip = block_on( branch[ 7 ], failing_unchecked->get_block_id(), foreign_key );
+  // a block in the slot of its parent, and a block built on it
+  const block_ptr same_slot = with_timestamp( chain[ 5 ], chain[ 4 ]->get_block_header().timestamp, init_account_priv_key );
+  const block_ptr on_same_slot = block_on( chain[ 6 ], same_slot->get_block_id(), init_account_priv_key );
   start_node();
   run( [&]()
   {
@@ -7547,52 +7557,61 @@ BOOST_AUTO_TEST_CASE( unchecked_block_advertised_after_switch_applies_it_test )
     };
 
     {
-      auto sender = connect_live_peer( "peer relaying a branch that fails", { failing, failing_unchecked, failing_tip } );
-      deliver( *sender, failing );
-      deliver( *sender, failing_unchecked );
-      BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( failing_unchecked->get_block_id() ) );
-      sender->advertise( block_message_type, { item_hash_t( failing_tip->get_block_id() ) } );
-      BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( failing_tip->get_block_id() ); }, reply_timeout ) );
-      // the failed switch removes the branch from the fork database
-      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return !get_block_reader().is_known_block( failing_unchecked->get_block_id() ); }, reply_timeout ),
-                             "the node did not try the switch" );
-      fc::usleep( quiet_period );
+      auto sender = connect_live_peer( "peer relaying a block in its parent's slot", { same_slot, on_same_slot } );
+      sender->advertise( block_message_type, { item_hash_t( same_slot->get_block_id() ) } );
+      BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( same_slot->get_block_id() ); }, reply_timeout ) );
+      sender->advertise( block_message_type, { item_hash_t( on_same_slot->get_block_id() ) } );
+      require_kept( *sender );
+      BOOST_CHECK( !get_block_reader().is_known_block( same_slot->get_block_id() ) );
+      BOOST_CHECK( !get_block_reader().is_known_block( on_same_slot->get_block_id() ) );
       BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
-      BOOST_CHECK( !block_advertised( *observer, failing_unchecked->get_block_id() ) );
+      BOOST_CHECK( !block_advertised( *observer, same_slot->get_block_id() ) );
     }
 
-    const block_ptr& unchecked = branch[ 6 ];
+    const block_ptr& with_new_key = branch[ 6 ];
+    const block_ptr with_other_key = with_bad_signature( with_new_key );
     const block_ptr& tip = branch[ 7 ];
-    auto sender = connect_live_peer( "peer relaying a branch that wins", branch );
+    auto sender = connect_live_peer( "peer relaying a branch that wins", { branch[ 5 ], with_new_key, with_other_key, tip } );
     deliver( *sender, branch[ 5 ] );
-    deliver( *sender, unchecked );
-    BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( unchecked->get_block_id() ) );
-    BOOST_CHECK( !block_advertised( *observer, unchecked->get_block_id() ) );
+    sender->advertise( block_message_type, { item_hash_t( with_other_key->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( with_other_key->get_block_id() ); }, reply_timeout ) );
+    deliver( *sender, with_new_key );
+    BOOST_CHECK( !get_chain_plugin().is_unchecked_block( with_new_key->get_block_id() ) );
+    BOOST_CHECK( wait_until( [&]() { return block_advertised( *observer, with_new_key->get_block_id() ); }, reply_timeout ) );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
     sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
     BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == tip->get_block_id(); }, reply_timeout ),
                            "the node did not switch to the other branch, its head is #" << get_block_num() );
-    BOOST_CHECK( wait_until( [&]() { return block_advertised( *observer, unchecked->get_block_id() ); }, reply_timeout ) );
     BOOST_CHECK( wait_until( [&]() { return block_advertised( *observer, tip->get_block_id() ); }, reply_timeout ) );
+    BOOST_CHECK( !block_advertised( *observer, with_other_key->get_block_id() ) );
     require_kept( *sender );
   } );
 }
 
-/// A switch that fails at a block of the new branch kept unchecked, below the block that completed the branch, is
-/// refused without blaming the peer that sent the completing block: the connection stays, without a strike, the head
-/// stays and the branch is removed. A switch that fails at the completing block itself is handled as before: the
-/// blocks below it stay applied and the peer that sent it is disconnected.
-BOOST_AUTO_TEST_CASE( switch_failing_at_unchecked_lower_block_refused_quietly_test )
+/// A switch that fails at a block of the new branch below the block that completed the branch is refused without
+/// blaming the peer that sent the completing block: the connection stays, without a strike, the head stays and the
+/// branch is removed. A switch that fails at the completing block itself is handled as before: the blocks below it
+/// stay applied and the peer that sent it is disconnected. Both failing blocks fit their branch as blocks of their
+/// producer, and fail when applied.
+BOOST_AUTO_TEST_CASE( switch_failing_at_lower_block_refused_quietly_test )
 {
   const std::vector< block_ptr > chain = generate_chain( 7 );
   const std::vector< block_ptr > fork = generate_chain( 8, 6 );
   BOOST_REQUIRE( fork[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
   BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
-  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
-  // the branch's first block signed with a key no witness has, so it is kept unchecked and fails when applied
-  const block_ptr failing = block_on( fork[ 5 ], fork[ 4 ]->get_block_id(), foreign_key );
+  // a copy of @p block on @p previous carrying a state stamp no state stamp is due for, so it fails when applied
+  const auto failing_on = [&]( const block_ptr& block, const block_id_type& previous )
+  {
+    hive::protocol::block_header header = block->get_block_header();
+    header.previous = previous;
+    header.extensions.insert( hive::protocol::state_stamp() );
+    return hive::chain::full_block_type::create_from_block_header_and_transactions( header, block->get_full_transactions(),
+                                                                                   &init_account_priv_key );
+  };
+  const block_ptr failing = failing_on( fork[ 5 ], fork[ 4 ]->get_block_id() );
   const block_ptr above = block_on( fork[ 6 ], failing->get_block_id(), init_account_priv_key );
   const block_ptr tip = block_on( fork[ 7 ], above->get_block_id(), init_account_priv_key );
-  const block_ptr failing_tip = block_on( fork[ 7 ], fork[ 6 ]->get_block_id(), foreign_key );
+  const block_ptr failing_tip = failing_on( fork[ 7 ], fork[ 6 ]->get_block_id() );
   start_node();
   run( [&]()
   {
@@ -7606,7 +7625,6 @@ BOOST_AUTO_TEST_CASE( switch_failing_at_unchecked_lower_block_refused_quietly_te
 
     auto sender = connect_live_peer( "peer relaying a branch that fails below its last block", { failing, above, tip } );
     deliver( *sender, failing );
-    BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( failing->get_block_id() ) );
     deliver( *sender, above );
     sender->advertise( block_message_type, { item_hash_t( tip->get_block_id() ) } );
     BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( tip->get_block_id() ); }, reply_timeout ) );
@@ -7625,6 +7643,64 @@ BOOST_AUTO_TEST_CASE( switch_failing_at_unchecked_lower_block_refused_quietly_te
     require_closed_with( *second, "deemed to be invalid" );
     BOOST_CHECK( head_block_id() == fork[ 6 ]->get_block_id() );
     BOOST_CHECK( !sender->closed() );
+  } );
+}
+
+/// A peer that delivers for sync a block whose producer doesn't fit its branch (the first block of a branch longer than
+/// the node's chain, signed with a key its witness doesn't have) listed that block as part of its chain: it is
+/// disconnected and banned, so dialing the node again with its node key it is rejected. A peer that relays another
+/// such block live is kept, without a strike, and that block is not fetched again from another peer. The node stays
+/// on its chain.
+BOOST_AUTO_TEST_CASE( sync_peer_of_block_refused_for_its_producer_banned_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 6 );
+  const std::vector< block_ptr > fork = generate_chain( 9, 5 );
+  BOOST_REQUIRE( fork[ 3 ]->get_block_id() == chain[ 3 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() != chain[ 4 ]->get_block_id() );
+  // the fork from its block 5 on, the first block of it signed with @p key, so the rest builds on a block that doesn't fit
+  const auto branch_signed_with = [&]( const fc::ecc::private_key& key )
+  {
+    std::vector< block_ptr > branch( fork.begin(), fork.begin() + 4 );
+    branch.push_back( block_on( fork[ 4 ], fork[ 3 ]->get_block_id(), key ) );
+    for( size_t i = 5; i < fork.size(); ++i )
+      branch.push_back( block_on( fork[ i ], branch.back()->get_block_id(), init_account_priv_key ) );
+    return branch;
+  };
+  const std::vector< block_ptr > synced_branch = branch_signed_with( fc::ecc::private_key::generate() );
+  const block_ptr relayed = branch_signed_with( fc::ecc::private_key::generate() )[ 4 ];
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+
+    auto relay = connect_live_peer( "peer relaying a block refused for its producer", { relayed } );
+    relay->advertise( block_message_type, { item_hash_t( relayed->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return relay->was_requested( relayed->get_block_id() ); }, reply_timeout ) );
+    auto second_relay = connect_live_peer( "second peer relaying it", { relayed } );
+    second_relay->advertise( block_message_type, { item_hash_t( relayed->get_block_id() ) } );
+    require_kept( *relay );
+    require_kept( *second_relay );
+    BOOST_CHECK_EQUAL( peer_info( *relay )[ "withholding_strikes" ].as_uint64(), 0u );
+    BOOST_CHECK_EQUAL( times_requested( *second_relay, relayed->get_block_id() ), 0u );
+    BOOST_CHECK( !get_block_reader().is_known_block( relayed->get_block_id() ) );
+
+    auto source = make_peer( "peer serving a branch refused for its producer" );
+    source->serve_blocks( synced_branch );
+    source->connect( node_endpoint() );
+    require_closed_with( *source, "producer does not fit" );
+    BOOST_CHECK( !get_block_reader().is_known_block( synced_branch[ 4 ]->get_block_id() ) );
+    BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
+
+    auto again = make_peer( "the banned peer again" );
+    again->hello().key = source->key();
+    again->connect( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( again->wait_closed( reply_timeout ), "the node did not close the connection" );
+    const fc::optional< connection_rejected_message > rejection = again->rejection();
+    BOOST_REQUIRE_MESSAGE( rejection, "the node did not reject the hello" );
+    BOOST_CHECK_MESSAGE( rejection->reason_string.find( "won't take you back" ) != std::string::npos,
+                         "rejection reason '" << rejection->reason_string << "'" );
+    BOOST_CHECK( !relay->closed() );
+    BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
   } );
 }
 

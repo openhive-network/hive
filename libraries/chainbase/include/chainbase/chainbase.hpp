@@ -824,6 +824,37 @@ namespace chainbase {
         _revision = revision;
       }
 
+      /// whether find_at_revision() can tell the objects as they were at @p revision: the undo states reach back to it
+      bool reaches_back_to( int64_t revision )const
+      {
+        const int64_t oldest = _stack.empty() ? _revision : _stack.front().revision - 1;
+        return oldest <= revision && revision <= _revision;
+      }
+
+      /**
+        * The object @p id as it was at @p revision, which reaches_back_to(): as the undo state of the first later revision
+        * that changed or removed it keeps it, else as it is; nullptr if it didn't exist then. Valid until the undo states
+        * or the object change
+        */
+      const value_type* find_at_revision( const id_type& id, int64_t revision )const
+      {
+        for( const auto& state : _stack )
+        {
+          if( state.revision <= revision )
+            continue;
+          if( state.new_ids.count( id ) )
+            return nullptr;
+          auto itr = state.old_values.find( id );
+          if( itr != state.old_values.end() )
+            return &itr->second;
+          itr = state.removed_values.find( id );
+          if( itr != state.removed_values.end() )
+            return &itr->second;
+        }
+        auto itr = _indices.find( id );
+        return itr == _indices.end() ? nullptr : &*itr;
+      }
+
 #ifdef IS_TEST_NET
       // for debug purposes only
       size_t get_undo_depth() const { return _stack.size(); }
