@@ -40,6 +40,12 @@ namespace hive { namespace chain {
       bool                  unchecked = false;
       /// Stored unchecked and not handed over to be relayed since (see fork_database::mark_released())
       bool                  release_pending = false;
+      /**
+        * Checked as a block of another branch whose witness is not one of the top voted witnesses at the branch's fork
+        * point (see fork_block_checker::check()): it counts toward MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT
+        * at its height, not toward MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT. Set before it is stored or as it is marked checked
+        */
+      bool                  of_other_witness = false;
       /// The order the fork_database stored it in among the blocks it stored, the oldest lowest
       uint64_t              stored_order = 0;
       std::shared_ptr<full_block_type> full_block;
@@ -89,9 +95,9 @@ namespace hive { namespace chain {
         refused    ///< not stored, as refuse_branch() refuses it
       };
       /**
-        * Checks an unchecked block as it links, its parent link set, before it is stored with the linked blocks. Called
-        * under the write lock: it must not call into the fork_database other than through its unlocked reads, and it
-        * must not throw
+        * Checks an unchecked block as it links, its parent link set, before it is stored with the linked blocks; it may
+        * set fork_item::of_other_witness of a block it decides is checked. Called under the write lock: it must not
+        * call into the fork_database other than through its unlocked reads, and it must not throw
         */
       typedef std::function< link_check_result( const item_ptr& item ) > link_check_type;
       /// The maximum number of blocks that may be skipped in an out-of-order push
@@ -128,8 +134,9 @@ namespace hive { namespace chain {
       bool                             is_known_block(const block_id_type& id)const;
       /// whether the block @p id is stored, linked or not, and unchecked
       bool                             is_unchecked_block(const block_id_type& id)const;
-      /// clears the mark of the linked block @p id; true if it was unchecked
-      bool                             mark_checked(const block_id_type& id);
+      /// clears the mark of the linked block @p id, setting fork_item::of_other_witness to @p of_other_witness; true if
+      /// it was unchecked (nothing is changed otherwise)
+      bool                             mark_checked(const block_id_type& id, bool of_other_witness = false);
       /// clears the release mark (fork_item::release_pending) of the linked block @p id; true if it was set
       bool                             mark_released(const block_id_type& id);
       /// whether a block that doesn't link yet builds on the block @p id
@@ -163,12 +170,14 @@ namespace hive { namespace chain {
         *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
         *  by it that can't be stored either.  With @p link_check, an unchecked block that links (the block itself or
         *  one stored before that links to it) is stored as @p link_check decides: checked, unchecked (under the bounds
-        *  above, among the linked blocks), or not at all.
+        *  above, among the linked blocks), or not at all.  A checked block is stored with @p of_other_witness (see
+        *  fork_item::of_other_witness).
         *  @return the new head block ( the longest fork ), or nothing if the block was dropped
         *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
         */
       item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked = false,
-                                     const link_check_type& link_check = link_check_type());
+                                     const link_check_type& link_check = link_check_type(),
+                                     bool of_other_witness = false);
       item_ptr            head()const;
       item_ptr            head_unlocked()const;
       uint32_t                         get_oldest_block_num_unlocked()const;

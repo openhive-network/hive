@@ -41,9 +41,19 @@ namespace hive { namespace chain {
     /// unswitchable: the lowest stored block of the branch above where it leaves our chain, none if the block itself is
     /// (or the branch can't be followed down)
     block_id_type lowest_branch_block;
+    /// passed: its witness is not one of the top voted witnesses at the fork point, so it is stored with
+    /// fork_item::of_other_witness
+    bool          of_other_witness = false;
+
+    /// A block that passes with another one (see promoted_blocks)
+    struct promoted_block
+    {
+      block_id_type id;
+      bool          of_other_witness = false; ///< as fork_block_check_result::of_other_witness tells it of that block
+    };
     /// passed: the blocks below it in its schedule group, stored unchecked, that pass now that the group's blocks up to
     /// it are carried by the top voted witnesses (see fork_block_checker::check()): to be marked checked with it
-    std::vector< block_id_type > promoted_blocks;
+    std::vector< promoted_block > promoted_blocks;
   };
 
   /// The linked blocks stored at a height
@@ -53,9 +63,16 @@ namespace hive { namespace chain {
   /// schedule groups, the blocks of a group signed by other witnesses are at most as many as those signed by them
   constexpr uint32_t FORK_BLOCK_TOP_VOTED_WITNESSES = HIVE_MAX_VOTED_WITNESSES_HF17;
 
-  /// Checked blocks of other branches than ours kept at one height at most; past it, a block that passes is stored
-  /// unchecked (fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT bounds those)
+  /// Checked blocks of other branches than ours kept at one height at most, apart from those of
+  /// MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT; past it, a block of a top voted witness that passes is
+  /// stored unchecked (fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT bounds those)
   constexpr uint32_t MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT = 8;
+
+  /// Checked blocks of other branches than ours whose witnesses are not top voted at their fork points
+  /// (fork_item::of_other_witness) kept at one height at most: an honest branch has one such block in a round of the
+  /// schedule.  Past it, such a block that passes is stored unchecked; they leave MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT to
+  /// the blocks of top voted witnesses
+  constexpr uint32_t MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT = 1;
 
   /// Bytes the branch summaries fork_block_checker keeps take at most (see fork_block_checker::cached_bytes()); past it,
   /// the summaries used least recently are forgotten first
@@ -144,8 +161,10 @@ namespace hive { namespace chain {
      *  - unchecked: past the exactly checked groups, the blocks of the group up to this one signed by witnesses other
      *    than the top voted ones are more than those of the top voted ones signed with the key in force.  Only the
      *    group's own blocks count;
-     *  - unchecked: MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT checked blocks stored at its height that are not of our chain
-     *    are stored, or one of them names the block's witness.
+     *  - unchecked: of the checked blocks stored at its height that are not of our chain, one names the block's
+     *    witness, or, if that witness is one of the top voted ones, MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT are of top
+     *    voted witnesses, else MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT are of other witnesses (each as
+     *    it was checked: fork_item::of_other_witness).  The top voted witnesses are those at F in every group.
      *  A block that passes past the exactly checked groups names the blocks below it in its group that are stored
      *  unchecked, signed with the key in force, that fit the group's order with each other block of the group, and
      *  that the last rule lets pass at their heights (fork_block_check_result::promoted_blocks): the group's own

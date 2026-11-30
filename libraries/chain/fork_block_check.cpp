@@ -74,7 +74,7 @@ struct fork_block_checker::fork_point
   uint32_t      first_unscheduled = 0;
   /// the witnesses of the last schedule at it, the positions of the groups past the exactly checked ones
   uint32_t      positions = 0;
-  /// the top voted witnesses at it, set for a block past the exactly checked groups
+  /// the top voted witnesses at it, set once the block's schedule is checked
   const std::set< account_name_type >* top_voted = nullptr;
 
   bool has_hardfork( uint32_t hardfork ) const { return hardfork < hardforks; }
@@ -820,12 +820,13 @@ fork_block_check_result check_group_order( const database& db, const full_block_
 }
 
 /// Whether @p stored_at_height, the blocks at the height of @p block, leave room for it as a checked block of another
-/// branch (see MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT): one per witness, and so many in all
-fork_block_check_result check_blocks_at_height( const database& db, const full_block_type& block,
+/// branch, of a top voted witness unless @p of_other_witness (see MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT and
+/// MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT): one per witness, and so many of its kind
+fork_block_check_result check_blocks_at_height( const database& db, const full_block_type& block, bool of_other_witness,
                                                 const std::vector< item_ptr >& stored_at_height )
 {
   const account_name_type& witness_name = block.get_block_header().witness;
-  uint32_t checked = 0;
+  uint32_t checked_of_kind = 0;
   for( const item_ptr& other : stored_at_height )
   {
     if( other->unchecked || other->get_block_id() == block.get_block_id() ||
@@ -834,10 +835,16 @@ fork_block_check_result check_blocks_at_height( const database& db, const full_b
     if( other->get_block_header().witness == witness_name )
       return outcome( verdict::unchecked, "witness " + std::string( witness_name ) + " signed block " +
                                           other->get_block_id().str() + " of another branch at its height too" );
-    ++checked;
+    if( other->of_other_witness == of_other_witness )
+      ++checked_of_kind;
   }
-  if( checked >= MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT )
-    return outcome( verdict::unchecked, std::to_string( checked ) + " blocks of other branches are stored at its height" );
+  if( of_other_witness && checked_of_kind >= MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT )
+    return outcome( verdict::unchecked, std::to_string( checked_of_kind ) + " blocks of other branches by witnesses "
+                                        "outside the " + std::to_string( FORK_BLOCK_TOP_VOTED_WITNESSES ) +
+                                        " with the most votes are stored at its height" );
+  if( !of_other_witness && checked_of_kind >= MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT )
+    return outcome( verdict::unchecked, std::to_string( checked_of_kind ) + " blocks of other branches by witnesses "
+                                        "with the most votes are stored at its height" );
   return {};
 }
 
@@ -1088,9 +1095,9 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   if( schedule.result != verdict::passed )
     return schedule;
   const bool past_exact_groups = block.get_block_num() >= at.first_unscheduled;
+  at.top_voted = &top_voted_at( db, at.id, at.num );
   if( past_exact_groups )
   {
-    at.top_voted = &top_voted_at( db, at.id, at.num );
     const fork_block_check_result order = check_group_order( db, block, parent, at );
     if( order.result != verdict::passed )
       return order;
@@ -1126,7 +1133,13 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   }
   if( key.result != verdict::passed )
     return key;
-  fork_block_check_result checked = check_blocks_at_height( db, block, stored_at( block.get_block_num() ) );
+  const auto is_of_other_witness = [&]( const signed_block_header& header )
+  {
+    return at.top_voted->count( header.witness ) == 0;
+  };
+  const bool of_other_witness = is_of_other_witness( block.get_block_header() );
+  fork_block_check_result checked = check_blocks_at_height( db, block, of_other_witness, stored_at( block.get_block_num() ) );
+  checked.of_other_witness = of_other_witness;
   if( checked.result != verdict::passed || !past_exact_groups )
     return checked;
   // the order of the group's blocks with this one was checked above, their keys as the branch was summarized; a block
@@ -1143,9 +1156,11 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
     if( !fits_order )
       continue;
     const std::shared_ptr< const branch_block > summary = find_summary( item->get_block_id() );
+    const bool item_of_other_witness = is_of_other_witness( item->get_block_header() );
     if( summary && is_current( db, *summary ) && summary->signed_with_key_in_force &&
-        check_blocks_at_height( db, *item->full_block, stored_at( item->get_block_num() ) ).result == verdict::passed )
-      checked.promoted_blocks.push_back( item->get_block_id() );
+        check_blocks_at_height( db, *item->full_block, item_of_other_witness,
+                                stored_at( item->get_block_num() ) ).result == verdict::passed )
+      checked.promoted_blocks.push_back( { item->get_block_id(), item_of_other_witness } );
   }
   return checked;
 }
