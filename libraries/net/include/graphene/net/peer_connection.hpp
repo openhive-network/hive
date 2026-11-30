@@ -312,7 +312,8 @@ namespace graphene { namespace net
           means the connection dropped unexpectedly, which is one */
       bool connection_closed_by_failure = true;
       /// on a connection we dialed: its outcome is in the peer database record of the endpoint, its hello exchange
-      /// completed (record_verified_connection()) or a failure counted (record_failed_dial()), once for the dial
+      /// completed (record_completed_hello()), it was rejected as expected, or a failure counted (record_failed_dial()),
+      /// once for the dial
       bool dial_outcome_recorded = false;
 
       fc::time_point get_connection_time()const { return _message_connection.get_connection_time(); }

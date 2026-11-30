@@ -80,6 +80,12 @@ struct node_configuration
     * before it is disconnected, if a candidate can take its slot; it may not take a slot again for as long.  0 = never
     */
    uint32_t silent_peer_disconnect_timeout = GRAPHENE_NET_DEFAULT_SILENT_PEER_DISCONNECT_TIMEOUT_SEC;
+   /**
+    * seconds an outbound connection is held, and its record's time verified grows old, before the record is verified
+    * again and its failed dials cleared (checked every GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES, or this
+    * often when shorter); from 1 to half of GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC
+    */
+   uint32_t verified_peer_refresh_interval = GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC;
 
    bool peer_advertising_disabled = false;
 
@@ -115,6 +121,7 @@ FC_REFLECT(graphene::net::node_configuration,
    (peer_inactivity_timeout)
    (peer_expansion_timeout)
    (silent_peer_disconnect_timeout)
+   (verified_peer_refresh_interval)
    (peer_advertising_disabled)
    (maximum_number_of_blocks_to_handle_at_one_time)
    (maximum_number_of_sync_blocks_to_prefetch)

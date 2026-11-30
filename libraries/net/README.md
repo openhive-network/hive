@@ -429,13 +429,16 @@ before.
 record is stored (`update_entry()`). A record is verified while it holds a `last_verified_time`: a connection we dialed
 to its endpoint completed the hello exchange. A key exchange alone (`number_of_successful_connection_attempts` counts
 those) verifies nothing, nor does a completed handshake on a connection the peer opened. While such a connection is
-active the time is set again once it is `PEERDB_VERIFIED_REFRESH_INTERVAL_SEC` old (an hour, checked every
-`FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES`, 15), and at shutdown; when it closes without a failure it is set again,
-and the failed dials are cleared each of these times (a completed hello alone keeps them). After
+active and held for `verified_peer_refresh_interval` (`PEERDB_VERIFIED_REFRESH_INTERVAL_SEC`, an hour) the time is set
+again once it is that old (checked every `FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES`, 15, or every
+`verified_peer_refresh_interval` when that is shorter, addresses still asked for every 15 minutes), and the failed
+dials are cleared; nothing else clears them. At shutdown, and when the connection closes without a failure, the time
+is set again and the failed dials are kept, as on a completed hello. After
 `PEERDB_VERIFIED_MAX_FAILED_DIALS` (10) failed dials in a row (`number_of_failed_dials_since_verified`: refused,
 rejected, closed before the hello exchange completed, or closed for a failure after it: invalid blocks, a fork we can't
 switch to, silence, an unexpected drop) or `PEERDB_VERIFIED_LIFETIME_SEC` (14 days) without a success the record is
-unverified again. An `already_connected` or `connected_to_self` rejection is no failed dial. Each record keeps
+unverified again. An `already_connected` rejection is no failed dial, nor a `connected_to_self` one of a dial that
+reached this node itself (its hello carries our key and node id); from any other peer it is one. Each record keeps
 `last_learned_time`, when this node last learned of the endpoint by its own clock (when it was first stored, or its
 `last_seen_time` advanced on an address message from a peer outside the network, IPv4 /16 or IPv6 /32, of its source),
 and its `source`, the
@@ -465,8 +468,9 @@ A `peers.json` with more records than the bound, as an older build may have writ
 records first, then those we dialed (`last_connection_attempt_time`), then those learned most recently, each source
 group and network at most its share. A record with no `last_learned_time`, as 1.28.8 and 1.28.9-rc2 write it, or one
 that lies ahead, counts as learned at the earlier of its `last_seen_time` and `last_connection_attempt_time` that does
-not lie ahead, or at the epoch with neither, so it loads after the records learned at a past time and is the first
-unverified one evicted; it holds no `last_verified_time` and loads unverified. One larger than
+not lie ahead, or at the oldest time with neither (`1970-01-01T00:00:01`: the epoch reads as no time learned, so it
+would be replaced at the next load), so it loads after the records learned at a past time and is the first unverified
+one evicted; it holds no `last_verified_time` and loads unverified. One larger than
 `MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed.
 
 From an address message at most `MAX_ADDRESSES_PER_MESSAGE` addresses are taken (1000, a full peer database: released
@@ -628,6 +632,7 @@ while most inbound peers come from one host, the warning that reports either nam
 | - | `peer_inactivity_timeout` | 5 | s | handshake inactivity |
 | - | `peer_expansion_timeout` | 90 | s | peer expansion, N s: 1. starts when behind (60 s) and no peer delivered a block for N; 2. keeps every peer and dials up to 4 extra, preferring new hosts, for N; 3. an old peer delivers: keep them all; else a dialed peer delivers: close one old peer that delivered nothing per dialed one that did, down to desired at most; none: close the extras; 4. next trial N after; 0 = off |
 | - | `silent_peer_disconnect_timeout` | 1800 | s | silent-peer replacement window; 0 = off |
+| - | `verified_peer_refresh_interval` | 3600 | s | how long an outbound connection is held before its peer database record is verified again and its failed dials cleared; 1 to 604800 (half the verified lifetime) |
 | - | `active_ignored_request_timeout_microseconds` | 6,000,000 | us | request timeout |
 | - | `sync_block_budget_pause_seconds` | 30 | s | how long sync with a peer pauses when its sync block didn't fit `sync-unchecked-blocks-budget`; see below |
 | `p2p-transaction-flush-delay-us` | `transaction_flush_delay_microseconds` | 1000 | us | how long transaction traffic waits to share a write |
@@ -723,7 +728,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS` | `(MAX_PEERDB_SIZE / 4)` | records | places verified records don't take from unverified ones | reasoned: a quarter of the database |
 | `GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS` | `10` | dials | failed dials in a row (a close for a failure after the hello counting as one) after which a record is unverified | reasoned: longer than a restart |
 | `GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC` | `(14 * 24 * 60 * 60)` | seconds | how long a record stays verified without a success | reasoned: two weeks |
-| `GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC` | `(60 * 60)` | seconds | age of an active outbound connection's time verified at which it is set again, its failed dials cleared | reasoned: well below the lifetime |
+| `GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC` | `(60 * 60)` | seconds | default `verified_peer_refresh_interval`: how long an active outbound connection is held, and its time verified old, before it is set again, its failed dials cleared | reasoned: well below the lifetime |
 | `GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES` | `15` | min | address request interval | inherited/reasoned |
 | `GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES` | `5` | min | firewall check interval | inherited/reasoned |
 | `GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS` | `4` | dials | test dials for firewall checks at a time, one per peer asking | reasoned |

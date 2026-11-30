@@ -1017,7 +1017,7 @@ BOOST_AUTO_TEST_CASE( older_format_file_loads_dialed_records_first )
 
 /// A connection that completed its hello and then closed for a failure counts as a failed dial: a completed hello
 /// verifies the record but keeps its failed dials, so GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS such connections in
-/// a row make it unverified; only a connection that works (record_verified_connection()) clears them
+/// a row make it unverified; only a connection held for the refresh interval (record_verified_connection()) clears them
 BOOST_AUTO_TEST_CASE( completed_hello_keeps_the_failed_dials )
 {
   using graphene::net::is_verified;
@@ -1049,19 +1049,19 @@ BOOST_AUTO_TEST_CASE( active_connection_is_refreshed_periodically )
                  "a connection is refreshed well before its record expires" );
   const fc::time_point_sec now( fc::time_point::now() );
   potential_peer_record record = answered( ipv4_endpoint( 0x0a000000, 2001 ), now.sec_since_epoch() );
-  BOOST_CHECK( !is_due_for_verified_refresh( record ) );
+  BOOST_CHECK( !is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
   record.last_verified_time = now - ( GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC - 60 );
-  BOOST_CHECK( !is_due_for_verified_refresh( record ) );
+  BOOST_CHECK( !is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
   record.last_verified_time = now - GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC;
-  BOOST_CHECK( is_due_for_verified_refresh( record ) );
+  BOOST_CHECK( is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
   record.last_verified_time = fc::time_point_sec();
-  BOOST_CHECK( is_due_for_verified_refresh( record ) );
+  BOOST_CHECK( is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
 
   record.last_verified_time = now - ( GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC - 60 );
   record.number_of_failed_dials_since_verified = 3;
-  BOOST_REQUIRE( is_due_for_verified_refresh( record ) );
+  BOOST_REQUIRE( is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
   graphene::net::record_verified_connection( record );
-  BOOST_CHECK( !is_due_for_verified_refresh( record ) );
+  BOOST_CHECK( !is_due_for_verified_refresh( record, GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC ) );
   BOOST_CHECK_GE( record.last_verified_time.sec_since_epoch(), now.sec_since_epoch() );
   BOOST_CHECK_EQUAL( record.number_of_failed_dials_since_verified, 0u );
 }
@@ -1092,8 +1092,8 @@ BOOST_AUTO_TEST_CASE( endpoint_given_again_by_its_source_network_keeps_its_time_
 }
 
 /// A record of peers.json with no time learned and a last_seen_time far ahead, as an older build may have written it,
-/// or with a time learned ahead, loads learned at the epoch: after a record learned at a past time, and the first
-/// unverified one a full database evicts
+/// or with a time learned ahead, loads learned at the oldest time, which it keeps when written and loaded again: after
+/// a record learned at a past time, and the first unverified one a full database evicts
 BOOST_AUTO_TEST_CASE( record_with_a_time_ahead_loads_as_the_oldest )
 {
   fc::temp_directory dir( hive::utilities::temp_directory_path() );
@@ -1116,12 +1116,25 @@ BOOST_AUTO_TEST_CASE( record_with_a_time_ahead_loads_as_the_oldest )
   records.emplace_back( heard_of( seen_in_the_past, 1500000 ) );
   fc::json::save_to_file( records, peers_file );
 
+  const fc::time_point_sec oldest( 1 );
+  const auto check_learned_times = [&]( peer_database& db )
+  {
+    BOOST_REQUIRE_EQUAL( db.size(), 3u );
+    BOOST_CHECK( db.lookup_entry_for_endpoint( old_format_ahead )->last_learned_time == oldest );
+    BOOST_CHECK( db.lookup_entry_for_endpoint( learned_ahead )->last_learned_time == oldest );
+    BOOST_CHECK( db.lookup_entry_for_endpoint( seen_in_the_past )->last_learned_time == fc::time_point_sec( 1500000 ) );
+  };
+  {
+    peer_database first_load;
+    first_load.open( peers_file );
+    check_learned_times( first_load );
+    first_load.close();
+  }
+  // written back, the records now hold a last_seen_time no later than the first load
+  wait_for_next_second();
   peer_database db;
   db.open( peers_file );
-  BOOST_REQUIRE_EQUAL( db.size(), 3u );
-  BOOST_CHECK( db.lookup_entry_for_endpoint( old_format_ahead )->last_learned_time == fc::time_point_sec() );
-  BOOST_CHECK( db.lookup_entry_for_endpoint( learned_ahead )->last_learned_time == fc::time_point_sec() );
-  BOOST_CHECK( db.lookup_entry_for_endpoint( seen_in_the_past )->last_learned_time == fc::time_point_sec( 1500000 ) );
+  check_learned_times( db );
 
   const uint32_t now = fc::time_point_sec( fc::time_point::now() ).sec_since_epoch();
   for( uint32_t i = 0; db.size() < bound; ++i )

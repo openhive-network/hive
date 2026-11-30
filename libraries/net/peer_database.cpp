@@ -124,11 +124,15 @@ namespace graphene { namespace net {
       record.last_seen_time = std::min(record.last_seen_time, fc::time_point_sec(fc::time_point::now()));
     }
 
+    /// the time learned of a record that has no other: the oldest one, and not the epoch, which reads as no time
+    /// learned, so it is kept when the record is written and loaded again
+    const fc::time_point_sec oldest_learned_time(1);
+
     /// @p record learned no later than @p now.  A record an older build wrote has no time learned, and one may hold a
     /// time ahead: it counts as learned at the earlier of its last_seen_time (a peer's word) and
-    /// last_connection_attempt_time (our clock), each taken only when it is not ahead of @p now, or at the epoch with
-    /// neither, the oldest time, so it sorts after every record learned at a past time and is evicted first of the
-    /// unverified ones.  Called before clamp_last_seen_time()
+    /// last_connection_attempt_time (our clock), each taken only when it is not ahead of @p now, or at
+    /// oldest_learned_time with neither, so it sorts after every record learned at a past time and is evicted first of
+    /// the unverified ones.  Called before clamp_last_seen_time()
     void clamp_last_learned_time(potential_peer_record& record, fc::time_point_sec now)
     {
       if (record.last_learned_time != fc::time_point_sec() && record.last_learned_time <= now)
@@ -138,6 +142,8 @@ namespace graphene { namespace net {
         if (time != fc::time_point_sec() && time <= now &&
             (record.last_learned_time == fc::time_point_sec() || time < record.last_learned_time))
           record.last_learned_time = time;
+      if (record.last_learned_time == fc::time_point_sec())
+        record.last_learned_time = oldest_learned_time;
     }
 
     /// @p record verified no later than @p now, and holding no time verified once it is not verified
@@ -306,10 +312,9 @@ namespace graphene { namespace net {
       record.last_verified_time = fc::time_point_sec();
   }
 
-  bool is_due_for_verified_refresh(const potential_peer_record& record)
+  bool is_due_for_verified_refresh(const potential_peer_record& record, uint32_t interval_sec)
   {
-    return !holds_verified_time(record) ||
-           fc::time_point_sec(fc::time_point::now()) >= record.last_verified_time + GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC;
+    return !holds_verified_time(record) || fc::time_point_sec(fc::time_point::now()) >= record.last_verified_time + interval_sec;
   }
 
   fc::exception bounded_peer_error(const fc::exception& error)
