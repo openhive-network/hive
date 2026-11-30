@@ -639,14 +639,15 @@ class chain_stall
 public:
   chain_stall( hive::chain::database& db, hive::plugins::chain::chain_plugin& chain, uint32_t block_num )
   {
-    _connection = db.add_pre_apply_block_handler( [this, block_num]( const hive::chain::block_notification& note )
+    // the handler owns the state: the write thread, woken by open(), still uses it after the stall may be gone
+    _connection = db.add_pre_apply_block_handler( [state = _state, block_num]( const hive::chain::block_notification& note )
     {
       if( note.block_num != block_num )
         return;
-      std::unique_lock< std::mutex > lock( _mutex );
-      _holding = true;
-      _released.wait( lock, [this]() { return _open; } );
-      _holding = false;
+      std::unique_lock< std::mutex > lock( state->mutex );
+      state->holding = true;
+      state->released.wait( lock, [&]() { return state->open; } );
+      state->holding = false;
     }, chain, 0 );
   }
   ~chain_stall()
@@ -656,22 +657,26 @@ public:
   }
 
   /// whether the write thread is held now
-  bool holding() const { std::lock_guard< std::mutex > guard( _mutex ); return _holding; }
+  bool holding() const { std::lock_guard< std::mutex > guard( _state->mutex ); return _state->holding; }
 
   void open()
   {
     {
-      std::lock_guard< std::mutex > guard( _mutex );
-      _open = true;
+      std::lock_guard< std::mutex > guard( _state->mutex );
+      _state->open = true;
     }
-    _released.notify_all();
+    _state->released.notify_all();
   }
 
 private:
-  mutable std::mutex _mutex;
-  std::condition_variable _released;
-  bool _holding = false;
-  bool _open = false;
+  struct state
+  {
+    std::mutex mutex;
+    std::condition_variable released;
+    bool holding = false;
+    bool open = false;
+  };
+  const std::shared_ptr< state > _state = std::make_shared< state >();
   hive::chain::database::signal_connection_ptr _connection;
 };
 
