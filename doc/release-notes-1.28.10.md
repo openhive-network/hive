@@ -77,12 +77,14 @@ docker-proxy, or rootless Docker with its default port forwarding. Behind such a
 come from the proxy's address. The node then refuses inbound peers past the limit. It also closes inbound connections
 past the limit to make room for peers it dials on other hosts. The node logs a warning when most of its inbound peers
 come from one host. The warning names that host, `p2p-host-limit-exempt` and `host_limit_exempt_subnets`. To fix
-this, do one of the following:
+this, do one of the following (the first two are recommended):
 
-- exempt the proxy's address: `p2p-host-limit-exempt = 172.17.0.1`, or `host_limit_exempt_subnets` in
-  `p2p-parameters`, which replaces the default list, so list loopback there again;
 - publish the p2p port without the proxy, for example with host networking;
-- turn the limit off with `p2p-max-connections-per-host = 0`.
+- turn the limit off with `p2p-max-connections-per-host = 0`;
+- exempt the proxy's address: `p2p-host-limit-exempt = 172.17.0.1`, or `host_limit_exempt_subnets` in
+  `p2p-parameters`, which replaces the default list, so list loopback there again. An exempt address is exempt from
+  the per-host limit only: its connections still count toward the node's limit on inbound connections that are
+  still handshaking, so behind a proxy that limit applies to all inbound peers together.
 
 Seed nodes and `add_node` targets are dialed past the limit. Their connections still count toward their host's limit.
 
