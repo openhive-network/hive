@@ -44,6 +44,9 @@ namespace hive { namespace chain {
     /// passed: its witness is not one of the top voted witnesses at the fork point, so it is stored with
     /// fork_item::of_other_witness
     bool          of_other_witness = false;
+    /// unchecked: by the last rule of fork_block_checker::check() alone, the checked blocks stored at its height; it
+    /// passes every other one
+    bool          held_at_height = false;
 
     /// A block that passes with another one (see promoted_blocks)
     struct promoted_block
@@ -51,8 +54,9 @@ namespace hive { namespace chain {
       block_id_type id;
       bool          of_other_witness = false; ///< as fork_block_check_result::of_other_witness tells it of that block
     };
-    /// passed: the blocks below it in its schedule group, stored unchecked, that pass now that the group's blocks up to
-    /// it are carried by the top voted witnesses (see fork_block_checker::check()): to be marked checked with it
+    /// passed: the blocks below it, stored unchecked, that pass now (see fork_block_checker::check()), the nearest
+    /// first: to be marked checked with it, if the checked blocks stored at their heights then leave room for them
+    /// (see place_promoted_fork_block())
     std::vector< promoted_block > promoted_blocks;
   };
 
@@ -73,6 +77,20 @@ namespace hive { namespace chain {
   /// schedule.  Past it, such a block that passes is stored unchecked; they leave MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT to
   /// the blocks of top voted witnesses
   constexpr uint32_t MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT = 1;
+
+  /**
+   *  Whether the stored unchecked block @p item, which a check let pass as a block of a witness outside the top voted
+   *  ones if @p of_other_witness (fork_block_check_result::promoted_blocks), may be marked checked among @p
+   *  stored_at_height, the linked blocks at its height as they are when it is marked: the last rule of
+   *  fork_block_checker::check() lets it pass.  Failing that, a block of a witness outside the top voted ones that a
+   *  checked block of a top voted witness builds on (@p is_backed, fork_database::is_backed_unlocked()) takes the place
+   *  of a checked block of that kind of another branch at its height that no such block builds on: that block is
+   *  fork_database::promotion::displaced, to be kept unchecked.  The blocks of top voted witnesses keep their
+   *  MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT places as they are taken
+   */
+  fork_database::promotion place_promoted_fork_block( const database& db, const item_ptr& item, bool of_other_witness,
+                                                      const std::vector< item_ptr >& stored_at_height,
+                                                      const std::function< bool( const item_ptr& ) >& is_backed );
 
   /// Bytes the branch summaries fork_block_checker keeps take at most (see fork_block_checker::cached_bytes()); past it,
   /// the summaries used least recently are forgotten first
@@ -168,7 +186,12 @@ namespace hive { namespace chain {
      *  A block that passes past the exactly checked groups names the blocks below it in its group that are stored
      *  unchecked, signed with the key in force, that fit the group's order with each other block of the group, and
      *  that the last rule lets pass at their heights (fork_block_check_result::promoted_blocks): the group's own
-     *  blocks carry them now, as the group's first blocks may all be of other witnesses in an honest group.
+     *  blocks carry them now, as the group's first blocks may all be of other witnesses in an honest group.  A block
+     *  of a top voted witness that passes names as well those of them the last rule holds, and, below its group (or
+     *  below it, in the exactly checked groups), past the checked blocks of other witnesses, the stored unchecked
+     *  blocks down from it that the last rule alone holds (fork_block_check_result::held_at_height) or that pass now,
+     *  up to the first that neither does or a checked block of a top voted witness: it builds on them, so they may
+     *  take the places of blocks no such block builds on (see place_promoted_fork_block()).
      *  Unswitchable without a state at F: the branch leaves our chain below the last irreversible block or below the
      *  blocks stored, or the undo states don't reach back to F.  The block's transactions are not checked otherwise:
      *  applying the block does that.  Reads @p parent and its ancestors by their parent links only, so it may be
@@ -176,6 +199,16 @@ namespace hive { namespace chain {
      */
     fork_block_check_result check( const database& db, const full_block_type& block, const item_ptr& parent,
                                    const item_ptr& state_head, const stored_blocks_at_height& stored_at );
+
+    /**
+     *  After our chain changed above block @p common_block_num, sets anew which of the checked blocks of other branches
+     *  above it are of witnesses outside the top voted ones at the fork points where their branches leave our chain
+     *  now (fork_item::of_other_witness), as check() would find: @p set_of_other_witness is called with each block
+     *  whose kind changes. @p stored_at tells the linked blocks stored at a height. A block whose branch can't be
+     *  followed down to our chain, or whose fork point's state is not kept, keeps its kind
+     */
+    void refresh_kinds( const database& db, uint32_t common_block_num, const stored_blocks_at_height& stored_at,
+                        const std::function< void( const item_ptr&, bool ) >& set_of_other_witness );
 
     /// The bytes the kept summaries take, with those of blocks below them that they keep
     size_t cached_bytes() const;
@@ -186,6 +219,10 @@ namespace hive { namespace chain {
     struct removed_transactions;
 
   private:
+    /// check(), naming the blocks it lets pass with @p block only if @p with_promotions
+    fork_block_check_result check_block( const database& db, const full_block_type& block, const item_ptr& parent,
+                                         const item_ptr& state_head, const stored_blocks_at_height& stored_at,
+                                         bool with_promotions );
     /// The summary of the branch up to @p parent, which is not a block of our chain; nothing in it if the branch can't
     /// be followed down to our chain.  Without @p at_fork_point, the transactions of blocks not summarized before are
     /// not read: only the fork point is told, and nothing is cached

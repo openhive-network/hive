@@ -375,7 +375,11 @@ past the maximum in force for it as far as it is known, the share of the most vo
 schedule group past the first two, or the checked blocks of other branches already stored at its height (one per witness;
 `MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT`, 8, of the 20 most voted witnesses at the fork point, and apart from them
 `MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT`, 1, of other witnesses, so blocks of other witnesses never take
-the places of the most voted ones), is kept unchecked, `block_handling_result::kept_unchecked`, and bans no one; past
+the places of the most voted ones; a block of another witness that a checked block of a most voted witness builds on
+is marked checked in the place of one no such block builds on, which is kept unchecked then, and these places are
+counted again as each such block is marked checked), is kept unchecked, `block_handling_result::kept_unchecked`, and
+bans no one (an unchecked block kept at a height where they are at their bound makes room by removing the oldest one
+no checked block builds on, with the unchecked blocks built on it; one a checked block builds on stays); past
 `MAX_REFUSED_LIVE_BLOCKS_PER_PEER` live blocks of one peer refused, or past `MAX_UNCHECKED_BLOCKS_PER_PEER` of its live
 and sync blocks kept unchecked, within `REFUSED_LIVE_BLOCKS_WINDOW_SEC`, its live blocks that don't build on our head
 are ignored until the window ends, and past the latter its sync blocks that don't build on our head too, as ones that
