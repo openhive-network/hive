@@ -46,7 +46,7 @@ void fork_database::start_block(const std::shared_ptr<full_block_type>& full_blo
   * Pushes the block into the fork database and caches it if it doesn't link
   */
 shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked,
-                                                const link_check_type& link_check)
+                                                const link_check_type& link_check, bool of_other_witness)
 {
   // A block whose producer name is longer than any account name can never be applied.  Refuse it before it is
   // stored, linked or not: the walks over stored blocks (get_last_block_generated_by_each_witness() and the
@@ -59,6 +59,7 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
   auto item = std::make_shared<fork_item>(full_block);
   item->unchecked = unchecked;
   item->release_pending = unchecked;
+  item->of_other_witness = !unchecked && of_other_witness;
   return with_write_lock([&]() {
     item->stored_order = _next_stored_order++;
     try 
@@ -291,14 +292,17 @@ bool fork_database::is_unchecked_block(const block_id_type& id)const
   });
 }
 
-bool fork_database::mark_checked(const block_id_type& id)
+bool fork_database::mark_checked(const block_id_type& id, bool of_other_witness)
 {
   return with_write_lock( [&]() {
     auto& index = _index.get<block_id>();
     auto itr = index.find(id);
     if (itr == index.end() || !(*itr)->unchecked)
       return false;
-    index.modify(itr, [](item_ptr& item) { item->unchecked = false; });
+    index.modify(itr, [&](item_ptr& item) {
+      item->unchecked = false;
+      item->of_other_witness = of_other_witness;
+    });
     return true;
   });
 }
