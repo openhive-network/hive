@@ -90,6 +90,11 @@ void sync_block_writer::set_sync_unchecked_blocks_budget( uint64_t bytes )
   _fork_db.set_sync_block_budget( bytes );
 }
 
+void sync_block_writer::discard_sync_blocks( uint64_t sync_peer )
+{
+  _fork_db.discard_sync_blocks( sync_peer );
+}
+
 void sync_block_writer::set_block_release_callback( block_release_t release )
 {
   std::lock_guard<std::mutex> guard( _block_release_mutex );
@@ -173,7 +178,7 @@ void sync_block_writer::log_refused_block( const full_block_type& full_block )
 item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_type>& full_block,
   const block_flow_control& block_ctrl, bool unchecked )
 {
-  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, block_ctrl.get_sync_reach() );
+  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, block_ctrl.get_sync_peer() );
   if( !new_head )
     return new_head;
   block_ctrl.on_fork_db_insert();
@@ -533,17 +538,19 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
       wlog("exception thrown while switching forks ${e}", ("e", delayed_exception_to_avoid_yield_in_catch->to_detail_string()));
 
       const item_ptr failed_block = *ritr;
+      const bool lasting = is_lasting_failure( *delayed_exception_to_avoid_yield_in_catch );
       // a block kept unchecked was relayed without being checked, so its failure is no failure of the pushed block,
       // nor of whoever relayed that; but the peer that sent the pushed block as a sync block listed every block of the
-      // branch below it as part of its own chain
-      const bool listed_by_sync_peer = pushed_block_ctrl != nullptr && pushed_block_ctrl->is_sync_block() &&
-                                       !pushed_block_applied;
-      const bool refuse_quietly = !is_pushed_block && !listed_by_sync_peer &&
-                                  _fork_db.is_unchecked_block( failed_block->get_block_id() );
+      // branch below it as part of its own chain, and is blamed for a failure of one of them that this node didn't
+      // cause itself
+      const bool sync_block_not_applied = pushed_block_ctrl != nullptr && pushed_block_ctrl->is_sync_block() &&
+                                          !pushed_block_applied;
+      const bool refuse_quietly = sync_block_not_applied ? !lasting :
+                                  !is_pushed_block && _fork_db.is_unchecked_block( failed_block->get_block_id() );
       // remove the failed block, and every block built on it (of new_branch or not), from the fork_db: they can't be
       // applied. Its parent was applied last
       _fork_db.discard_branch( failed_block->get_block_id(), _fork_db.fetch_block( failed_block->previous_id(), true ),
-                               is_lasting_failure( *delayed_exception_to_avoid_yield_in_catch ) );
+                               lasting );
 
       // our fork switch has failed.  That could mean that we are now on a shorter fork than we started on,
       // and we should switch back to the original fork because longer == good.  But it's also possible that
@@ -589,7 +596,8 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
           return true;
         }
         log_refused_switch( new_head_block_id, new_head_block_num,
-                            "its block #" + std::to_string( failed_block->get_block_num() ) + ", kept unchecked, failed" );
+                            "its block #" + std::to_string( failed_block->get_block_num() ) +
+                            ( lasting ? ", kept unchecked, failed" : " failed on this node" ) );
         return false;
       }
       delayed_exception_to_avoid_yield_in_catch->dynamic_rethrow_exception();

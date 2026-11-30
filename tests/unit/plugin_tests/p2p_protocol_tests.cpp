@@ -6,6 +6,7 @@
 
 #include <hive/chain/block_compression_dictionaries.hpp>
 #include <hive/chain/block_flow_control.hpp>
+#include <hive/chain/fork_database.hpp>
 #include <hive/chain/detail/state/global_property_object_multiindex.hpp>
 #include <hive/chain/transaction_flow_control.hpp>
 #include <hive/chain/notifications.hpp>
@@ -9800,6 +9801,165 @@ BOOST_AUTO_TEST_CASE( sync_paused_while_unchecked_sync_blocks_at_their_budget_te
     for( size_t i = fork_from - 1; i < forked.size(); ++i )
       BOOST_CHECK_EQUAL( get_block_reader().is_known_block( forked[ i ]->get_block_id() ), i < over_budget );
     require_kept( *peer );
+  } );
+}
+
+namespace
+{
+  /// @p count branches on block @p base_num of @p chain, at the heights of its next @p length blocks, signed with a key
+  /// no witness has (so the node keeps them unchecked), each with timestamps of its own
+  std::vector< std::vector< block_ptr > > foreign_branches( const std::vector< block_ptr >& chain, uint32_t base_num,
+                                                            uint32_t length, uint32_t count )
+  {
+    const fc::ecc::private_key key = fc::ecc::private_key::generate();
+    std::vector< std::vector< block_ptr > > branches( count );
+    for( uint32_t b = 0; b < count; ++b )
+      for( block_id_type previous = chain[ base_num - 1 ]->get_block_id(); branches[ b ].size() < length;
+           previous = branches[ b ].back()->get_block_id() )
+      {
+        hive::chain::signed_block copy = chain[ base_num + branches[ b ].size() ]->get_block();
+        copy.previous = previous;
+        copy.timestamp += b;
+        branches[ b ].push_back( hive::chain::full_block_type::create_from_block_header_and_transactions( copy, {}, &key ) );
+      }
+    return branches;
+  }
+
+  /// The blocks of @p branches in one list
+  std::vector< block_ptr > blocks_of( const std::vector< std::vector< block_ptr > >& branches )
+  {
+    std::vector< block_ptr > blocks;
+    for( const auto& branch : branches )
+      blocks.insert( blocks.end(), branch.begin(), branch.end() );
+    return blocks;
+  }
+
+  /**
+   * A peer offering branches that fork at the node's last irreversible block, one after the other: each time the node
+   * asks it for block ids, the next of @p branches, then a block of @p chain's next height above the node's head whose
+   * parent the node doesn't have, signed by its producer with @p key (another one each time). The node can't link that
+   * block, so it asks for block ids again; the list never ends at or below its head. After the last branch the peer
+   * offers that one again. It delivers the blocks of the first @p delivered branches, all by default, and withholds the
+   * others.
+   */
+  std::unique_ptr< test_peer > connect_peer_offering_branches( p2p_protocol_fixture& fixture, const std::string& name,
+    const std::vector< block_ptr >& chain, const fc::ecc::private_key& key,
+    const std::vector< std::vector< block_ptr > >& branches, size_t delivered = std::numeric_limits< size_t >::max() )
+  {
+    std::vector< std::vector< block_ptr > > lists;
+    for( size_t b = 0; b < branches.size(); ++b )
+    {
+      const block_ptr& top = branches[ b ].back();
+      hive::chain::signed_block orphan = chain[ top->get_block_num() ]->get_block();
+      orphan.previous = chain[ top->get_block_num() - 1 ]->get_block_id();
+      orphan.previous._hash[ 1 ] ^= static_cast< uint32_t >( b + 1 );
+      lists.push_back( branches[ b ] );
+      lists.back().push_back( hive::chain::full_block_type::create_from_block_header_and_transactions( orphan, {}, &key ) );
+    }
+    auto peer = fixture.make_peer( name );
+    peer->provide_blocks( blocks_of( { lists.begin(), lists.begin() + std::min( delivered, lists.size() ) } ) );
+    auto offered = std::make_shared< size_t >( 0 );
+    peer->on( fetch_blockchain_item_ids_message_type, [lists, offered]( test_peer& self, const message& m )
+    {
+      const fetch_blockchain_item_ids_message request = m.as< fetch_blockchain_item_ids_message >();
+      const std::vector< block_ptr >& list = lists[ std::min( *offered, lists.size() - 1 ) ];
+      ++*offered;
+      // the base, the node's last irreversible block, is the first block of its synopsis
+      std::vector< item_hash_t > ids{ list.front()->get_block_header().previous };
+      BOOST_CHECK( !request.blockchain_synopsis.empty() && request.blockchain_synopsis.front() == ids.front() );
+      for( const block_ptr& block : list )
+        ids.push_back( block->get_block_id() );
+      self.send( blockchain_item_ids_inventory_message( 0, request.item_type, ids ) );
+    } );
+    peer->connect( fixture.node_endpoint() );
+    return peer;
+  }
+}
+
+/// A peer offers, for sync, MAX_UNCHECKED_BLOCKS_PER_HEIGHT branches that fork at the node's last irreversible block and
+/// stay at or below its head, signed with a key no witness has, then a fifth one at the same heights. The node keeps the
+/// four unchecked, held by that peer; the first block of the fifth finds the peer holding as many blocks at its height
+/// as it may and is not stored. That block is not asked for again at once: sync with the peer pauses for
+/// sync_block_budget_pause_seconds (2 s here) and starts anew, so the requests for it are at least that far apart, and
+/// the peer is kept.
+BOOST_AUTO_TEST_CASE( sync_paused_when_the_peer_holds_a_full_height_test )
+{
+  // early in the chain, where the last irreversible block is well below the head
+  const uint32_t length = 18;
+  const std::vector< block_ptr > chain = generate_chain( length + 2 );
+  start_node( R"("sync_block_budget_pause_seconds":2)" );
+  run( [&]()
+  {
+    sync_node( chain, length );
+    // the first block of the node's synopsis
+    const uint32_t base_num = std::max( last_irreversible_block_num(), 1u );
+    BOOST_REQUIRE_GE( length - base_num, 2u );
+    const auto branches = foreign_branches( chain, base_num, length - base_num,
+                                            hive::chain::fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT + 1 );
+    const item_hash_t refused_id( branches.back().front()->get_block_id() );
+
+    auto peer = connect_peer_offering_branches( *this, "source of branches at the same heights", chain,
+                                                init_account_priv_key, branches );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return times_requested( *peer, refused_id ) >= 3; }, fc::seconds( 30 ) ),
+                           "requested " << times_requested( *peer, refused_id ) << " times" );
+    std::vector< fc::time_point > requested;
+    for( const received_message& r : peer->received( fetch_items_message_type ) )
+    {
+      const fetch_items_message request = r.msg.as< fetch_items_message >();
+      if( std::find( request.items_to_fetch.begin(), request.items_to_fetch.end(), refused_id ) != request.items_to_fetch.end() )
+        requested.push_back( r.time );
+    }
+    for( size_t i = 1; i < requested.size(); ++i )
+      BOOST_CHECK_GE( ( requested[ i ] - requested[ i - 1 ] ).count(), fc::milliseconds( 1900 ).count() );
+    for( size_t b = 0; b + 1 < branches.size(); ++b )
+      for( const block_ptr& block : branches[ b ] )
+        BOOST_CHECK( get_block_reader().is_known_block( block->get_block_id() ) );
+    BOOST_CHECK( !get_block_reader().is_known_block( branches.back().front()->get_block_id() ) );
+    BOOST_CHECK( head_block_id() == chain[ length - 1 ]->get_block_id() );
+    require_kept( *peer );
+  } );
+}
+
+/// The unchecked sync blocks a peer delivered are removed when it disconnects, and when the node kept none more of them
+/// for sync_blocks_stall_seconds (2 s here) while sync with it was not paused: a peer that delivered one branch and
+/// withholds the blocks of the next keeps its connection (the request timeout is a minute), but not its blocks.
+BOOST_AUTO_TEST_CASE( sync_blocks_of_leaving_or_stalled_peer_discarded_test )
+{
+  const uint32_t length = 18;
+  const std::vector< block_ptr > chain = generate_chain( length + 2 );
+  start_node( R"("sync_blocks_stall_seconds":2,"active_ignored_request_timeout_microseconds":60000000)" );
+  run( [&]()
+  {
+    sync_node( chain, length );
+    // the first block of the node's synopsis
+    const uint32_t base_num = std::max( last_irreversible_block_num(), 1u );
+    BOOST_REQUIRE_GE( length - base_num, 2u );
+    const auto known = [&]( const std::vector< block_ptr >& blocks, bool expected )
+    {
+      return std::all_of( blocks.begin(), blocks.end(), [&]( const block_ptr& block )
+      {
+        return get_block_reader().is_known_block( block->get_block_id() ) == expected;
+      } );
+    };
+
+    const auto leaving_branches = foreign_branches( chain, base_num, length - base_num, 2 );
+    const std::vector< block_ptr > leaving_blocks = blocks_of( leaving_branches );
+    auto leaving = connect_peer_offering_branches( *this, "source of branches that leaves", chain, init_account_priv_key,
+                                                    leaving_branches );
+    BOOST_REQUIRE( wait_until( [&]() { return known( leaving_blocks, true ); }, reply_timeout ) );
+    leaving->close();
+    BOOST_REQUIRE( wait_until( [&]() { return known( leaving_blocks, false ); }, reply_timeout ) );
+
+    const auto stalled_branches = foreign_branches( chain, base_num, length - base_num, 2 );
+    auto stalled = connect_peer_offering_branches( *this, "source of branches that stops delivering", chain,
+                                                    init_account_priv_key, stalled_branches, 1 );
+    BOOST_REQUIRE( wait_until( [&]() { return known( stalled_branches.front(), true ); }, reply_timeout ) );
+    BOOST_REQUIRE( stalled->wait_for( fetch_items_message_type, reply_timeout, 2 ) );
+    const fc::time_point withheld_since = fc::time_point::now();
+    BOOST_REQUIRE( wait_until( [&]() { return known( stalled_branches.front(), false ); }, reply_timeout ) );
+    BOOST_CHECK_GE( ( fc::time_point::now() - withheld_since ).count(), fc::milliseconds( 1000 ).count() );
+    BOOST_CHECK( head_block_id() == chain[ length - 1 ]->get_block_id() );
+    require_kept( *stalled );
   } );
 }
 
