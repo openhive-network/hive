@@ -624,7 +624,8 @@ void database_fixture::set_witness_props( const flat_map< string, vector< char >
   FC_ASSERT( false, "Couldn't apply properties in ${n} blocks", ("n", 2*HIVE_MAX_WITNESSES+1) );
 }
 
-void database_fixture::set_account_creation_fee( const HIVE_asset& fee )
+void database_fixture::set_account_creation_fee( const HIVE_asset& fee,
+  const fc::optional< transaction_id_type >& carried_by )
 {
   BOOST_REQUIRE_GE( fee, HIVE_asset( HIVE_MIN_ACCOUNT_CREATION_FEE ) );
   db_plugin->debug_update( [fee]( database& db )
@@ -652,7 +653,7 @@ void database_fixture::set_account_creation_fee( const HIVE_asset& fee )
         w.props.account_creation_fee = fee;
       } );
     }
-  } );
+  }, database::skip_nothing, carried_by );
 }
 
 void database_fixture::limit_order_create( const string& owner, const asset& amount_to_sell, const asset& min_to_receive, bool fill_or_kill,

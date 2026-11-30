@@ -159,7 +159,10 @@ public:
   // as on_fork_ignore(), when block was not stored: its producer signature didn't match on the head, or it completed
   // a branch that is not switched to
   void on_fork_refuse() const;
-  // as on_fork_ignore(), when block was kept without its producer signature checked, or dropped
+  // as on_fork_refuse(), when its producer doesn't fit the branch it is on (see check_fork_block()): no block built on it
+  // is stored either
+  void on_fork_producer_refuse() const;
+  // as on_fork_ignore(), when block was kept without its producer checked, as it doesn't link yet, or dropped
   void on_fork_unchecked() const;
   // when block was continuation of active fork (only overridden in tests)
   virtual void on_fork_normal() const;
@@ -187,6 +190,7 @@ public:
   bool forked() const { return was_fork; }
   bool ignored() const { return was_ignored; }
   bool refused() const { return was_refused; }
+  bool producer_refused() const { return was_producer_refused; }
   bool kept_unchecked() const { return was_kept_unchecked; }
   /// whether a block from p2p whose producer signature doesn't match on the head is refused without an exception
   virtual bool refuses_mismatched_signature_quietly() const { return false; }
@@ -206,7 +210,8 @@ protected:
   mutable bool was_fork = false; //fork was switched
   mutable bool was_ignored = false; //block was not applied because it was on shorter fork
   mutable bool was_refused = false; //block was not stored (also ignored)
-  mutable bool was_kept_unchecked = false; //block was kept with its producer signature unchecked, or dropped (also ignored)
+  mutable bool was_producer_refused = false; //block was not stored, its producer not fitting its branch (also refused)
+  mutable bool was_kept_unchecked = false; //block was kept with its producer unchecked, as it does not link yet, or dropped (also ignored)
 
   mutable fc::exception_ptr except; //filled in case of failure
 

@@ -4336,12 +4336,12 @@ namespace graphene { namespace net {
           const int64_t backoff_seconds = (*backoff_end - fc::time_point::now()).to_seconds() + 1;
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
           std::ostringstream rejection_message;
-          rejection_message << "You gave me nothing I could use; I won't take you back for " << backoff_seconds << " seconds";
+          rejection_message << "I disconnected you; I won't take you back for " << backoff_seconds << " seconds";
           send_connection_rejected_message(originating_peer,
                                            originating_peer->get_socket().remote_endpoint(),
                                            rejection_reason_code::unspecified,
                                            rejection_message.str());
-          ilog("Received a hello_message from peer ${peer}, which I replaced, ${seconds}s before its backoff ends, rejection",
+          ilog("Received a hello_message from peer ${peer}, which I replaced or banned, ${seconds}s before its backoff ends, rejection",
                ("peer", originating_peer->get_remote_endpoint())("seconds", backoff_seconds));
         }
 #ifdef ENABLE_P2P_DEBUGGING_API
@@ -6623,8 +6623,8 @@ namespace graphene { namespace net {
       count_failed_connection_attempt(peer, last_connection_failed);
     }
 
-    // Keeps a peer we replaced from taking a slot again, dialed or dialing us, for @p seconds: back sooner, its time
-    // would start over and it could hold the slot again for a whole window
+    // Keeps a peer we replaced, or banned, from taking a slot again, dialed or dialing us, for @p seconds: a replaced
+    // one back sooner would start its time over and could hold the slot again for a whole window
     void node_impl::back_off_replaced_peer(peer_connection* peer, uint32_t seconds)
     {
       VERIFY_CORRECT_THREAD();
@@ -6768,6 +6768,7 @@ namespace graphene { namespace net {
       bool discontinue_fetching_blocks_from_peer = false;
       bool sync_block_could_not_link = false;
       bool sync_block_body_mismatch = false;
+      bool sync_block_producer_refused = false;
       const uint32_t block_number = full_block->get_block_num();
       const block_id_type& block_id = full_block->get_block_id();
 
@@ -6778,8 +6779,9 @@ namespace graphene { namespace net {
         fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
         const block_handling_result result = _delegate->handle_block(full_block, true);
         const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
-        if (result == block_handling_result::refused)
+        if (result == block_handling_result::refused || result == block_handling_result::refused_producer)
           record_refused_block(full_block);
+        sync_block_producer_refused = result == block_handling_result::refused_producer;
 
         if (block_number % 1000 == 0)
           ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
@@ -6869,6 +6871,31 @@ namespace graphene { namespace net {
       std::set<peer_connection_ptr> peers_to_fetch_ids_from;
       std::set<peer_connection_ptr> peers_we_need_to_sync_to;
       std::map<peer_connection_ptr, std::pair<std::string, fc::oexception>> peers_to_disconnect; // map peer -> pair<reason_string, exception>
+      if (sync_block_producer_refused)
+      {
+        // the delivering peer listed the block as part of its chain; the others that offered it are left to the
+        // refusal of every block built on it
+        const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
+        if (delivering_peer && _active_connections.find(delivering_peer) != _active_connections.end())
+        {
+          if (invalid_block_disconnect_breaker_tripped())
+          {
+            wlog("invalid-block disconnect circuit breaker tripped: keeping peer ${endpoint} despite sync block #${block_number}, refused for its producer",
+                 ("endpoint", delivering_peer->get_remote_endpoint())(block_number));
+            delivering_peer->block_rejected_while_breaker_tripped = true;
+            delivering_peer->deprioritize_block_fetching();
+          }
+          else
+          {
+            wlog("banning peer ${endpoint} for ${seconds}s: its sync block #${block_number} ${block_id} was refused for its producer",
+                 ("endpoint", delivering_peer->get_remote_endpoint())("seconds", GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC)(block_number)(block_id));
+            back_off_replaced_peer(delivering_peer.get(), GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC);
+            peers_to_disconnect[delivering_peer] = std::make_pair(std::string("You offered us a block whose producer does not fit its branch"),
+                                                                  fc::oexception(fc::exception(FC_LOG_MESSAGE(error, "You offered us block number ${block_number} with hash ${block_id}, whose producer does not fit its branch",
+                                                                                                              (block_number)(block_id)))));
+          }
+        }
+      }
       if (client_accepted_block)
       {
         --_total_number_of_unfetched_items;
@@ -6878,8 +6905,8 @@ namespace graphene { namespace net {
         for (const peer_connection_ptr& peer : _active_connections)
         {
           ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
-          bool disconnecting_this_peer = false;
-          if (is_fork_block)
+          bool disconnecting_this_peer = peers_to_disconnect.count(peer) != 0;
+          if (is_fork_block && !disconnecting_this_peer)
           {
             // we just pushed a hard fork block.  Find out if this peer is running a client
             // that will be unable to process future blocks
@@ -7337,11 +7364,12 @@ namespace graphene { namespace net {
                   (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())(legacy_block_message_hash));
           const block_handling_result result = _delegate->handle_block(full_block, false);
           message_validated_time = fc::time_point::now();
-          if (result == block_handling_result::refused || result == block_handling_result::kept_unchecked)
+          if (result == block_handling_result::refused || result == block_handling_result::refused_producer ||
+              result == block_handling_result::kept_unchecked)
           {
             // honest peers relay such blocks without checking them, so the peer is neither blamed nor credited, and
             // the block is neither cached nor advertised
-            if (result == block_handling_result::refused)
+            if (result != block_handling_result::kept_unchecked)
               record_refused_block(full_block);
             dlog("block ${block_num} (id:${block_id}) was not accepted to be relayed", (block_num)(block_id));
             return;

@@ -1136,6 +1136,13 @@
 #define GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_COUNT        5
 #define GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_WINDOW_SEC   60
 
+// a peer that delivered a sync block the client refused for its producer (block_handling_result::refused_producer)
+// listed that block as part of its chain, which so can't be ours: the peer is disconnected (behind the invalid-block
+// breaker) and may not take a slot again, dialed or dialing us, for this long.  A live copy of such a block is no strike:
+// honest peers relay blocks of other branches without checking them
+// Basis: reasoned: much longer than a sync round, so the peer doesn't offer the same chain again at once
+#define GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC                 3600
+
 // stall rule 1, the breaker override: if the invalid-block disconnect breaker has been keeping peers whose blocks we
 // rejected, but our head hasn't advanced for this long, the breaker's systemic-blip assumption is
 // falsified -- those peers may be all that's occupying our slots while none of them can
