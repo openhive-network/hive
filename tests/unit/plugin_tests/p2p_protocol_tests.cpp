@@ -2112,9 +2112,10 @@ BOOST_AUTO_TEST_CASE( pre_hello_connections_give_way_test )
   } );
 }
 
-/// A15b: an address exempt from the per-host limit is taken on whatever connections without a hello the node holds,
-/// and none of those is closed for it
-BOOST_AUTO_TEST_CASE( exempt_address_over_pre_hello_limit_test )
+/// An address exempt from the per-host limit counts toward the node-wide bound on inbound connections that have
+/// sent no hello: with every place held by other hosts, a peer at an exempt address is taken up and the oldest held
+/// connection is closed for it, the others stay open
+BOOST_AUTO_TEST_CASE( exempt_address_within_pre_hello_limit_test )
 {
   start_node( R"("host_limit_exempt_subnets":["127.0.0.100"],"peer_inactivity_timeout":60)" );
   run( [&]()
@@ -2126,11 +2127,56 @@ BOOST_AUTO_TEST_CASE( exempt_address_over_pre_hello_limit_test )
     exempt->connect( node_endpoint(), "127.0.0.100" );
     BOOST_REQUIRE_MESSAGE( exempt->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
     BOOST_CHECK( node_lists( *exempt ) );
-    fc::usleep( fc::milliseconds( 500 ) );
-    for( size_t i = 0; i < held.size(); ++i )
+    BOOST_CHECK( held.front()->wait_closed( reply_timeout ) );
+    for( size_t i = 1; i < held.size(); ++i )
       BOOST_CHECK_MESSAGE( !held[ i ]->closed(), "connection " << i );
     BOOST_REQUIRE_MESSAGE( fc::time_point::now() < started + fc::seconds( GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC - 2 ),
                            "the case took too long to tell whether the places were still held" );
+  } );
+}
+
+/// An address exempt from the per-host limit (127.0.0.1, a proxy's address) is held to the node-wide bound on
+/// inbound connections whose hello the node hasn't accepted, though not to the per-host ones: with a hard per-host
+/// limit of 2, three peers from it are active, filling the node's maximum of 3. Then
+/// GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS more from it are all taken on (past the per-host bound of
+/// those) and send a hello, which the node rejects as it is full; they keep the connection open and don't ask for
+/// addresses, so the node holds them. A further connection from the exempt address is closed at accept, as every
+/// one held sent its hello, and none of those held is closed for it.
+BOOST_AUTO_TEST_CASE( exempt_address_refused_past_pre_hello_limit_test )
+{
+  start_node( R"("desired_number_of_connections":3,"maximum_number_of_connections":3,"maximum_connections_per_host":2,)"
+              R"("relax_per_host_limit":false,"host_limit_exempt_subnets":["127.0.0.1"],"peer_inactivity_timeout":60)" );
+  run( [&]()
+  {
+    std::vector< std::unique_ptr< test_peer > > active;
+    for( size_t i = 0; i < 3; ++i )
+    {
+      active.push_back( make_peer( "active peer " + std::to_string( i ) + " via the proxy" ) );
+      connect_active( *active.back() );
+    }
+
+    const fc::time_point started = fc::time_point::now();
+    std::vector< std::unique_ptr< test_peer > > rejected;
+    for( size_t i = 0; i < GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS; ++i )
+    {
+      rejected.push_back( make_peer( "rejected peer " + std::to_string( i ) + " via the proxy" ) );
+      test_peer& peer = *rejected.back();
+      peer.on( connection_rejected_message_type, []( test_peer&, const message& ) {} );
+      peer.on( address_request_message_type, []( test_peer&, const message& ) {} );
+      peer.connect( node_endpoint() );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return bool( peer.rejection() ); }, reply_timeout ),
+                             "the node did not reject the hello of peer " << i );
+    }
+
+    raw_connection further( peer_thread );
+    BOOST_CHECK_THROW( further.connect_secure( node_endpoint() ), fc::exception );
+    fc::usleep( fc::milliseconds( 500 ) );
+    for( size_t i = 0; i < rejected.size(); ++i )
+      BOOST_CHECK_MESSAGE( !rejected[ i ]->closed(), "rejected peer " << i );
+    for( const auto& peer : active )
+      require_kept( *peer );
+    BOOST_REQUIRE_MESSAGE( fc::time_point::now() < started + fc::seconds( GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC - 2 ),
+                           "the case took too long to tell whether the rejected peers were still held" );
   } );
 }
 

@@ -375,11 +375,11 @@ most 34) is counted against its sender for `LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC`
 `MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES` counted it is left unanswered and the sender is demoted as a block source,
 past `MAX_LONG_BLOCKCHAIN_SYNOPSES` the connection ends.
 
-Inbound connections are admitted at accept (`node_impl::get_inbound_connection_refusal()`). An address in
-`host_limit_exempt_subnets` is always taken on and is neither counted nor closed below. The others that hold no slot,
+Inbound connections are admitted at accept (`node_impl::get_inbound_connection_refusal()`). Those that hold no slot,
 those handshaking and those whose hello we didn't accept that are closing, until their socket is closed, are bounded
-per host (`MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST`, unless `maximum_connections_per_host` is 0) and then node-wide
-(`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`). One past the per-host bound is closed at once. That bound counts an IPv6
+per host (`MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST`, unless `maximum_connections_per_host` is 0 or the address is in
+`host_limit_exempt_subnets`) and then node-wide (`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`), which counts and bounds
+the exempt addresses as any other. One past the per-host bound is closed at once. That bound counts an IPv6
 /64 (`IPV6_HANDSHAKING_HOST_PREFIX_LENGTH`) as one host, not the /48 of the per-host limit, so nodes in one provider
 /48 that redial us at once are taken on; a host already holding the per-host limit of accepted connections has one
 handshaking at a time, its /48 counted. Past the node-wide bound,
@@ -594,7 +594,9 @@ limit connections beyond the host, while the per-host cap is not 0:
   groups there are, rounded up (`get_relaxed_connections_per_group()`), so a testnet or a private network in one /16
   takes inbound peers up to its maximum.
 
-Addresses in `host_limit_exempt_subnets` and loopback are outside both and don't count. Seed and add-node targets are
+Addresses in `host_limit_exempt_subnets` and loopback are outside both and don't count. An exempt address is exempt
+from these per-host and per-group limits only: the node-wide limits (`maximum_number_of_connections`, the inbound
+connections handshaking at once) count and bound it as any other address. Seed and add-node targets are
 not refused by either when the node dials them, and aren't counted in the network groups, but a connection to one
 counts toward its host's per-host cap, so other nodes on a seed's host get one connection fewer under it (with the
 default cap of 2, one besides the seed). List the host in `p2p-host-limit-exempt` to take its peers past the cap.
@@ -617,7 +619,8 @@ hosts fill its slots. Nodes of one operator that should connect to each other fr
 `p2p-host-limit-exempt` (loopback is exempt by default) or are dialed as seeds or add-node targets, which the cap
 doesn't refuse. A node behind a proxy that rewrites inbound source addresses (docker-proxy, rootless Docker) sees every
 inbound peer on the proxy's host and must exempt the proxy's address (`p2p-host-limit-exempt`, or
-`host_limit_exempt_subnets` in `p2p-parameters`) or set the cap to 0. Until it does, the node refuses the hellos of
+`host_limit_exempt_subnets` in `p2p-parameters`) or set the cap to 0. Either way, every peer behind the proxy shares
+the node-wide bound on inbound connections handshaking at once (`MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS`). Until it does, the node refuses the hellos of
 inbound peers past the cap and closes inbound connections past it to make room for peers it dials on other hosts;
 while most inbound peers come from one host, the warning that reports either names that host and both settings.
 
@@ -631,7 +634,7 @@ while most inbound peers come from one host, the warning that reports either nam
 | `p2p-seed-node` | - | built-in list | address | peers to dial at start; dialing them is not limited by the per-host cap, but they count toward their host's |
 | `p2p-max-connections-per-host` | `maximum_connections_per_host` | 2 | connections | per-host cap; 0 for none, and no network group limits |
 | `p2p-relax-per-host-limit` | `relax_per_host_limit` | true (false when the cap is set without it) | bool | whether the cap gives way |
-| `p2p-host-limit-exempt` | `host_limit_exempt_subnets` | loopback | subnets | not limited by the per-host cap |
+| `p2p-host-limit-exempt` | `host_limit_exempt_subnets` | loopback | subnets | not limited by the per-host cap or the network groups; still counted by the node-wide limits |
 | - | `host_limit_relax_delay` | 60 | s | the cap stays hard this long after start |
 | - | `reserved_address_family_percent` | 25 | % of desired | share kept for each address family, counting outbound connections |
 | - | `peer_connection_retry_timeout` | 30 | s | redial backoff base |
@@ -727,7 +730,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC` | `15` | s | handshake must finish within it | reasoned |
 | `GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC` | `1` | s | inbound key exchange must finish within it (checked once a second) | reasoned |
 | `GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS` | `32` | connections | inbound connections before hello (closing ones too), node-wide; past it the oldest without a hello of the largest network group gives way | unvalidated |
-| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host (an IPv6 /64); past it the new one is closed | unvalidated |
+| `GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST` | `2` | connections | the same, per host (an IPv6 /64), not for exempt addresses; past it the new one is closed | unvalidated |
 | `GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH` | `64` | bits | IPv6 prefix counted as one host by the handshaking per-host bound | reasoned |
 | `GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC` | `60` | s | log rate | n/a |
 | `GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS` | `100` | ms | wait after a failed accept (over 10 ms, which fc::usleep only yields for) | reasoned |
