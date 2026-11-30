@@ -29,6 +29,7 @@
 
 #include <fc/exception/exception.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <fstream>
@@ -872,6 +873,21 @@ namespace chainbase {
               return &value;
         }
         return nullptr;
+      }
+
+      /**
+        * Calls @p visit with each object the undo state of @p revision removed, as that state keeps it; with none if no
+        * undo state has that revision. Valid until the undo states change
+        */
+      template< typename Visitor >
+      void for_each_removed_at_revision( int64_t revision, Visitor&& visit )const
+      {
+        const auto state = std::lower_bound( _stack.begin(), _stack.end(), revision,
+          []( const undo_state& s, int64_t r ) { return s.revision < r; } );
+        if( state == _stack.end() || state->revision != revision )
+          return;
+        for( const auto& [ id, value ] : state->removed_values )
+          visit( value );
       }
 
 #ifdef IS_TEST_NET

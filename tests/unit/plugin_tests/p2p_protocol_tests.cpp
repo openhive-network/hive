@@ -7575,6 +7575,58 @@ BOOST_AUTO_TEST_CASE( fork_block_refused_for_its_producer_and_unlinked_block_ser
   } );
 }
 
+/// A peer relays live GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER blocks of another branch at the node's head height,
+/// on the head's parent, by the witness of the head, signed with keys that witness doesn't have: each is kept unchecked
+/// (the newest of them stored, MAX_UNCHECKED_BLOCKS_PER_HEIGHT at one height). Within
+/// GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, one more such block of that peer is ignored, not stored, without a
+/// strike, while its block on the node's head is applied and another peer's such block is kept unchecked. Recent
+/// blocks, so the node takes them as live blocks.
+BOOST_AUTO_TEST_CASE( live_blocks_kept_unchecked_past_peer_rate_ignored_test )
+{
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - 45 ) / HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const auto unchecked = [&]( uint32_t i )
+  {
+    return block_on( chain[ 5 ], chain[ 4 ]->get_block_id(),
+                     fc::ecc::private_key::regenerate( fc::sha256::hash( "key no witness has " + std::to_string( i ) ) ) );
+  };
+  std::vector< block_ptr > kept;
+  for( uint32_t i = 0; i < GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER; ++i )
+    kept.push_back( unchecked( i ) );
+  const block_ptr ignored = unchecked( GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER );
+  const block_ptr of_another_peer = unchecked( GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER + 1 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+    std::vector< block_ptr > relayed = kept;
+    relayed.push_back( ignored );
+    relayed.push_back( chain[ 6 ] );
+    auto sender = connect_live_peer( "peer relaying blocks the node keeps unchecked", relayed );
+    for( const block_ptr& block : kept )
+    {
+      sender->advertise( block_message_type, { item_hash_t( block->get_block_id() ) } );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( block->get_block_id() ); }, reply_timeout ),
+                             "the node did not keep block " << block->get_block_id().str() << " unchecked" );
+    }
+
+    sender->advertise( block_message_type, { item_hash_t( ignored->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return sender->was_requested( ignored->get_block_id() ); }, reply_timeout ) );
+    require_kept( *sender );
+    BOOST_CHECK( !get_block_reader().is_known_block( ignored->get_block_id() ) );
+
+    sender->advertise( block_message_type, { item_hash_t( chain[ 6 ]->get_block_id() ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+
+    auto other = connect_live_peer( "another peer relaying a block the node keeps unchecked", { of_another_peer } );
+    other->advertise( block_message_type, { item_hash_t( of_another_peer->get_block_id() ) } );
+    BOOST_CHECK( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( of_another_peer->get_block_id() ); }, reply_timeout ) );
+    require_kept( *sender );
+    require_kept( *other );
+  } );
+}
+
 /// Two nodes: a peer that reaches only the node under test (a hived node connected to it alone) ends on another branch
 /// once that branch wins. The node stores a block of that branch whose producer changed its signing key on that branch
 /// as checked, and advertises it as any block of another branch. Recent blocks, so the node advertises them.

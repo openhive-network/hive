@@ -2955,7 +2955,9 @@ namespace
   }
 
   /// Pushes to @p chain, in order, as sync delivers them, the blocks of the chain of @p from above @p fork_point_num;
-  /// requires that none is refused, and returns the numbers of those kept unchecked
+  /// requires that none is refused, and that once the last block of a schedule group is pushed, none of the group is
+  /// stored unchecked (its own blocks carry the blocks kept unchecked as they came, or the chain switched to them);
+  /// returns the numbers of the blocks kept unchecked as they came
   std::vector< uint32_t > deliver_chain_above( hived_fixture& from, hive::plugins::chain::chain_plugin& chain, uint32_t fork_point_num )
   {
     std::vector< uint32_t > kept_unchecked;
@@ -2967,6 +2969,10 @@ namespace
       BOOST_REQUIRE_MESSAGE( !block_ctrl.refused(), "block #" << num << " was refused" );
       if( block_ctrl.kept_unchecked() )
         kept_unchecked.push_back( num );
+      if( num % HIVE_MAX_WITNESSES == 0 )
+        for( uint32_t in_group = std::max( num - HIVE_MAX_WITNESSES, fork_point_num ) + 1; in_group <= num; ++in_group )
+          BOOST_CHECK_MESSAGE( !chain.is_unchecked_block( from.get_block_reader().get_block_by_number( in_group )->get_block_id() ),
+                               "block #" << in_group << " is still unchecked after block #" << num );
     }
     return kept_unchecked;
   }
@@ -3115,8 +3121,9 @@ BOOST_AUTO_TEST_CASE( long_split_with_signing_key_changes_heals )
 /// registered ones, whose names come last, so after two reshuffles nine of the witnesses the longer side's schedules
 /// name are outside the 20 with the most votes where the network split, and outside the 30 first by votes and name
 /// on the shorter side, in an order of their own. A node of the shorter side gets the longer side's chain as sync
-/// delivers it: it refuses none, keeps none unchecked past the first schedule group after the exactly checked ones,
-/// switches to that chain once it is longer, and ends at its head.
+/// delivers it: it refuses none, switches to that chain once it is longer, and ends at its head. A group's first
+/// blocks may be of more witnesses outside the 20 than of witnesses among them, so they are kept unchecked as they
+/// come; the group's own blocks carry them by its last block.
 BOOST_AUTO_TEST_CASE( long_split_with_heavy_vote_drift_heals )
 {
   try
@@ -3187,8 +3194,7 @@ BOOST_AUTO_TEST_CASE( long_split_with_heavy_vote_drift_heals )
       BOOST_REQUIRE( !is_scheduled( db1, witness ) || db1.get_witness( witness ).schedule == witness_object::timeshare );
     }
 
-    require_only_in_first_group_past_exact_ones( deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point ),
-                                                 fork_point );
+    BOOST_CHECK( !deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point ).empty() );
     BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
     fixture1.validate_database();
   }
@@ -3391,7 +3397,10 @@ BOOST_FIXTURE_TEST_CASE( fork_block_key_in_force_is_the_last_set_on_its_branch, 
 /// group is refused for its producer. Past those groups, the blocks of one registered witness signing its position in
 /// every round of the schedule are kept unchecked, and so are those of the nine signing theirs, in the group past the
 /// exact ones and in the next; none is refused. A group whose blocks alternate between witnesses among the 20 and
-/// registered ones is stored as checked, and so is the next group.
+/// registered ones is stored as checked, and so are the first two blocks of the next group; a third block of that
+/// group, of a registered witness, is kept unchecked: only the group's own blocks count, not the group before. A block
+/// past the exact groups carrying a witness_update_operation for an account that is no witness, not signed by that
+/// account, makes it no witness: a block of that account built on it is refused for its producer.
 BOOST_FIXTURE_TEST_CASE( free_witnesses_do_not_carry_a_branch, clean_database_fixture )
 {
   try {
@@ -3407,6 +3416,8 @@ BOOST_FIXTURE_TEST_CASE( free_witnesses_do_not_carry_a_branch, clean_database_fi
       registered.push_back( name );
       keys.emplace( name, key );
     }
+    const account_name_type no_witness = "nowitness";
+    account_create( no_witness, generate_private_key( no_witness ).get_public_key() );
     const auto key_of = [&]( const account_name_type& witness )
     {
       const auto itr = keys.find( witness );
@@ -3463,6 +3474,7 @@ BOOST_FIXTURE_TEST_CASE( free_witnesses_do_not_carry_a_branch, clean_database_fi
           tip = block_by( tip->get_block_id(), witness_of( i ), time_of( i ), key_of( witness_of( i ) ) );
           BOOST_CHECK_EQUAL( push_fork_block( *this, tip ), expected );
         }
+      return tip;
     };
     // the group past the exact ones and two blocks of the next
     const uint32_t two_groups = HIVE_MAX_WITNESSES + 2;
@@ -3482,9 +3494,42 @@ BOOST_FIXTURE_TEST_CASE( free_witnesses_do_not_carry_a_branch, clean_database_fi
         return registered[ position / 2 ];
       return top_voted[ position < 2 * registered.size() ? position / 2 : position - registered.size() ];
     };
+    std::shared_ptr< full_block_type > alternating_tip;
     BOOST_TEST_CONTEXT( "witnesses of the 20 and registered ones alternating" )
-      branch_past_exact_groups( two_groups,
+      alternating_tip = branch_past_exact_groups( two_groups,
         [&]( uint32_t i ) { return exact_tip_time + ( 1 + i ) * HIVE_BLOCK_INTERVAL; }, alternating, fork_block_outcome::checked );
+    BOOST_TEST_CONTEXT( "a group after one the top voted witnesses carry" )
+    {
+      // the group's blocks so far: one of the 20, one of a registered witness
+      const account_name_type& outsider = registered[ 1 ];
+      BOOST_REQUIRE( ( alternating( two_groups - 1 ) != outsider && alternating( two_groups - 2 ) != outsider ) );
+      BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( alternating_tip->get_block_id(), outsider,
+                                                           exact_tip_time + ( 1 + two_groups ) * HIVE_BLOCK_INTERVAL,
+                                                           key_of( outsider ) ) ),
+                         fork_block_outcome::unchecked );
+    }
+    BOOST_TEST_CONTEXT( "a witness_update_operation its account didn't sign" )
+    {
+      witness_update_operation update;
+      update.owner = no_witness;
+      update.url = "url";
+      update.block_signing_key = init_account_pub_key;
+      update.fee = asset( 0, HIVE_SYMBOL );
+      signed_transaction trx;
+      trx.operations.push_back( update );
+      trx.set_reference_block( fork_point->get_block_id() );
+      trx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+      const auto pack = serialization_mode_controller::get_current_pack();
+      full_transaction_ptr unauthorized = full_transaction_type::create_from_signed_transaction( trx, pack, false );
+      unauthorized->sign_transaction( std::vector< fc::ecc::private_key >{ init_account_priv_key }, db->get_chain_id(), pack );
+      // not the witness of the alternating branch's block at its height
+      const auto carrier = block_by( exact_tip->get_block_id(), top_voted[ 1 ], exact_tip_time + HIVE_BLOCK_INTERVAL,
+                                     init_account_priv_key, { unauthorized } );
+      BOOST_CHECK_EQUAL( push_fork_block( *this, carrier ), fork_block_outcome::checked );
+      BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( carrier->get_block_id(), no_witness,
+                                                           exact_tip_time + 2 * HIVE_BLOCK_INTERVAL, init_account_priv_key ) ),
+                         fork_block_outcome::refused_for_producer );
+    }
     BOOST_CHECK( db->head_block_id() == head );
   }
   FC_LOG_AND_RETHROW()
@@ -3518,6 +3563,325 @@ BOOST_FIXTURE_TEST_CASE( checked_fork_blocks_at_one_height_capped, clean_databas
       BOOST_CHECK_EQUAL( push_fork_block( *this, sibling( i ) ), fork_block_outcome::checked );
     BOOST_CHECK_EQUAL( push_fork_block( *this, sibling( MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT + 1 ) ), fork_block_outcome::unchecked );
     BOOST_CHECK( db->head_block_id() == head->get_block_id() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+namespace
+{
+  using fork_verdict = fork_block_check_result::verdict;
+
+  /**
+   * A branch leaving the chain of a fixture at its block fork_point_num, whose blocks a fork_block_checker the test
+   * owns checks as they are added, as the block writer would before storing them; they are not pushed to the chain.
+   * Each block is in the next slot after its parent's (the first a slot later, so it differs from the chain's), by the
+   * witness the schedules at the fork point name for it, signed with the init key
+   */
+  class checked_branch
+  {
+  public:
+    checked_branch( hived_fixture& fixture, fork_block_checker& checker, uint32_t fork_point_num )
+      : _db( *fixture.db ), _checker( checker ), _key( fixture.init_account_priv_key ), _fork_point_num( fork_point_num ),
+        _state_head( std::make_shared< fork_item >( fixture.get_block_reader().head_block() ) )
+    {
+      _items.push_back( std::make_shared< fork_item >( fixture.get_block_reader().get_block_by_number( fork_point_num ) ) );
+    }
+
+    /// Checks the next block, carrying @p transactions, and makes it the tip
+    fork_block_check_result add( const std::vector< full_transaction_ptr >& transactions )
+    {
+      const item_ptr& parent = _items.back();
+      const uint32_t block_num = parent->get_block_num() + 1;
+      const fc::time_point_sec timestamp = parent->get_block_header().timestamp + ( _items.size() == 1 ? 2 : 1 ) * HIVE_BLOCK_INTERVAL;
+      const auto block = block_by( parent->get_block_id(), witness_of( timestamp, block_num ), timestamp, _key, transactions );
+      // none stored
+      const fork_block_check_result result = _checker.check( _db, *block, parent, _state_head,
+                                                             []( uint32_t ) { return std::vector< item_ptr >(); } );
+      auto item = std::make_shared< fork_item >( block );
+      item->prev = parent;
+      _items.push_back( std::move( item ) );
+      return result;
+    }
+
+    uint32_t tip_num() const { return _items.back()->get_block_num(); }
+    const fc::time_point_sec tip_time() const { return _items.back()->get_block_header().timestamp; }
+
+  private:
+    /// The witness the schedules at the fork point name for the slot of @p timestamp of block @p block_num: past the
+    /// exactly checked groups, the positions of the last of them
+    account_name_type witness_of( fc::time_point_sec timestamp, uint32_t block_num ) const
+    {
+      const uint32_t last_exact = ( _fork_point_num / HIVE_MAX_WITNESSES + 2 ) * HIVE_MAX_WITNESSES;
+      return witness_scheduled_by_fork_point( _db, timestamp, _fork_point_num, std::min( block_num, last_exact ) );
+    }
+
+    const database&         _db;
+    fork_block_checker&     _checker;
+    fc::ecc::private_key    _key;
+    uint32_t                _fork_point_num;
+    item_ptr                _state_head;
+    /// the fork point, then the branch's blocks: the blocks hold their parents by weak links only
+    std::vector< item_ptr > _items;
+  };
+
+  /// @p count unsigned transactions of one operation each that sets the owner authority of an account named after
+  /// @p prefix and the transaction's number, with the TaPoS of @p reference, expiring at @p expiration
+  std::vector< full_transaction_ptr > unsigned_authority_changes( uint32_t count, const std::string& prefix,
+    const block_id_type& reference, fc::time_point_sec expiration )
+  {
+    const auto pack = serialization_mode_controller::get_current_pack();
+    std::vector< full_transaction_ptr > transactions;
+    for( uint32_t i = 0; i < count; ++i )
+    {
+      account_update_operation update;
+      update.account = prefix + std::to_string( i );
+      update.owner = authority( 1, account_name_type( HIVE_INIT_MINER_NAME ), 1 );
+      signed_transaction trx;
+      trx.operations.push_back( update );
+      trx.set_reference_block( reference );
+      trx.set_expiration( expiration );
+      transactions.push_back( full_transaction_type::create_from_signed_transaction( trx, pack, false ) );
+    }
+    return transactions;
+  }
+
+  /// Requires @p checked to be kept unchecked for a reason that names @p words
+  void require_unchecked_for( const fork_block_check_result& checked, const std::string& words )
+  {
+    BOOST_CHECK_MESSAGE( checked.result == fork_verdict::unchecked && checked.reason.find( words ) != std::string::npos,
+                         "verdict " << static_cast< int >( checked.result ) << ": " << checked.reason );
+  }
+
+  /// Requires @p checked to be neither refused nor unswitchable
+  void require_stored( const fork_block_check_result& checked )
+  {
+    BOOST_CHECK_MESSAGE( checked.result == fork_verdict::passed || checked.result == fork_verdict::unchecked,
+                         "verdict " << static_cast< int >( checked.result ) << ": " << checked.reason );
+  }
+}
+
+/// A block of another branch carrying thousands of unsigned transactions that set owner authorities is kept unchecked,
+/// its transactions not read (it is larger than the maximum block size and has more such operations than
+/// FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK), and a block built on it is kept unchecked as the keys on its branch are not
+/// followed; so is a block of one such operation more than FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK, smaller than the
+/// maximum block size. Along a branch of 128 blocks of FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK such operations each,
+/// every block is summarized once, the bytes the kept summaries take stay within a bound of 2 MiB, and the keys on the
+/// branch are not followed past FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH such operations. None is refused.
+BOOST_FIXTURE_TEST_CASE( fork_blocks_of_many_authority_changes_bounded, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const uint32_t fork_point_num = db->head_block_num() - 1;
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type fork_point_id = get_block_reader().get_block_by_number( fork_point_num )->get_block_id();
+    const fc::time_point_sec expiration = db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2;
+    const auto junk = [&]( uint32_t count, const std::string& prefix )
+    {
+      return unsigned_authority_changes( count, prefix, fork_point_id, expiration );
+    };
+
+    BOOST_TEST_CONTEXT( "thousands of transactions" )
+    {
+      fork_block_checker checker;
+      checked_branch branch( *this, checker, fork_point_num );
+      const auto transactions = junk( 3000, "ja" );
+      BOOST_REQUIRE_GT( full_block_type::create_from_block_header_and_transactions( block_header(), transactions, nullptr )
+                          ->get_uncompressed_block_size(), db->get_dynamic_global_properties().get_maximum_block_size() );
+      require_unchecked_for( branch.add( transactions ), "not read" );
+      require_unchecked_for( branch.add( {} ), "not followed" );
+      BOOST_CHECK_EQUAL( checker.get_stats().summarized_blocks, 1u );
+    }
+    BOOST_TEST_CONTEXT( "one operation too many" )
+    {
+      fork_block_checker checker;
+      checked_branch branch( *this, checker, fork_point_num );
+      require_unchecked_for( branch.add( junk( FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK + 1, "jb" ) ), "operations" );
+      require_unchecked_for( branch.add( {} ), "not followed" );
+    }
+    BOOST_TEST_CONTEXT( "a branch of 128 blocks" )
+    {
+      const size_t bound = 2 * 1024 * 1024;
+      fork_block_checker checker( bound );
+      checked_branch branch( *this, checker, fork_point_num );
+      for( uint32_t i = 0; i < 128; ++i )
+      {
+        require_stored( branch.add( junk( FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK, "jc" + std::to_string( i ) + "x" ) ) );
+        BOOST_CHECK_LE( checker.cached_bytes(), bound );
+      }
+      BOOST_CHECK_EQUAL( checker.get_stats().summarized_blocks, 127u );
+      BOOST_REQUIRE_LT( FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH, 127 * FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK );
+      require_unchecked_for( branch.add( {} ), "not followed" );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Two branches leaving the chain one block apart, past their exactly checked schedule groups, checked in turn by one
+/// fork_block_checker: the top voted witnesses at each fork point are computed once.
+BOOST_FIXTURE_TEST_CASE( top_voted_witnesses_computed_once_per_fork_point, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const uint32_t head_num = db->head_block_num();
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), head_num - 2 );
+    fork_block_checker checker;
+    checked_branch first( *this, checker, head_num - 2 );
+    checked_branch second( *this, checker, head_num - 1 );
+    // past the exactly checked groups of both
+    const uint32_t past_exact_groups = ( ( head_num - 1 ) / HIVE_MAX_WITNESSES + 3 ) * HIVE_MAX_WITNESSES + 10;
+    while( first.tip_num() < past_exact_groups )
+      require_stored( first.add( {} ) );
+    while( second.tip_num() < past_exact_groups )
+      require_stored( second.add( {} ) );
+    BOOST_REQUIRE_EQUAL( checker.get_stats().top_voted_computations, 2u );
+    for( uint32_t i = 0; i < 10; ++i )
+    {
+      require_stored( first.add( {} ) );
+      require_stored( second.add( {} ) );
+    }
+    BOOST_CHECK_EQUAL( checker.get_stats().top_voted_computations, 2u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Transactions the chain applied in the block where a branch leaves it expire after it, so the undo states keep them
+/// as removed. Blocks of the branch carrying changes of signing keys are checked against the transactions the state
+/// at the fork point knew: the undo states are read once for the removed transactions, which are looked up by id, not
+/// read again for each transaction or block checked.
+BOOST_FIXTURE_TEST_CASE( removed_transactions_read_once_for_fork_blocks, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const uint32_t expiring = 30;
+    std::vector< transaction_id_type > expired;
+    for( uint32_t i = 0; i < expiring; ++i )
+    {
+      transfer_operation transfer;
+      transfer.from = HIVE_INIT_MINER_NAME;
+      transfer.to = HIVE_INIT_MINER_NAME "1";
+      transfer.amount = ASSET( "0.001 TESTS" );
+      transfer.memo = std::to_string( i );
+      signed_transaction trx;
+      trx.operations.push_back( transfer );
+      trx.set_expiration( db->head_block_time() + 2 * HIVE_BLOCK_INTERVAL );
+      expired.push_back( push_transaction( trx, init_account_priv_key )->get_transaction_id() );
+    }
+    generate_block();
+    const uint32_t fork_point_num = db->head_block_num();
+    const block_id_type fork_point_id = db->head_block_id();
+    generate_blocks( 4 );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    for( const transaction_id_type& id : expired )
+      BOOST_REQUIRE( ( db->find< transaction_object, by_trx_id >( id ) == nullptr ) );
+
+    const auto pack = serialization_mode_controller::get_current_pack();
+    const std::vector< account_name_type > witnesses = witness_names( *db );
+    fork_block_checker checker;
+    checked_branch branch( *this, checker, fork_point_num );
+    for( uint32_t block = 0; block < 3; ++block )
+    {
+      std::vector< full_transaction_ptr > transactions;
+      for( uint32_t i = 0; i < 10; ++i )
+      {
+        witness_update_operation update;
+        update.owner = witnesses[ i ];
+        update.url = "url " + std::to_string( block );
+        update.block_signing_key = init_account_pub_key;
+        update.fee = asset( 0, HIVE_SYMBOL );
+        signed_transaction trx;
+        trx.operations.push_back( update );
+        trx.set_reference_block( fork_point_id );
+        trx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+        transactions.push_back( full_transaction_type::create_from_signed_transaction( trx, pack, false ) );
+        transactions.back()->sign_transaction( std::vector< fc::ecc::private_key >{ init_account_priv_key }, db->get_chain_id(), pack );
+      }
+      BOOST_CHECK( branch.add( transactions ).result == fork_verdict::passed );
+    }
+    require_stored( branch.add( {} ) );
+    BOOST_CHECK_EQUAL( checker.get_stats().summarized_blocks, 3u );
+    BOOST_CHECK_EQUAL( checker.get_stats().removed_transactions_read, uint64_t( expiring ) );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// With room for a few dozen summaries, a branch of 200 blocks is checked block by block, each block summarized once:
+/// the summary of a block's parent, used last, is kept while those used least recently are forgotten.
+BOOST_FIXTURE_TEST_CASE( long_fork_branch_summarized_once_per_block, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const uint32_t fork_point_num = db->head_block_num() - 1;
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const size_t bound = 16 * 1024;
+    fork_block_checker checker( bound );
+    checked_branch branch( *this, checker, fork_point_num );
+    size_t most_bytes = 0;
+    for( uint32_t i = 0; i < 200; ++i )
+    {
+      require_stored( branch.add( {} ) );
+      BOOST_CHECK_LE( checker.cached_bytes(), bound );
+      most_bytes = std::max( most_bytes, checker.cached_bytes() );
+    }
+    // summaries were forgotten
+    BOOST_REQUIRE_GT( most_bytes * 2, bound );
+    BOOST_CHECK_EQUAL( checker.get_stats().summarized_blocks, 199u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A network splits where hardfork 28 is not in force. The active authorities of the witness accounts are keys other
+/// than their owner key. On this node's side the hardfork activates, which makes an active authority strict: no longer
+/// met by the owner authority. The other side changes the signing key of a witness by a witness_update_operation signed
+/// with the owner key of its account, valid there. A block of that side signed with the new key is stored as checked,
+/// as the authority is checked under the hardforks in force where the branch leaves the chain.
+BOOST_AUTO_TEST_CASE( fork_block_key_change_checked_under_fork_point_hardforks )
+{
+  try {
+    hardfork_database_fixture fixture( database_fixture::shared_file_size_big, HIVE_HARDFORK_1_27 );
+    database& db = *fixture.db;
+    fixture.generate_blocks( 63 );
+    // the branch's first two blocks of one schedule
+    while( ( db.head_block_num() + 1 ) % HIVE_MAX_WITNESSES > HIVE_MAX_WITNESSES / 2 )
+      fixture.generate_block();
+    const fc::ecc::private_key active_key = fixture.generate_private_key( "active key" );
+    const std::vector< account_name_type > witnesses = witness_names( db );
+    for( const account_name_type& witness : witnesses )
+      fixture.account_update2( witness, {}, authority( 1, public_key_type( active_key.get_public_key() ), 1 ), {}, {}, "", "",
+                               fixture.init_account_priv_key );
+    fixture.generate_block();
+    const auto fork_point = fixture.get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    BOOST_REQUIRE( !db.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ) );
+    // due now, so the next block applies it, as any hardfork is applied
+    db.set_hardfork( HIVE_HARDFORK_1_28, false );
+    fixture.generate_blocks( 3 );
+    BOOST_REQUIRE( db.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ) );
+    BOOST_REQUIRE_LT( db.get_last_irreversible_block_num(), fork_point_num );
+
+    const fc::time_point_sec first_time = fork_point->get_block_header().timestamp + HIVE_BLOCK_INTERVAL;
+    const fc::time_point_sec second_time = first_time + HIVE_BLOCK_INTERVAL;
+    const account_name_type first_witness = witness_scheduled_by_fork_point( db, first_time, fork_point_num, fork_point_num + 1 );
+    const account_name_type changing = witness_scheduled_by_fork_point( db, second_time, fork_point_num, fork_point_num + 2 );
+    BOOST_REQUIRE( first_witness != changing );
+    const fc::ecc::private_key new_key = fixture.generate_private_key( "new signing key" );
+    witness_update_operation update;
+    update.owner = changing;
+    update.url = "url";
+    update.block_signing_key = new_key.get_public_key();
+    update.fee = asset( 0, HIVE_SYMBOL );
+    signed_transaction trx;
+    trx.operations.push_back( update );
+    trx.set_reference_block( fork_point->get_block_id() );
+    trx.set_expiration( first_time + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+    const auto pack = serialization_mode_controller::get_current_pack();
+    full_transaction_ptr change = full_transaction_type::create_from_signed_transaction( trx, pack, false );
+    // the owner key, not the active one
+    change->sign_transaction( std::vector< fc::ecc::private_key >{ fixture.init_account_priv_key }, db.get_chain_id(), pack );
+
+    const auto carrier = block_by( fork_point->get_block_id(), first_witness, first_time, fixture.init_account_priv_key, { change } );
+    BOOST_CHECK_EQUAL( push_fork_block( fixture, carrier ), fork_block_outcome::checked );
+    BOOST_CHECK_EQUAL( push_fork_block( fixture, block_by( carrier->get_block_id(), changing, second_time, new_key ) ),
+                       fork_block_outcome::checked );
   }
   FC_LOG_AND_RETHROW()
 }
