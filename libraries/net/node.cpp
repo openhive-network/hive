@@ -1059,6 +1059,7 @@ namespace graphene { namespace net {
       block_id_classification classify_advertised_block_id(const item_hash_t& block_id_hash);
       bool is_recently_refused_block(const item_hash_t& item_hash) const;
       void record_refused_block(const std::shared_ptr<full_block_type>& full_block);
+      bool is_past_unchecked_block_rate(peer_connection* peer, fc::time_point now);
       bool stalled_head_resync_due(peer_connection* peer);
       uint32_t highest_block_number_known_for_peer(const peer_connection& peer);
       void restart_sync_if_head_stalled();
@@ -6126,6 +6127,21 @@ namespace graphene { namespace net {
       return std::find(_recently_refused_blocks.begin(), _recently_refused_blocks.end(), item_hash) != _recently_refused_blocks.end();
     }
 
+    // Whether the blocks of @p peer kept unchecked, live and sync ones, reached GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER in
+    // its window of GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, which starts anew (with its refused live blocks) once it
+    // ended by @p now
+    bool node_impl::is_past_unchecked_block_rate(peer_connection* peer, fc::time_point now)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (now - peer->refused_live_blocks_window_start >= fc::seconds(GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC))
+      {
+        peer->refused_live_blocks_window_start = now;
+        peer->refused_live_blocks_in_window = 0;
+        peer->unchecked_blocks_in_window = 0;
+      }
+      return peer->unchecked_blocks_in_window >= GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER;
+    }
+
     // so a block the client refused is not fetched again from the other peers that advertise it, by either of its names
     void node_impl::record_refused_block(const std::shared_ptr<full_block_type>& full_block)
     {
@@ -6769,43 +6785,58 @@ namespace graphene { namespace net {
       bool sync_block_producer_refused = false;
       const uint32_t block_number = full_block->get_block_num();
       const block_id_type& block_id = full_block->get_block_id();
+      // past the rate of blocks of the delivering peer kept unchecked, a block the client would check against its branch
+      // is not handed over, without a strike, as in process_block_during_normal_operation(); one on our head is
+      const peer_connection_ptr peer_that_delivered = item.delivering_peer.lock();
+      const bool sync_block_ignored = peer_that_delivered &&
+        is_past_unchecked_block_rate(peer_that_delivered.get(), fc::time_point::now()) &&
+        item_hash_t(full_block->get_block_header().previous) != _delegate->get_head_block_id();
+      if (sync_block_ignored)
+        dlog("ignoring sync block #${block_number} (id:${block_id}) from peer ${peer}: ${unchecked} of its blocks were kept unchecked within ${window}s",
+             (block_number)(block_id)("peer", peer_that_delivered->get_remote_endpoint())
+             ("unchecked", peer_that_delivered->unchecked_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
 
       fc::oexception handle_message_exception;
 
       try
       {
-        fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
-        const block_handling_result result = _delegate->handle_block(full_block, true);
-        const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
-        if (result == block_handling_result::refused || result == block_handling_result::refused_producer)
-          record_refused_block(full_block);
-        sync_block_producer_refused = result == block_handling_result::refused_producer;
+        if (!sync_block_ignored)
+        {
+          fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
+          const block_handling_result result = _delegate->handle_block(full_block, true);
+          const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
+          if (result == block_handling_result::refused || result == block_handling_result::refused_producer)
+            record_refused_block(full_block);
+          else if (result == block_handling_result::kept_unchecked && peer_that_delivered)
+            ++peer_that_delivered->unchecked_blocks_in_window;
+          sync_block_producer_refused = result == block_handling_result::refused_producer;
 
-        if (block_number % 1000 == 0)
-          ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
+          if (block_number % 1000 == 0)
+            ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
 
-        // a block only stored on a shorter fork (or not at all) was not validated, so it isn't recorded as accepted
-        // (later copies are still recognized as known through has_item())
-        if (validated)
-          _most_recent_blocks_accepted.push_back(block_id);
-        refresh_cached_chain_state();
+          // a block only stored on a shorter fork (or not at all) was not validated, so it isn't recorded as accepted
+          // (later copies are still recognized as known through has_item())
+          if (validated)
+            _most_recent_blocks_accepted.push_back(block_id);
+          refresh_cached_chain_state();
 
-        client_accepted_block = true;
-        // as in process_block_during_normal_operation(): the delivering peer's copy matched its header, but a block
-        // only stored on a shorter fork was not validated, so it says nothing about the peer
-        if (const peer_connection_ptr delivering_peer = item.delivering_peer.lock())
+          client_accepted_block = true;
+          // as in process_block_during_normal_operation(): the delivering peer's copy matched its header, but a block
+          // only stored on a shorter fork was not validated, so it says nothing about the peer
+          if (const peer_connection_ptr delivering_peer = item.delivering_peer.lock())
+            if (validated)
+            {
+              delivering_peer->restore_block_fetching_priority();
+              record_block_delivered_by(delivering_peer.get());
+              record_requested_delivery(delivering_peer.get());
+            }
           if (validated)
           {
-            delivering_peer->restore_block_fetching_priority();
-            record_block_delivered_by(delivering_peer.get());
-            record_requested_delivery(delivering_peer.get());
+            const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
+            const node_id_t delivered_by = delivering_peer ? delivering_peer->node_public_key : node_id_t();
+            record_item_shown_available(item_id(block_message_type, block_id), delivered_by);
+            record_item_shown_available(item_id(block_message_type, full_block->get_legacy_block_message_hash()), delivered_by);
           }
-        if (validated)
-        {
-          const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
-          const node_id_t delivered_by = delivering_peer ? delivering_peer->node_public_key : node_id_t();
-          record_item_shown_available(item_id(block_message_type, block_id), delivered_by);
-          record_item_shown_available(item_id(block_message_type, full_block->get_legacy_block_message_hash()), delivered_by);
         }
       }
       catch (const block_older_than_undo_history& e)
@@ -6968,10 +6999,11 @@ namespace graphene { namespace net {
 
         } //for active peers
       }
-      else if (sync_block_could_not_link)
+      else if (sync_block_could_not_link || sync_block_ignored)
       {
         // The block was stale (or on an orphaned branch) by the time we processed it -- see the
-        // catch above.  This is not peer misbehavior: clean up the in-flight bookkeeping exactly
+        // catch above -- or was ignored past its peer's rate of blocks kept unchecked.  This is not
+        // peer misbehavior: clean up the in-flight bookkeeping exactly
         // as if the block had been handled, and let the sync state machine ask the affected peers
         // for their next batch of item ids.  The fresh synopsis exchange naturally skips anything
         // we already have.
@@ -7351,22 +7383,16 @@ namespace graphene { namespace net {
         if (!block_has_been_accepted &&
             _message_ids_currently_being_processed.find(block_id) == _message_ids_currently_being_processed.end())
         {
-          // past its rate of refused live blocks, or of those kept unchecked, a block of the peer that the client would
+          // past its rate of refused live blocks, or of blocks kept unchecked, a block of the peer that the client would
           // check against its branch is not handed over; one on our head is
-          if (message_receive_time - originating_peer->refused_live_blocks_window_start >= fc::seconds(GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC))
-          {
-            originating_peer->refused_live_blocks_window_start = message_receive_time;
-            originating_peer->refused_live_blocks_in_window = 0;
-            originating_peer->unchecked_live_blocks_in_window = 0;
-          }
-          if ((originating_peer->refused_live_blocks_in_window >= GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER ||
-               originating_peer->unchecked_live_blocks_in_window >= GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER) &&
+          if ((is_past_unchecked_block_rate(originating_peer, message_receive_time) ||
+               originating_peer->refused_live_blocks_in_window >= GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER) &&
               item_hash_t(full_block->get_block_header().previous) != _delegate->get_head_block_id())
           {
-            dlog("ignoring block ${block_num} (id:${block_id}) from peer ${peer}: ${refused} of its live blocks were refused and ${unchecked} kept unchecked within ${window}s",
+            dlog("ignoring block ${block_num} (id:${block_id}) from peer ${peer}: ${refused} of its live blocks were refused and ${unchecked} of its blocks kept unchecked within ${window}s",
                  (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())
                  ("refused", originating_peer->refused_live_blocks_in_window)
-                 ("unchecked", originating_peer->unchecked_live_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
+                 ("unchecked", originating_peer->unchecked_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
             return;
           }
           _message_ids_currently_being_processed.insert(legacy_block_message_hash);
@@ -7391,7 +7417,7 @@ namespace graphene { namespace net {
               ++originating_peer->refused_live_blocks_in_window;
             }
             else
-              ++originating_peer->unchecked_live_blocks_in_window;
+              ++originating_peer->unchecked_blocks_in_window;
             dlog("block ${block_num} (id:${block_id}) was not accepted to be relayed", (block_num)(block_id));
             return;
           }

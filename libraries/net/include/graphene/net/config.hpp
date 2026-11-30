@@ -1153,14 +1153,14 @@
 #define GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER              20
 #define GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC                60
 
-// the live blocks of one peer the client may keep unchecked (blocks of other branches that a rule of their check that
-// depends on the state doesn't let pass, block_handling_result::kept_unchecked) in a window of
-// GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC; past it, until the window ends, a live block of that peer that doesn't
-// build on our head is ignored without being handed to the client, as past GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER.
-// No strike either way
+// the blocks of one peer, live ones and sync ones it delivered, the client may keep unchecked (blocks of other branches
+// that a rule of their check that depends on the state doesn't let pass, block_handling_result::kept_unchecked) in a
+// window of GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC; past it, until the window ends, a live or sync block of that
+// peer that doesn't build on our head is ignored without being handed to the client, as past
+// GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER (a sync block as one that came too late to link). No strike either way
 // Basis: reasoned: twice the blocks of one branch in the window, while an honest peer relays the blocks of the branch
-// it is on and doesn't relay blocks it keeps unchecked itself
-#define GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER            40
+// it is on and doesn't relay or offer for sync blocks it keeps unchecked itself
+#define GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER                 40
 
 // stall rule 1, the breaker override: if the invalid-block disconnect breaker has been keeping peers whose blocks we
 // rejected, but our head hasn't advanced for this long, the breaker's systemic-blip assumption is
