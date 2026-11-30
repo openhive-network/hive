@@ -726,6 +726,7 @@ namespace graphene { namespace net {
       node_impl(const std::string& user_agent, appbase::application& app, hive::chain::blockchain_worker_thread_pool& thread_pool);
       virtual ~node_impl();
       void save_active_peers_to_peer_database();
+      void refresh_verified_time_of_active_dials();
 
       void save_node_configuration();
 
@@ -871,6 +872,7 @@ namespace graphene { namespace net {
       void warn_of_node_sharing_our_key(const peer_connection* peer);
       /// remote addresses of the active and handshaking connections; with @p accepted_only, of those whose hello we accepted
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
+      bool is_dialed_configured_endpoint(const peer_connection* peer) const;
       bool is_exempt_from_host_limit(const peer_connection* peer);
       bool is_operator_configured_peer(const peer_connection* peer);
       bool is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const;
@@ -1344,6 +1346,27 @@ namespace graphene { namespace net {
               record_verified_connection(*updated_peer_record);
             _potential_peer_db.update_entry(*updated_peer_record);
           }
+        }
+      }
+    }
+
+    // An active connection of ours works: its record's time verified is set again once it is
+    // GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC old, so a connection held longer than the lifetime keeps it
+    void node_impl::refresh_verified_time_of_active_dials()
+    {
+      VERIFY_CORRECT_THREAD();
+      for (const peer_connection_ptr& active_peer : _active_connections)
+      {
+        if (active_peer->direction != peer_connection_direction::outbound || !active_peer->dial_outcome_recorded)
+          continue;
+        const fc::optional<fc::ip::endpoint> endpoint_for_db = active_peer->get_endpoint_for_db();
+        if (!endpoint_for_db)
+          continue;
+        fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint_for_db);
+        if (updated_peer_record && is_due_for_verified_refresh(*updated_peer_record))
+        {
+          record_verified_connection(*updated_peer_record);
+          _potential_peer_db.update_entry(*updated_peer_record);
         }
       }
     }
@@ -2870,6 +2893,8 @@ namespace graphene { namespace net {
         }
       }
 
+      refresh_verified_time_of_active_dials();
+
       // this has nothing to do with updating the peer list, but we need to prune this list
       // at regular intervals, this is a fine place to do it.
       fc::time_point_sec oldest_failed_ids_to_keep(fc::time_point::now() - fc::minutes(GRAPHENE_NET_PRUNE_FAILED_IDS_MINUTES));
@@ -3258,11 +3283,15 @@ namespace graphene { namespace net {
       fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
       if (!remote_endpoint)
         return false;
-      if (is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
-        return true;
-      // seeds and add-node targets only on the connections we dialed: an inbound one comes from an ephemeral port,
-      // whichever node it is
-      return peer->direction == peer_connection_direction::outbound &&
+      return is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets) || is_dialed_configured_endpoint(peer);
+    }
+
+    // A connection of ours to a seed or add-node target.  Only the connections we dialed: an inbound one comes from an
+    // ephemeral port, whichever node it is
+    bool node_impl::is_dialed_configured_endpoint(const peer_connection* peer) const
+    {
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      return remote_endpoint && peer->direction == peer_connection_direction::outbound &&
              _host_limit_exempt_endpoints.count(*remote_endpoint) != 0;
     }
 
@@ -3298,12 +3327,14 @@ namespace graphene { namespace net {
     }
 
     // The source a record learned from @p peer is stored with (potential_peer_record::source): its remote address,
-    // exempt from the per-host limit or not.  Behind a proxy that rewrites source addresses every inbound peer has the
-    // proxy's, and their records share its group's share; only the endpoints the operator configured have no source
+    // exempt from the per-host limit by host_limit_exempt_subnets or not.  Behind a proxy that rewrites source
+    // addresses every inbound peer has the proxy's, and their records share its group's share.  A seed or add-node
+    // target we dialed gives records with no source, which count against no share, so a node bootstrapping from one
+    // seed keeps all it is given
     fc::optional<fc::ip::address> node_impl::get_peer_database_source(const peer_connection* peer)
     {
       const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
-      if (!remote_endpoint)
+      if (!remote_endpoint || is_dialed_configured_endpoint(peer))
         return fc::optional<fc::ip::address>();
       return remote_endpoint->get_address();
     }
@@ -4382,6 +4413,8 @@ namespace graphene { namespace net {
               remember_own_endpoint(*originating_peer->get_remote_endpoint());
             remember_own_endpoint(originating_peer->get_socket().remote_endpoint());
           }
+          // an expected outcome of the dial, no failed one (rejection_is_failure())
+          originating_peer->dial_outcome_recorded = true;
           move_peer_to_closing_list(originating_peer->shared_from_this());
           originating_peer->close_connection();
         }
@@ -4396,6 +4429,8 @@ namespace graphene { namespace net {
           // in its hello (remember_node_public_key_of_dialed_endpoint()) keeps it from being dialed while that node is connected
           dlog("not counting the already_connected rejection from ${peer} against its retry backoff; it is not dialed "
                "while node ${key} stays connected", ("peer", originating_peer->get_remote_endpoint())("key", originating_peer->node_public_key));
+          // nor as a failed dial of a verified record
+          originating_peer->dial_outcome_recorded = true;
         }
         else if (dialed)
         {
@@ -4548,7 +4583,7 @@ namespace graphene { namespace net {
               // is recorded under is its word
               if (originating_peer->direction == peer_connection_direction::outbound)
               {
-                record_verified_connection(*updated_peer_record);
+                record_completed_hello(*updated_peer_record);
                 originating_peer->dial_outcome_recorded = true;
               }
               _potential_peer_db.update_entry(*updated_peer_record);
@@ -5802,6 +5837,8 @@ namespace graphene { namespace net {
       fc::optional<fc::ip::endpoint> endpoint_for_db;
       if (!originating_peer->performing_firewall_check())
         endpoint_for_db = originating_peer->get_endpoint_for_db();
+      // whether a dial of ours had its outcome recorded before it closed: its hello exchange completed, or it was rejected
+      const bool dial_outcome_recorded_before_close = originating_peer->dial_outcome_recorded;
       if (endpoint_for_db)
       {
         fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint_for_db);
@@ -5834,9 +5871,15 @@ namespace graphene { namespace net {
           if (updated_peer_record)
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
-            // an active connection of ours worked until now
-            if (originating_peer->direction == peer_connection_direction::outbound)
-              record_verified_connection(*updated_peer_record);
+            // an active connection of ours worked until now unless it closed for a failure (invalid blocks, a fork we
+            // can't switch to, silence, an unexpected drop), which counts as a failed dial and verifies nothing
+            if (originating_peer->direction == peer_connection_direction::outbound && dial_outcome_recorded_before_close)
+            {
+              if (originating_peer->connection_closed_by_failure)
+                record_failed_dial(*updated_peer_record);
+              else
+                record_verified_connection(*updated_peer_record);
+            }
             _potential_peer_db.update_entry(*updated_peer_record);
           }
         }

@@ -101,8 +101,9 @@
  * The peer database holds at most GRAPHENE_NET_MAX_PEERDB_SIZE records, in memory and in peers.json, and the bound holds
  * as each record is stored.  A record is verified while it holds a last_verified_time: an outbound connection of ours
  * to its endpoint completed the hello exchange (a key exchange alone, or a connection the peer opened, does not), it
- * lost it again after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS failed dials in a row or
- * GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC without a success; any other is unverified.  A new endpoint past the bound
+ * lost it again after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS failed dials in a row (a connection closed for a
+ * failure after its hello counting as one) or GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC without a success; any other
+ * is unverified.  A new endpoint past the bound
  * takes the place of the unverified record learned least recently by our own clock (last_learned_time, never the
  * last_seen_time a peer gives), of the verified one verified least recently where GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS
  * calls for it.  An endpoint we hold a connection to or the operator configured (seed, add-node) is never evicted,
@@ -126,19 +127,30 @@
  */
 #define GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS          10
 /**
- * How long a record stays verified after an outbound connection to its endpoint last completed the hello exchange or
- * last closed after doing so; it counts as unverified from then on, until such a connection again.
+ * How long a record stays verified after an outbound connection to its endpoint last completed the hello exchange,
+ * was last refreshed while active (GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC) or last closed without a failure
+ * after its hello; it counts as unverified from then on, until such a connection again.
  * Basis: reasoned (two weeks: a node offline for a while keeps its verified peers, an endpoint gone for good loses it).
  */
 #define GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC              (14 * 24 * 60 * 60)
 /**
+ * How old the time verified of an active outbound connection's record grows before it is set again, its failed dials
+ * cleared (peer_database's record_verified_connection()): a connection held for longer than
+ * GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC keeps its record verified.  Checked every
+ * GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES.
+ * Basis: reasoned (an hour: well below the lifetime, and a connection that worked that long counts as one that works).
+ */
+#define GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC      (60 * 60)
+/**
  * Of the unverified records, at most GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE have a source in one group: an IPv4 /24
  * (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) or an IPv6 /GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH,
  * the source being the address of the peer that gave us the endpoint in an address message, or that connected to us
- * from it, exempt from the per-host limit or not.  A new one past the share takes the place of the group's record
- * learned least recently.  Only the endpoints the operator configured (seeds, add-node) and those we came to know
- * ourselves have no source and no share.  An endpoint given again refreshes its time learned only when a peer of
- * another group than the one it was first stored from gives it, so a group cannot keep its records the freshest.
+ * from it, exempt from the per-host limit by host_limit_exempt_subnets or not.  A new one past the share takes the
+ * place of the group's record learned least recently.  Only the endpoints the operator configured (seeds, add-node),
+ * those a connection of ours to such an endpoint gives us, and those we came to know ourselves have no source and no
+ * share.  An endpoint given again refreshes its time learned only when a peer outside
+ * the network (GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK) of the source it was first stored from gives it, so
+ * neither a group nor the groups of one network can keep their records the freshest.
  * Basis: reasoned (a peer's address message lists its active connections, a few dozen in normal operation).
  */
 #define GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE             100

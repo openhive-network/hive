@@ -919,6 +919,38 @@ void reject_hello_of_node( test_peer& peer, rejection_reason_code code )
   } );
 }
 
+/// A loopback endpoint nobody listens at now
+fc::ip::endpoint unused_loopback_endpoint()
+{
+  fc::tcp_server server;
+  server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ) );
+  return server.get_local_endpoint();
+}
+
+/// A fresh data directory @p name whose peers.json holds a record of each of @p endpoints: verified, with
+/// @p failed_dials failed dials since, and dialed just now with many failures, so the connect loop leaves it to add_node()
+std::string data_dir_with_verified_records( const std::string& name, const std::vector< fc::ip::endpoint >& endpoints,
+                                            uint32_t failed_dials )
+{
+  const fc::path data_dir = hive::utilities::temp_directory_path() / name;
+  fc::remove_all( data_dir );
+  fc::create_directories( data_dir / "p2p" );
+  std::vector< potential_peer_record > records;
+  for( const fc::ip::endpoint& endpoint : endpoints )
+  {
+    potential_peer_record record( endpoint, fc::time_point::now(), last_connection_failed );
+    record.last_connection_attempt_time = fc::time_point::now();
+    record.last_failed_time = record.last_connection_attempt_time;
+    record.number_of_successful_connection_attempts = 1;
+    record.number_of_failed_connection_attempts = 1000;
+    record_verified_connection( record );
+    record.number_of_failed_dials_since_verified = failed_dials;
+    records.push_back( record );
+  }
+  fc::json::save_to_file( records, data_dir / "p2p" / "peers.json" );
+  return data_dir.string();
+}
+
 } // namespace
 
 // Disabled by default: the suite has its own CI job (plugin_test_p2p_protocol) and runs only when named,
@@ -1227,7 +1259,7 @@ BOOST_AUTO_TEST_CASE( completed_handshake_clears_failure_time_test )
 }
 
 /// A dial that completes the key exchange and is then rejected leaves the record unverified, the key exchange counted;
-/// a dial completing the hello exchange verifies it
+/// a dial completing the hello exchange verifies it, and its close without a failure clears the failed dials
 BOOST_AUTO_TEST_CASE( key_exchange_alone_verifies_no_record_test )
 {
   const uint32_t retry = 2;
@@ -1258,9 +1290,123 @@ BOOST_AUTO_TEST_CASE( key_exchange_alone_verifies_no_record_test )
     BOOST_CHECK( wait_until( [&]()
     {
       const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && is_verified( *record );
+    }, reply_timeout ) );
+
+    again->send( closing_connection_message( "bye" ) );
+    again->close();
+    BOOST_CHECK( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
       return record && is_verified( *record ) && record->number_of_failed_dials_since_verified == 0;
     }, reply_timeout ) );
   } );
+}
+
+/// A dial of the node's that completes the hello exchange and is then closed for a failure (the peer drops it without
+/// a closing message) verifies the record no further and counts as a failed dial: verified with
+/// GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS - 1 failed dials since, the record counts as unverified after it
+BOOST_AUTO_TEST_CASE( connection_closed_by_failure_counts_a_failed_dial_test )
+{
+  const uint32_t limit = GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS;
+  const fc::ip::endpoint endpoint = unused_loopback_endpoint();
+  set_data_dir( data_dir_with_verified_records( "p2p-protocol-closed-by-failure", { endpoint }, limit - 1 ) );
+  start_node();
+  run( [&]()
+  {
+    BOOST_REQUIRE( record_of( p2p(), endpoint ) && is_verified( *record_of( p2p(), endpoint ) ) );
+    auto peer = make_peer( "peer dropping the node's connection after the handshake" );
+    peer->listen( endpoint.port() );
+    p2p().add_node( endpoint );
+    BOOST_REQUIRE_MESSAGE( peer->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    peer->close();
+    BOOST_CHECK_MESSAGE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && record->number_of_failed_dials_since_verified >= limit;
+    }, reply_timeout ), "the close was not counted as a failed dial" );
+    const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+    BOOST_REQUIRE( record );
+    BOOST_CHECK( !is_verified( *record ) );
+    BOOST_CHECK( record->last_verified_time == fc::time_point_sec() );
+  } );
+}
+
+/// A listener that completes the key exchange with the node's dial and closes before any hello, and a dial the
+/// endpoint refuses, each count a failed dial: a record verified with GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS - 1
+/// failed dials since counts as unverified after it
+BOOST_AUTO_TEST_CASE( key_exchange_then_close_and_refused_dial_count_failed_dials_test )
+{
+  const uint32_t limit = GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS;
+  const fc::ip::endpoint closing_endpoint = unused_loopback_endpoint();
+  const fc::ip::endpoint refusing_endpoint = unused_loopback_endpoint();
+  set_data_dir( data_dir_with_verified_records( "p2p-protocol-failed-dials", { closing_endpoint, refusing_endpoint }, limit - 1 ) );
+  start_node();
+  run( [&]()
+  {
+    const auto counted_out = [&]( const fc::ip::endpoint& endpoint )
+    {
+      return wait_until( [&]()
+      {
+        const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+        return record && record->number_of_failed_dials_since_verified >= limit;
+      }, fc::seconds( 30 ) );
+    };
+    for( const fc::ip::endpoint& endpoint : { closing_endpoint, refusing_endpoint } )
+      BOOST_REQUIRE( record_of( p2p(), endpoint ) && is_verified( *record_of( p2p(), endpoint ) ) );
+
+    auto closing = make_peer( "peer closing after the key exchange" );
+    closing->hello().count = 0;
+    closing->listen( closing_endpoint.port() );
+    p2p().add_node( closing_endpoint );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return closing->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    closing->close();
+    BOOST_CHECK_MESSAGE( counted_out( closing_endpoint ), "the close after the key exchange was not counted as a failed dial" );
+    BOOST_CHECK( !is_verified( *record_of( p2p(), closing_endpoint ) ) );
+
+    p2p().add_node( refusing_endpoint );
+    BOOST_CHECK_MESSAGE( counted_out( refusing_endpoint ), "the refused dial was not counted as a failed dial" );
+    BOOST_CHECK( !is_verified( *record_of( p2p(), refusing_endpoint ) ) );
+  } );
+}
+
+/// An already_connected (@p code) or connected_to_self rejection of the node's dial is an expected outcome, no failed
+/// dial: a record verified with GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS - 1 failed dials since stays verified,
+/// the count where it was
+void check_expected_rejection_counts_no_failed_dial( p2p_protocol_fixture& fixture, rejection_reason_code code, const std::string& name )
+{
+  const uint32_t limit = GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS;
+  const fc::ip::endpoint endpoint = unused_loopback_endpoint();
+  fixture.set_data_dir( data_dir_with_verified_records( name, { endpoint }, limit - 1 ) );
+  fixture.start_node();
+  fixture.run( [&]()
+  {
+    auto rejecting = fixture.make_peer( "peer rejecting the node's hello as expected" );
+    reject_hello_of_node( *rejecting, code );
+    rejecting->listen( endpoint.port() );
+    fixture.p2p().add_node( endpoint );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return rejecting->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( rejecting->wait_closed( reply_timeout ) );
+    // the close records its reason in the record
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( fixture.p2p(), endpoint );
+      return record && record->last_error.valid();
+    }, reply_timeout ) );
+    const potential_peer_record record = *record_of( fixture.p2p(), endpoint );
+    BOOST_CHECK_EQUAL( record.number_of_failed_dials_since_verified, limit - 1 );
+    BOOST_CHECK( is_verified( record ) );
+  } );
+}
+
+BOOST_AUTO_TEST_CASE( already_connected_rejection_counts_no_failed_dial_test )
+{
+  check_expected_rejection_counts_no_failed_dial( *this, rejection_reason_code::already_connected, "p2p-protocol-already-connected" );
+}
+
+BOOST_AUTO_TEST_CASE( connected_to_self_rejection_counts_no_failed_dial_test )
+{
+  check_expected_rejection_counts_no_failed_dial( *this, rejection_reason_code::connected_to_self, "p2p-protocol-connected-to-self" );
 }
 
 /// A8: a second connection from a node id that is already connected, with that node's key, is rejected as
@@ -8232,6 +8378,41 @@ BOOST_AUTO_TEST_CASE( addresses_from_an_exempt_peer_keep_to_its_share_test )
     BOOST_CHECK_GE( stored, size_t( share - 1 ) );
     BOOST_CHECK( !record_of( p2p(), fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f040000 ) ), 40000 ) ) );
     require_kept( *relay );
+  } );
+}
+
+/// The addresses an add-node target the node dialed gives, more than GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE and
+/// GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK, are all stored, with no source: a node bootstrapping from one
+/// seed keeps what it is given
+BOOST_AUTO_TEST_CASE( addresses_from_a_configured_seed_keep_to_no_share_test )
+{
+  start_node();
+  run( [&]()
+  {
+    auto seed = make_peer( "add-node target giving addresses" );
+    const fc::ip::endpoint seed_endpoint = seed->listen();
+    p2p().add_node( seed_endpoint );
+    BOOST_REQUIRE_MESSAGE( seed->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 30 ) ), "the node did not dial the peer" );
+
+    const uint32_t given = 3 * GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK / 2;
+    static_assert( 3 * GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK / 2 > GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE, "past both shares" );
+    address_message message;
+    for( uint32_t i = 0; i < given; ++i )
+      message.addresses.emplace_back( fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f050000 + i ) ), 40000 ), fc::time_point::now(),
+                                      fc::microseconds( 0 ), node_id_t(), peer_connection_direction::inbound, firewalled_state::not_firewalled );
+    seed->send( message );
+    const fc::ip::endpoint last( fc::ip::address( uint32_t( 0x7f050000 + given - 1 ) ), 40000 );
+    BOOST_REQUIRE( wait_until( [&]() { return record_of( p2p(), last ).valid(); }, reply_timeout ) );
+
+    size_t stored = 0;
+    for( const potential_peer_record& record : p2p().get_potential_peers() )
+      if( record.endpoint.get_address().is_ipv4() && ( uint32_t( record.endpoint.get_address() ) & 0xFFFF0000u ) == 0x7f050000u )
+      {
+        ++stored;
+        BOOST_CHECK( !record.source );
+      }
+    BOOST_CHECK_EQUAL( stored, size_t( given ) );
+    require_kept( *seed );
   } );
 }
 

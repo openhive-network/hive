@@ -60,10 +60,11 @@ namespace graphene { namespace net {
     fc::optional<fc::ip::address>     source;
     /// when this node last learned of the endpoint, by its own clock: set by update_entry(), never taken from a peer
     fc::time_point_sec                last_learned_time;
-    /// when an outbound connection of ours to the endpoint last completed the hello exchange, or last closed after
-    /// doing so, by our clock; none while the record is unverified (see is_verified())
+    /// when an outbound connection of ours to the endpoint last completed the hello exchange, was last found active by
+    /// the periodic refresh or last closed without a failure after doing so, by our clock; none while the record is
+    /// unverified (see is_verified())
     fc::time_point_sec                last_verified_time;
-    /// dials of ours to the endpoint that failed since it was last verified
+    /// dials of ours to the endpoint that failed since one last worked (record_verified_connection())
     uint32_t                          number_of_failed_dials_since_verified = 0;
 
     potential_peer_record() :
@@ -85,11 +86,18 @@ namespace graphene { namespace net {
   /// old.  A record that is not, the database counts as unverified
   bool is_verified(const potential_peer_record& record);
   /// Notes in @p record that an outbound connection of ours to its endpoint completed the hello exchange, now: it is
-  /// verified, its failed dials since cleared
+  /// verified, its failed dials kept, so a connection closed for a failure after its hello still counts as one
+  void record_completed_hello(potential_peer_record& record);
+  /// Notes in @p record that an outbound connection of ours to its endpoint works, now: it is active (the periodic
+  /// refresh, the shutdown) or closed without a failure.  It is verified, its failed dials cleared
   void record_verified_connection(potential_peer_record& record);
-  /// Notes in @p record a dial of ours to its endpoint that failed: after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS
-  /// in a row since it was verified it is verified no longer
+  /// Notes in @p record a dial of ours to its endpoint that failed, refused, rejected, closed before its hello exchange
+  /// completed or closed for a failure after it: after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS in a row since
+  /// one last worked it is verified no longer
   void record_failed_dial(potential_peer_record& record);
+  /// Whether the record of an active outbound connection of ours is due for record_verified_connection(): its time
+  /// verified is GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC old or more, or it holds none
+  bool is_due_for_verified_refresh(const potential_peer_record& record);
 
   /**
    * A copy of @p error small enough to keep in a peer record or as a connection's closing reason: the text of its
@@ -132,8 +140,9 @@ namespace graphene { namespace net {
     /// Loads the records of @p databaseFilename.  Of more than GRAPHENE_NET_MAX_PEERDB_SIZE, the verified ones are kept
     /// first, then those we dialed, then those learned most recently, each source group and network at most its share
     /// as update_entry() keeps it; a file larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE is not parsed.  A
-    /// record with no time learned, as an older build wrote it, counts as learned at the earlier of its last_seen_time
-    /// and last_connection_attempt_time that is not ahead of now, or now with neither
+    /// record with no time learned or one ahead of now, as an older build wrote it, counts as learned at the earlier of
+    /// its last_seen_time and last_connection_attempt_time that is not ahead of now, or at the epoch with neither, so it
+    /// loads after the records learned at a past time and is the first unverified one evicted
     void open(const fc::path& databaseFilename);
     void close();
     void clear();
@@ -144,7 +153,7 @@ namespace graphene { namespace net {
     /// later than now and the latter cleared once it is not verified (as open() loads the records); records verified
     /// too long ago are unverified from then on.  The stored record keeps the source it was first stored with; its
     /// last_learned_time is now when it is new, or when its last_seen_time advanced and @p updatedRecord's source is not
-    /// of the stored source's group, else the stored one.  The database never holds more than
+    /// of the stored source's network (GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK), else the stored one.  The database never holds more than
     /// GRAPHENE_NET_MAX_PEERDB_SIZE records: a new endpoint past that takes the place of one the eviction guard doesn't
     /// keep, an unverified one learned least recently first, then a verified one verified least recently; one that is
     /// unverified itself takes a verified place only while fewer than GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS
