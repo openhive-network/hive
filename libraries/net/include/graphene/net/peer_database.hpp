@@ -64,7 +64,8 @@ namespace graphene { namespace net {
     /// the periodic refresh or last closed without a failure after doing so, by our clock; none while the record is
     /// unverified (see is_verified())
     fc::time_point_sec                last_verified_time;
-    /// dials of ours to the endpoint that failed since one last worked (record_verified_connection())
+    /// dials of ours to the endpoint that failed since a connection to it was last held for the refresh interval
+    /// (record_verified_connection())
     uint32_t                          number_of_failed_dials_since_verified = 0;
 
     potential_peer_record() :
@@ -85,19 +86,20 @@ namespace graphene { namespace net {
   /// Whether @p record is verified now: it holds a last_verified_time less than GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC
   /// old.  A record that is not, the database counts as unverified
   bool is_verified(const potential_peer_record& record);
-  /// Notes in @p record that an outbound connection of ours to its endpoint completed the hello exchange, now: it is
-  /// verified, its failed dials kept, so a connection closed for a failure after its hello still counts as one
+  /// Notes in @p record that an outbound connection of ours to its endpoint completed the hello exchange, now, or
+  /// closed without a failure after it, or was active at shutdown: it is verified, its failed dials kept, so a
+  /// connection closed for a failure after its hello still counts as one
   void record_completed_hello(potential_peer_record& record);
-  /// Notes in @p record that an outbound connection of ours to its endpoint works, now: it is active (the periodic
-  /// refresh, the shutdown) or closed without a failure.  It is verified, its failed dials cleared
+  /// Notes in @p record that an outbound connection of ours to its endpoint works, now: it has been active for the
+  /// periodic refresh interval.  It is verified, its failed dials cleared
   void record_verified_connection(potential_peer_record& record);
   /// Notes in @p record a dial of ours to its endpoint that failed, refused, rejected, closed before its hello exchange
   /// completed or closed for a failure after it: after GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS in a row since
   /// one last worked it is verified no longer
   void record_failed_dial(potential_peer_record& record);
   /// Whether the record of an active outbound connection of ours is due for record_verified_connection(): its time
-  /// verified is GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC old or more, or it holds none
-  bool is_due_for_verified_refresh(const potential_peer_record& record);
+  /// verified is @p interval_sec old or more, or it holds none
+  bool is_due_for_verified_refresh(const potential_peer_record& record, uint32_t interval_sec);
 
   /**
    * A copy of @p error small enough to keep in a peer record or as a connection's closing reason: the text of its
@@ -141,8 +143,9 @@ namespace graphene { namespace net {
     /// first, then those we dialed, then those learned most recently, each source group and network at most its share
     /// as update_entry() keeps it; a file larger than GRAPHENE_NET_MAXIMUM_PEERDB_FILE_READ_SIZE is not parsed.  A
     /// record with no time learned or one ahead of now, as an older build wrote it, counts as learned at the earlier of
-    /// its last_seen_time and last_connection_attempt_time that is not ahead of now, or at the epoch with neither, so it
-    /// loads after the records learned at a past time and is the first unverified one evicted
+    /// its last_seen_time and last_connection_attempt_time that is not ahead of now, or at the oldest time with neither
+    /// (one second past the epoch, which is kept when the record is written and loaded again), so it loads after the
+    /// records learned at a past time and is the first unverified one evicted
     void open(const fc::path& databaseFilename);
     void close();
     void clear();

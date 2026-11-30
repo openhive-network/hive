@@ -289,6 +289,14 @@ namespace graphene { namespace net {
       fc::from_variant(params, configuration);
       if (params.contains("maximum_connections_per_host") && !params.contains("relax_per_host_limit"))
         configuration.relax_per_host_limit = false;
+      const uint32_t refresh_interval = std::clamp<uint32_t>(configuration.verified_peer_refresh_interval, 1,
+                                                             GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC / 2);
+      if (refresh_interval != configuration.verified_peer_refresh_interval)
+      {
+        wlog("verified_peer_refresh_interval ${given} is out of range, using ${used}",
+             ("given", configuration.verified_peer_refresh_interval)("used", refresh_interval));
+        configuration.verified_peer_refresh_interval = refresh_interval;
+      }
     }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -663,6 +671,7 @@ namespace graphene { namespace net {
       uint32_t _last_reported_number_of_connections; // number of connections last reported to the client (to avoid sending duplicate messages)
 
       fc::future<void> _fetch_updated_peer_lists_loop_done;
+      fc::time_point _last_peer_list_fetch_time; /// when fetch_updated_peer_lists_loop() last asked the active peers for addresses
 
       boost::circular_buffer<uint32_t> _average_network_read_speed_seconds;
       boost::circular_buffer<uint32_t> _average_network_write_speed_seconds;
@@ -1394,27 +1403,30 @@ namespace graphene { namespace net {
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
             if (active_peer->direction == peer_connection_direction::outbound)
-              record_verified_connection(*updated_peer_record);
+              record_completed_hello(*updated_peer_record);
             _potential_peer_db.update_entry(*updated_peer_record);
           }
         }
       }
     }
 
-    // An active connection of ours works: its record's time verified is set again once it is
-    // GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC old, so a connection held longer than the lifetime keeps it
+    // An active connection of ours held for verified_peer_refresh_interval works: its record's time verified is set
+    // again once it is that old, so a connection held longer than the lifetime keeps it, and its failed dials are
+    // cleared.  Nothing else clears them
     void node_impl::refresh_verified_time_of_active_dials()
     {
       VERIFY_CORRECT_THREAD();
+      const fc::microseconds interval = fc::seconds(_node_configuration.verified_peer_refresh_interval);
       for (const peer_connection_ptr& active_peer : _active_connections)
       {
-        if (active_peer->direction != peer_connection_direction::outbound || !active_peer->dial_outcome_recorded)
+        if (active_peer->direction != peer_connection_direction::outbound || !active_peer->dial_outcome_recorded ||
+            fc::time_point::now() - active_peer->get_connection_time() < interval)
           continue;
         const fc::optional<fc::ip::endpoint> endpoint_for_db = active_peer->get_endpoint_for_db();
         if (!endpoint_for_db)
           continue;
         fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint_for_db);
-        if (updated_peer_record && is_due_for_verified_refresh(*updated_peer_record))
+        if (updated_peer_record && is_due_for_verified_refresh(*updated_peer_record, _node_configuration.verified_peer_refresh_interval))
         {
           record_verified_connection(*updated_peer_record);
           _potential_peer_db.update_entry(*updated_peer_record);
@@ -2954,7 +2966,14 @@ namespace graphene { namespace net {
     void node_impl::fetch_updated_peer_lists_loop()
     {
       dlog("start fetch_updated_peer_lists_loop");
-      std::list<peer_connection_ptr> original_active_peers(_active_connections.begin(), _active_connections.end());
+      // it runs every verified_peer_refresh_interval when that is shorter, asking for addresses no more often
+      const fc::microseconds fetch_interval = fc::minutes(GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES);
+      std::list<peer_connection_ptr> original_active_peers;
+      if (_last_peer_list_fetch_time == fc::time_point() || fc::time_point::now() - _last_peer_list_fetch_time >= fetch_interval)
+      {
+        _last_peer_list_fetch_time = fc::time_point::now();
+        original_active_peers.assign(_active_connections.begin(), _active_connections.end());
+      }
       for( const peer_connection_ptr& active_peer : original_active_peers )
       {
         try
@@ -2983,7 +3002,8 @@ namespace graphene { namespace net {
 
       if (!node_is_shutting_down() && !_fetch_updated_peer_lists_loop_done.canceled() )
          _fetch_updated_peer_lists_loop_done = schedule_task( [this](){ fetch_updated_peer_lists_loop(); },
-                                                             fc::time_point::now() + fc::minutes(GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES),
+                                                             std::min(_last_peer_list_fetch_time + fetch_interval,
+                                                                      fc::time_point::now() + fc::seconds(_node_configuration.verified_peer_refresh_interval)),
                                                              "fetch_updated_peer_lists_loop" );
       dlog("done fetch_updated_peer_lists_loop (we're not really a loop)");
     }
@@ -4491,9 +4511,10 @@ namespace graphene { namespace net {
             if (originating_peer->get_remote_endpoint())
               remember_own_endpoint(*originating_peer->get_remote_endpoint());
             remember_own_endpoint(originating_peer->get_socket().remote_endpoint());
+            // an expected outcome of the dial, no failed one (rejection_is_failure()); from a peer that is not us the
+            // rejection is not, and the close counts it as a failed dial
+            originating_peer->dial_outcome_recorded = true;
           }
-          // an expected outcome of the dial, no failed one (rejection_is_failure())
-          originating_peer->dial_outcome_recorded = true;
           move_peer_to_closing_list(originating_peer->shared_from_this());
           originating_peer->close_connection();
         }
@@ -5951,13 +5972,14 @@ namespace graphene { namespace net {
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
             // an active connection of ours worked until now unless it closed for a failure (invalid blocks, a fork we
-            // can't switch to, silence, an unexpected drop), which counts as a failed dial and verifies nothing
+            // can't switch to, silence, an unexpected drop), which counts as a failed dial and verifies nothing.  A close
+            // without a failure keeps the failed dials, which only refresh_verified_time_of_active_dials() clears
             if (originating_peer->direction == peer_connection_direction::outbound && dial_outcome_recorded_before_close)
             {
               if (originating_peer->connection_closed_by_failure)
                 record_failed_dial(*updated_peer_record);
               else
-                record_verified_connection(*updated_peer_record);
+                record_completed_hello(*updated_peer_record);
             }
             _potential_peer_db.update_entry(*updated_peer_record);
           }

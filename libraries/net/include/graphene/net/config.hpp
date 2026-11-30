@@ -134,8 +134,9 @@
  */
 #define GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC              (14 * 24 * 60 * 60)
 /**
- * How old the time verified of an active outbound connection's record grows before it is set again, its failed dials
- * cleared (peer_database's record_verified_connection()): a connection held for longer than
+ * The default of verified_peer_refresh_interval (node_configuration): how long an active outbound connection is held,
+ * and its record's time verified grows old, before that is set again and its failed dials cleared (peer_database's
+ * record_verified_connection(), which nothing else calls): a connection held for longer than
  * GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC keeps its record verified.  Checked every
  * GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES.
  * Basis: reasoned (an hour: well below the lifetime, and a connection that worked that long counts as one that works).
