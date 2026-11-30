@@ -6724,14 +6724,14 @@ BOOST_AUTO_TEST_CASE( block_request_to_peer_not_reading_asked_elsewhere_test )
 
     const fc::time_point advertised = fc::time_point::now();
     stalled->advertise( block_message_type, { id } );
-    // asked after GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS, its request waits behind the replies
-    fc::usleep( fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + 300 ) );
+    // asked at once (no peer that delivered a block is connected), its request waits behind the replies
+    fc::usleep( fc::milliseconds( 300 ) );
     other->advertise( block_message_type, { id } );
     BOOST_REQUIRE_MESSAGE( head_reaches( synced + 1 ), "head is " << get_block_num() );
     BOOST_CHECK_EQUAL( times_requested( *other, id ), 1u );
     const fc::microseconds asked_after = first_request_time( *other, id ) - advertised;
-    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 100 ).count() );
-    BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1500 ),
+    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 100 ).count() );
+    BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1500 ),
                          "the other advertiser was asked " << asked_after.count() / 1000 << " ms after the block was advertised" );
     BOOST_REQUIRE( !stalled->closed() );
     BOOST_CHECK( peer_info( *stalled )[ "block_fetching_deprioritized" ].as_bool() );
@@ -6933,6 +6933,132 @@ BOOST_AUTO_TEST_CASE( slow_first_block_advertiser_asked_after_a_faster_one_test 
     }
     require_kept( *holding );
     require_kept( *fast );
+  } );
+}
+
+/// A proven peer measured answering in 2 ms that advertises each block only once the node has it, from another peer
+/// measured slow next to it, sets the measure of slow sources until it let GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS pass
+/// GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES blocks in a row: the node waits for it that many blocks, then asks the
+/// first advertiser at once. Neither is deprioritized, struck or disconnected
+BOOST_AUTO_TEST_CASE( fast_block_source_that_never_advertises_first_stops_delaying_blocks_test )
+{
+  const uint32_t measured_from = 10;
+  const uint32_t last = measured_from + GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES + 2;
+  const std::vector< block_ptr > chain = generate_chain( last );
+  const fc::microseconds wait = fc::milliseconds( GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    // each delivers a block, so both are proven sources
+    auto remote = connect_live_peer( "first advertiser answering in 150 ms", chain );
+    remote->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto lan = connect_live_peer( "peer answering in 2 ms that advertises blocks last", chain );
+    lan->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    remote->answer_after( fetch_items_message_type, fc::milliseconds( 150 ) );
+
+    // each is measured: the other advertises the block while its copy is on the way
+    lan->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
+    lan->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *lan, id( 8 ) ) != 0; }, reply_timeout ) );
+    remote->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    remote->advertise( block_message_type, { id( 9 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *remote, id( 9 ) ) != 0; }, reply_timeout ) );
+    lan->advertise( block_message_type, { id( 9 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
+    lan->answer_after( fetch_items_message_type, fc::milliseconds( 2 ) );
+    BOOST_REQUIRE_GT( peer_info( *remote )[ "block_delivery_ms" ].as_int64(),
+                      GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR * peer_info( *lan )[ "block_delivery_ms" ].as_int64() + GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS );
+
+    for( uint32_t num = measured_from; num <= last; ++num )
+    {
+      BOOST_TEST_CONTEXT( "block " << num )
+      {
+        const fc::time_point advertised = fc::time_point::now();
+        remote->advertise( block_message_type, { id( num ) } );
+        BOOST_REQUIRE_MESSAGE( head_reaches( num ), "head is " << get_block_num() );
+        lan->advertise( block_message_type, { id( num ) } );
+        const fc::microseconds asked_after = first_request_time( *remote, id( num ) ) - advertised;
+        if( num < measured_from + GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES )
+          BOOST_CHECK_GE( asked_after.count(), ( wait - fc::milliseconds( 20 ) ).count() );
+        else
+          BOOST_CHECK_MESSAGE( asked_after < fc::microseconds( wait.count() / 2 ),
+                               "the first advertiser was asked " << asked_after.count() / 1000 << " ms after it advertised the block" );
+        BOOST_CHECK_EQUAL( times_requested( *lan, id( num ) ), 0u );
+      }
+    }
+    for( const test_peer* peer : { remote.get(), lan.get() } )
+    {
+      const fc::variant_object info = peer_info( *peer );
+      BOOST_CHECK( !info[ "block_fetching_deprioritized" ].as_bool() );
+      BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 0u );
+      require_kept( *peer );
+    }
+  } );
+}
+
+/// On a slow link every copy of a block comes past its request's deadline: the first source asked is deprioritized at
+/// the first request's deadline, and the one asked then by its copy coming past the second's, after the first copy.
+/// With no proven peer connected that is not deprioritized, a block is asked of its first advertiser at once, not after
+/// GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS. Neither is struck or disconnected
+BOOST_AUTO_TEST_CASE( block_asked_at_once_while_every_proven_source_is_deprioritized_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 10 );
+  const fc::microseconds answers_in = fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 100 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    // each delivers a block, so both are proven sources
+    auto first = connect_live_peer( "first advertiser on a slow link", chain );
+    first->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto second = connect_live_peer( "second advertiser on a slow link", chain );
+    second->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    first->answer_after( fetch_items_message_type, answers_in );
+    second->answer_after( fetch_items_message_type, answers_in );
+    const auto deprioritized = [&]( const test_peer& peer ) { return peer_info( peer )[ "block_fetching_deprioritized" ].as_bool(); };
+
+    first->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *first, id( 8 ) ) != 0; }, reply_timeout ) );
+    second->advertise( block_message_type, { id( 8 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    BOOST_REQUIRE_EQUAL( times_requested( *second, id( 8 ) ), 1u );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return deprioritized( *first ) && deprioritized( *second ); }, answers_in + fc::seconds( 2 ) ),
+                           "the sources were not both deprioritized" );
+
+    for( uint32_t num = 9; num <= 10; ++num )
+    {
+      BOOST_TEST_CONTEXT( "block " << num )
+      {
+        const fc::time_point advertised = fc::time_point::now();
+        first->advertise( block_message_type, { id( num ) } );
+        fc::usleep( fc::milliseconds( 20 ) );
+        second->advertise( block_message_type, { id( num ) } );
+        BOOST_REQUIRE_MESSAGE( head_reaches( num ), "head is " << get_block_num() );
+        BOOST_CHECK_EQUAL( times_requested( *first, id( num ) ), 1u );
+        fc::time_point asked = first_request_time( *first, id( num ) );
+        if( times_requested( *second, id( num ) ) != 0 )
+          asked = std::min( asked, first_request_time( *second, id( num ) ) );
+        const fc::microseconds asked_after = asked - advertised;
+        BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS / 2 ),
+                             "the block was first asked for " << asked_after.count() / 1000 << " ms after it was advertised" );
+        // the later copy has come
+        BOOST_REQUIRE( wait_until( [&]() { return deprioritized( *first ) && deprioritized( *second ); }, answers_in + fc::seconds( 2 ) ) );
+        fc::usleep( answers_in );
+      }
+    }
+    for( const test_peer* peer : { first.get(), second.get() } )
+    {
+      BOOST_CHECK_EQUAL( peer_info( *peer )[ "withholding_strikes" ].as_uint64(), 0u );
+      require_kept( *peer );
+    }
   } );
 }
 
