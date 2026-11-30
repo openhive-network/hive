@@ -83,9 +83,10 @@ namespace hive { namespace chain {
      *        stored: refused (block_flow_control::on_fork_refuse()) when the block control refuses such blocks
      *        quietly, left to fail when applied otherwise.  A block on another branch, or one that doesn't link,
      *        unless signed with the key of a witness of the current or the next schedule, is kept unchecked
-     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()); one of a sync
-     *        (block_flow_control::is_sync_block()) is kept so within the budget of such blocks, and one not stored
-     *        throws unlinkable_block_exception, so that it is asked for again.  A block linked by the pushed one
+     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()); one of a sync whose peer listed
+     *        it in a chain longer than ours (block_flow_control::get_sync_reach()) is kept so within the budget of
+     *        such blocks, and one not stored throws unlinkable_block_exception, so that it is asked for again, or
+     *        sync_block_budget_exception when the budget has no room for it.  A block linked by the pushed one
      *        that builds on the head once its parent is applied and doesn't match is removed with the blocks built on
      *        it, without an exception.  Without skip_witness_signature only.
      *        A block that builds on a block removed as one that can't be applied (fork_database::is_discarded_block()),
@@ -123,7 +124,9 @@ namespace hive { namespace chain {
      *         or applied, the head of the fork database is the original head again and the blocks of the new branch
      *         (and any built on them) are removed from it. False as well, without an exception, if the switch failed
      *         at a block kept unchecked (fork_item::unchecked) other than the pushed block, unless the pushed block was
-     *         applied below it and stays applied: true then. True if the switch was made; a switch that failed
+     *         applied below it and stays applied: true then. Not for a pushed sync block (block_flow_control::
+     *         is_sync_block()) above the failed one: its peer listed the failed block in its chain, so the switch
+     *         throws. True if the switch was made; a switch that failed
      *         otherwise throws. A switch that fails removes the failed block and every
      *         block built on it, and goes back to the original branch when that is longer than what was applied and
      *         can still be restored.
@@ -146,9 +149,9 @@ namespace hive { namespace chain {
     bool is_signed_by_scheduled_witness( const full_block_type& full_block ) const;
     /// Logs, once per height, that @p full_block, built on the head, is not applied: its producer signature doesn't match
     void log_refused_block( const full_block_type& full_block );
-    /// Stores @p full_block in the fork database (see fork_database::push_block()), by sync if @p block_ctrl is one of
-    /// a sync; nothing if it was dropped
-    /// @throws unlinkable_block_exception if it was dropped, unchecked, and of a sync
+    /// Stores @p full_block in the fork database (see fork_database::push_block()), with the reach of the chain its
+    /// peer listed it in if @p block_ctrl is one of a sync; nothing if it was dropped
+    /// @throws unlinkable_block_exception or sync_block_budget_exception as fork_database::push_block()
     item_ptr store_in_fork_db( const std::shared_ptr<full_block_type>& full_block, const block_flow_control& block_ctrl,
                                bool unchecked );
     /// Refuses the switch to the branch of @p new_head_block_id, making the original head the head again

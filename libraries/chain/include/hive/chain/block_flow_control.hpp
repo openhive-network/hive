@@ -192,6 +192,8 @@ public:
   virtual bool refuses_mismatched_signature_quietly() const { return false; }
   /// whether the block was requested from a peer as part of a sync (see fork_database::push_block())
   virtual bool is_sync_block() const { return false; }
+  /// of a sync block, the highest block number of the chain the peer listed it in; 0 for any other
+  virtual uint32_t get_sync_reach() const { return 0; }
   const fc::exception_ptr& get_exception() const { return except; }
   void rethrow_if_exception() const { if( except ) except->dynamic_rethrow_exception(); }
 
@@ -293,7 +295,10 @@ private:
 class sync_block_flow_control : public p2p_block_flow_control
 {
 public:
-  using p2p_block_flow_control::p2p_block_flow_control;
+  /// @p _sync_reach: the highest block number of the chain the peer listed the block in, from the block ids it sent and
+  /// the count of ids it said follow them
+  sync_block_flow_control( const std::shared_ptr<full_block_type>& _block, uint32_t _skip, uint32_t _sync_reach )
+    : p2p_block_flow_control( _block, _skip ), sync_reach( _sync_reach ) {}
   virtual ~sync_block_flow_control() = default;
 
   virtual void on_worker_done( appbase::application& app ) const override;
@@ -302,9 +307,12 @@ public:
   virtual bool refuses_mismatched_signature_quietly() const override { return false; }
 
   virtual bool is_sync_block() const override { return true; }
+  virtual uint32_t get_sync_reach() const override { return sync_reach; }
 
 private:
   virtual const char* buffer_type() const override final { return "sync"; }
+
+  uint32_t sync_reach;
 };
 
 /**

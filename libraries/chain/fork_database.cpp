@@ -47,7 +47,7 @@ void fork_database::start_block(const std::shared_ptr<full_block_type>& full_blo
   * Pushes the block into the fork database and caches it if it doesn't link
   */
 shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked,
-                                                bool by_sync)
+                                                uint32_t sync_reach)
 {
   // A block whose producer name is longer than any account name can never be applied.  Refuse it before it is
   // stored, linked or not: the walks over stored blocks (get_last_block_generated_by_each_witness() and the
@@ -60,12 +60,18 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
   auto item = std::make_shared<fork_item>(full_block);
   item->unchecked = unchecked;
   item->release_pending = unchecked;
-  item->by_sync = unchecked && by_sync;
-  return with_write_lock([&]() {
+  item->sync_reach = unchecked ? sync_reach : 0;
+  push_outcome outcome = push_outcome::stored;
+  uint64_t sync_block_bytes = 0;
+  uint64_t sync_block_budget = 0;
+  const item_ptr new_head = with_write_lock([&]() {
     item->stored_order = _next_stored_order++;
     try 
     {
-      if (!_push_block(item))
+      outcome = _push_block(item);
+      sync_block_bytes = _sync_block_bytes;
+      sync_block_budget = _sync_block_budget;
+      if (outcome != push_outcome::stored)
         return item_ptr();
     }
     catch (const unlinkable_block_exception&)
@@ -89,6 +95,15 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
     }
     return _head;
   });
+  // the p2p layer takes a sync block that doesn't link as one not received yet, and asks for it again
+  HIVE_ASSERT(outcome != push_outcome::sync_block_not_stored, unlinkable_block_exception,
+              "Unchecked sync block ${block_id} (#${block_num}) not stored: its parent is not stored, or no unchecked sync "
+              "block at its height can make room for it", ("block_id", item->get_block_id())("block_num", item->get_block_num()));
+  HIVE_ASSERT(outcome != push_outcome::over_sync_block_budget, sync_block_budget_exception,
+              "Unchecked sync block ${block_id} (#${block_num}) not stored: the unchecked sync blocks stored take ${bytes} of "
+              "their ${budget} bytes", ("block_id", item->get_block_id())("block_num", item->get_block_num())
+              ("bytes", sync_block_bytes)("budget", sync_block_budget));
+  return new_head;
 }
 
 template< typename Iterator >
@@ -119,27 +134,64 @@ bool fork_database::remove_unchecked_block(fork_multi_index_type& index, Iterato
   return true;
 }
 
-bool fork_database::has_room_for_sync_block(const item_ptr& item)
+bool fork_database::remove_sync_branch_reached_by_head(const item_ptr& item)
 {
-  if (_index.get<by_sync_block_num>().count(item->get_block_num()) >= MAX_UNCHECKED_BLOCKS_PER_HEIGHT)
+  // A branch whose peers listed it in a chain no longer than ours now, our head having grown since: one the switch
+  // to it needs no more of, as only a longer chain is switched to. @p item's chain reaches above the head, so further.
+  // The head's own branch is never one of them: what of it was stored unchecked was checked as it was applied.
+  if (!_head)
     return false;
+  const uint32_t block_num = item->get_block_num();
+  const uint32_t head_block_num = _head->get_block_num();
+  const item_ptr main_branch_block = walk_main_branch_to_num_unlocked(block_num);
+  const auto [ begin, end ] = _index.get<by_sync_block_num>().equal_range(block_num);
+  item_ptr oldest;
+  for (auto itr = begin; itr != end; ++itr)
+  {
+    const item_ptr& candidate = *itr;
+    if (candidate->sync_reach <= head_block_num && candidate != main_branch_block &&
+        (!oldest || candidate->stored_order < oldest->stored_order))
+      oldest = candidate;
+  }
+  if (!oldest)
+    return false;
+  // the lower blocks only that branch builds on go with it, but not the parent of @p item
+  item_ptr first = oldest;
+  const auto& children = _index.get<by_previous>();
+  for (item_ptr prev = first->prev.lock();
+       prev && prev->by_sync && prev->unchecked && prev->get_block_id() != item->previous_id() &&
+       children.count(prev->get_block_id()) == 1;
+       prev = prev->prev.lock())
+    first = prev;
+  dlog("Removing unchecked sync blocks from ${id} (#${num}), listed in a chain reaching #${reach}, not above the head, "
+       "to make room for unchecked sync block ${new_id} (#${new_num}), listed in a chain reaching #${new_reach}",
+       ("id", first->get_block_id())("num", first->get_block_num())("reach", oldest->sync_reach)
+       ("new_id", item->get_block_id())("new_num", block_num)("new_reach", item->sync_reach));
+  discard_branch_unlocked(first->get_block_id(), false);
+  return true;
+}
+
+fork_database::push_outcome fork_database::make_room_for_sync_block(const item_ptr& item)
+{
+  if (_index.get<by_sync_block_num>().count(item->get_block_num()) >= MAX_UNCHECKED_BLOCKS_PER_HEIGHT &&
+      !remove_sync_branch_reached_by_head(item))
+    return push_outcome::sync_block_not_stored;
   if (_sync_block_bytes + item->get_sync_block_bytes() <= _sync_block_budget)
-    return true;
+    return push_outcome::stored;
   const fc::time_point now = fc::time_point::now();
   if (now - _last_sync_block_budget_log_time >= fc::seconds(SYNC_BLOCK_BUDGET_LOG_INTERVAL_SECONDS))
   {
     _last_sync_block_budget_log_time = now;
-    wlog("Not storing unchecked sync block ${id} (#${num}) for now: the unchecked blocks stored by sync take ${bytes} of "
-         "their ${budget} bytes (sync-unchecked-blocks-budget); it is requested again once they take less",
+    wlog("Not storing unchecked sync block ${id} (#${num}): the unchecked blocks stored by sync take ${bytes} of their "
+         "${budget} bytes (sync-unchecked-blocks-budget). A split whose blocks from the fork point to one above our head "
+         "take more than that can't be switched to until sync-unchecked-blocks-budget is raised",
          ("id", item->get_block_id())("num", item->get_block_num())("bytes", _sync_block_bytes)("budget", _sync_block_budget));
   }
-  return false;
+  return push_outcome::over_sync_block_budget;
 }
 
 bool fork_database::make_room_for_unchecked_block(fork_multi_index_type& index, const item_ptr& item)
 {
-  if (item->by_sync)
-    return has_room_for_sync_block(item);
   const uint32_t block_num = item->get_block_num();
   if (_head && block_num > _head->get_block_num() + MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD)
     return false;
@@ -156,7 +208,7 @@ bool fork_database::make_room_for_unchecked_block(fork_multi_index_type& index, 
   return true;
 }
 
-bool fork_database::_push_block(const item_ptr& item)
+fork_database::push_outcome fork_database::_push_block(const item_ptr& item)
 {
   if (_head) // make sure the block is within the range that we are caching
   {
@@ -172,6 +224,9 @@ bool fork_database::_push_block(const item_ptr& item)
                 "attempting to push a block that is too old",
                 ("item->num", item->get_block_num())("head", _head->get_block_num())("max_size", _max_size));
   }
+  // only a chain longer than ours is ever switched to, so only the blocks of one are stored past the bounds of the
+  // other unchecked blocks
+  item->by_sync = item->unchecked && item->sync_reach > (_head ? _head->get_block_num() : 0);
   //if we can't link the new item all the way back to genesis block,
   // throw an unlinkable block exception
   if (_head && item->previous_id() != block_id_type())
@@ -180,18 +235,30 @@ bool fork_database::_push_block(const item_ptr& item)
     auto itr = index.find(item->previous_id());
     // a sync brings a branch's blocks in order, so this one builds on a block that wasn't stored; it is asked for again
     if (itr == index.end() && item->by_sync)
-      return false;
+      return push_outcome::sync_block_not_stored;
     if (itr == index.end() && item->unchecked && !make_room_for_unchecked_block(_unlinked_index, item))
-      return false;
+      return push_outcome::dropped;
     HIVE_ASSERT(itr != index.end(), unlinkable_block_exception, "block does not link to known chain");
     FC_ASSERT(!(*itr)->invalid);
     item->prev = *itr;
   }
-  if (item->unchecked && !make_room_for_unchecked_block(_index, item))
-    return false;
+  if (item->by_sync)
+  {
+    const push_outcome room = make_room_for_sync_block(item);
+    if (room != push_outcome::stored)
+      return room;
+  }
+  else if (item->unchecked && !make_room_for_unchecked_block(_index, item))
+    return push_outcome::dropped;
   
   if (_index.insert(item).second)
+  {
     _sync_block_bytes += item->get_sync_block_bytes();
+    // the chain a block was listed in reaches as far for the blocks it builds on
+    if (item->by_sync)
+      for (item_ptr prev = item->prev.lock(); prev && prev->by_sync && prev->sync_reach < item->sync_reach; prev = prev->prev.lock())
+        prev->sync_reach = item->sync_reach;
+  }
   // stored again, so what builds on it may be stored too
   if (_discarded_block_id_set.erase(item->get_block_id()))
     _discarded_block_ids.erase(std::find(_discarded_block_ids.begin(), _discarded_block_ids.end(), item->get_block_id()));
@@ -201,7 +268,7 @@ bool fork_database::_push_block(const item_ptr& item)
     _head = item;
 
   _push_next(item); // check for any unlinked blocks that can now be linked to our fork
-  return true;
+  return push_outcome::stored;
 }
 
 shared_ptr<fork_item> fork_database::head()const 
@@ -655,24 +722,29 @@ void fork_database::discard_branch(const block_id_type& first_block_id, item_ptr
 {
   with_write_lock( [&]() {
     _head = std::move( new_head );
-    std::vector<block_id_type> to_remove{ first_block_id };
-    while( !to_remove.empty() )
-    {
-      const block_id_type id = to_remove.back();
-      to_remove.pop_back();
-      // a block that doesn't link yet may build on any of them as well
-      for( fork_multi_index_type* index : { &_index, &_unlinked_index } )
-      {
-        const auto& prev_idx = index->get<by_previous>();
-        for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
-          to_remove.push_back( (*itr)->get_block_id() );
-      }
-      erase_linked_block( id );
-      _unlinked_index.get<block_id>().erase( id );
-      if( lasting )
-        remember_discarded_block( id );
-    }
+    discard_branch_unlocked( first_block_id, lasting );
   });
+}
+
+void fork_database::discard_branch_unlocked(const block_id_type& first_block_id, bool lasting)
+{
+  std::vector<block_id_type> to_remove{ first_block_id };
+  while( !to_remove.empty() )
+  {
+    const block_id_type id = to_remove.back();
+    to_remove.pop_back();
+    // a block that doesn't link yet may build on any of them as well
+    for( fork_multi_index_type* index : { &_index, &_unlinked_index } )
+    {
+      const auto& prev_idx = index->get<by_previous>();
+      for( auto [ itr, end ] = prev_idx.equal_range( id ); itr != end; ++itr )
+        to_remove.push_back( (*itr)->get_block_id() );
+    }
+    erase_linked_block( id );
+    _unlinked_index.get<block_id>().erase( id );
+    if( lasting )
+      remember_discarded_block( id );
+  }
 }
 
 uint32_t fork_database::get_last_irreversible_block_num() const

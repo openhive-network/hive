@@ -617,6 +617,7 @@ while most inbound peers come from one host, the warning that reports either nam
 | - | `peer_expansion_timeout` | 90 | s | peer expansion, N s: 1. starts when behind (60 s) and no peer delivered a block for N; 2. keeps every peer and dials up to 4 extra, preferring new hosts, for N; 3. an old peer delivers: keep them all; else a dialed peer delivers: close one old peer that delivered nothing per dialed one that did, down to desired at most; none: close the extras; 4. next trial N after; 0 = off |
 | - | `silent_peer_disconnect_timeout` | 1800 | s | silent-peer replacement window; 0 = off |
 | - | `active_ignored_request_timeout_microseconds` | 6,000,000 | us | request timeout |
+| - | `sync_block_budget_pause_seconds` | 30 | s | how long sync with a peer pauses when its sync block didn't fit `sync-unchecked-blocks-budget`; see below |
 | `p2p-transaction-flush-delay-us` | `transaction_flush_delay_microseconds` | 1000 | us | how long transaction traffic waits to share a write |
 | `p2p-fetch-items-minimum-interval-us` | `fetch_items_minimum_interval_microseconds` | 5000 | us | minimum time between transaction-triggered fetch passes |
 | `p2p-max-transactions-in-flight` | `maximum_transactions_in_flight` | 10000 | transactions | safety cap on transactions awaiting validation; stops fetching, never reading |
@@ -631,19 +632,29 @@ while most inbound peers come from one host, the warning that reports either nam
 A block on a branch other than ours whose producer signature can't be checked against our state (its producer is not
 in our current or next schedule, or its key is not the one our state has) is kept unchecked: not relayed, not counted
 as a vote, until the node switches to its branch and applies it. A block received live is held to the fork database's
-bounds of such blocks (`MAX_UNCHECKED_BLOCKS_PER_HEIGHT` 4, `MAX_UNCHECKED_BLOCKS` 128, at most
-`MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD` 32 above our head). A sync block (one `handle_block()` gets with `sync_mode`)
-whose parent is stored and linked is not: those blocks are kept at most 4 at one height among themselves (a sync stores
-one branch, each branch at a height being a fork head the irreversibility check walks) and are bounded by
+bounds of such blocks (`MAX_UNCHECKED_BLOCKS_PER_HEIGHT` 4, the oldest one no block builds on giving way to a new one;
+`MAX_UNCHECKED_BLOCKS` 128; at most `MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD` 32 above our head). So is a sync block (one
+`handle_block()` gets with `sync_mode`) of a chain that doesn't reach above our head: the node passes the client the
+reach of the chain the peers listed the block in (the last block id they offered and the count of ids they said follow
+it), and only a chain longer than ours is ever switched to. A sync block of a longer chain whose parent is stored and
+linked is not held to those bounds: such blocks are kept at most 4 at one height among themselves (each branch at a
+height being a fork head the irreversibility check walks), and when a height has 4 already, the oldest of them whose
+chain our head has reached since is removed with its branch to make room; they are bounded by
 `sync-unchecked-blocks-budget` in all, by serialized block size, so a longer branch of any length can be stored up to
 where it is longer than ours, and the node switches to it then; its later blocks build on our head and are applied as
-they come. A sync block past either bound, or whose parent is not stored, is not stored and is reported to the node as
-one that doesn't link: the node asks the peer for block ids again and requests the block again, without blaming the
-peer, and nothing stored of the branch is removed for it, so what is stored is always the branch's lowest part, linked
-to our chain. The budget frees as stored blocks are applied by a
-switch, fall below the last irreversible block or are removed as failed. A switch needs the budget to hold the branch's
-unchecked blocks up to one block above our head; the default holds 4096 blocks of 64 KiB. Reaching the budget is
-logged once a minute at most.
+they come. A sync block of such a chain whose parent is not stored, or that finds no room at its height, is not stored
+and is reported to the node as one that doesn't link: the node asks the peer for block ids again and requests the block
+again, without blaming the peer; the "could not link sync block" warning is logged once a minute at most, with a count.
+A sync block that doesn't fit the budget is reported as such: the node pauses sync with the peers that offered it for
+`sync_block_budget_pause_seconds` (30 s) and then starts sync with them anew. Nothing stored of the branch is removed
+for either, so what is stored is always the branch's lowest part, linked to our chain. The budget frees as stored blocks
+are applied by a switch, fall below the last irreversible block or are removed as failed; a switch needs the budget to
+hold the branch's unchecked blocks up to one block above our head, so a split larger than that can't be switched to
+until the budget is raised (the default holds 4096 blocks of 64 KiB; a budget below the largest block, 2 MiB, is refused
+at start). Reaching the budget is logged, naming the option, once a minute at most. When a switch to such a branch fails
+at a block below the sync block that completed it, the failed block is removed with every block built on it and the
+switch is treated as a failure of that sync block, so the peers that offered it are handled as for any invalid sync
+block; a block received live that fails so is still refused without blaming its peer.
 
 `node_config.json` in the p2p data directory keeps the node's key and the values the operator set: the listening
 settings set through the node's API (`p2p-endpoint` sets them at each start) and any field written into the file by

@@ -548,13 +548,13 @@ BOOST_AUTO_TEST_CASE( fork_database_makes_room_for_unchecked_blocks )
   }
 }
 
-/// An unchecked block of a sync on a stored parent is held to the byte budget of such blocks, and to
-/// MAX_UNCHECKED_BLOCKS_PER_HEIGHT among them, instead of the bounds of the other unchecked blocks: a branch of more
-/// than MAX_UNCHECKED_BLOCKS of them is stored whole, linked, while the same blocks stored live are held to those
-/// bounds. None of them counts as a block of the witness it names. Past the
-/// budget a sync block is dropped, and nothing stored is removed for it; the room comes back as stored blocks are
-/// checked, removed with their branch or fall out of the fork database's window. An unchecked sync block whose parent
-/// is not stored is dropped.
+/// An unchecked block of a sync listed in a chain longer than the head's, on a stored parent, is held to the byte
+/// budget of such blocks, and to MAX_UNCHECKED_BLOCKS_PER_HEIGHT among them, instead of the bounds of the other
+/// unchecked blocks: a branch of more than MAX_UNCHECKED_BLOCKS of them is stored whole, linked, while the same blocks
+/// stored live are held to those bounds. None of them counts as a block of the witness it names. Past the budget a sync
+/// block is not stored (sync_block_budget_exception), and nothing stored is removed for it; the room comes back as
+/// stored blocks are checked, removed with their branch or fall out of the fork database's window. An unchecked sync
+/// block whose parent is not stored, or that finds its height full, is not stored (unlinkable_block_exception).
 BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
 {
   try {
@@ -567,6 +567,9 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
     for( block_id_type previous = root->get_block_id(); side_branch.size() < 200; previous = side_branch.back()->get_block_id() )
       side_branch.push_back( empty_block_on( previous, "syncproducer" ) );
     BOOST_REQUIRE_GT( side_branch.size(), fork_database::MAX_UNCHECKED_BLOCKS );
+    // the side branch as a sync's peer lists it, longer than the main branch
+    const uint32_t reach = side_branch.back()->get_block_num();
+    BOOST_REQUIRE_GT( reach, main_branch.back()->get_block_num() );
     const auto set_up = [&]( fork_database& fork_db )
     {
       fork_db.start_block( root );
@@ -615,7 +618,7 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
       set_up( fork_db );
       for( const auto& block : side_branch )
       {
-        BOOST_REQUIRE( fork_db.push_block( block, true, true ) );
+        BOOST_REQUIRE( fork_db.push_block( block, true, reach ) );
         BOOST_REQUIRE( fork_db.is_unchecked_block( block->get_block_id() ) );
       }
       BOOST_CHECK( fork_db.head()->get_block_id() == side_branch.back()->get_block_id() );
@@ -626,15 +629,16 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
       BOOST_CHECK( last_block_by_witness.at( HIVE_INIT_MINER_NAME ) == main_branch.back()->get_block_id() );
 
       // a height with a block of the branch takes MAX_UNCHECKED_BLOCKS_PER_HEIGHT - 1 more, whatever the other
-      // unchecked blocks there; one more is dropped
+      // unchecked blocks there; one more is not stored, the branch on the head's being no branch to make room
       const auto capped = empty_block_on( main_branch[ 8 ]->get_block_id(), "capped" );
       fork_db.push_block( capped, true );
       BOOST_REQUIRE( fork_db.is_unchecked_block( capped->get_block_id() ) );
       std::vector< std::shared_ptr<full_block_type> > siblings;
       for( uint32_t i = 0; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
         siblings.push_back( empty_block_on( main_branch[ 8 ]->get_block_id(), "sibling" + std::to_string( i ) ) );
-      for( size_t i = 0; i < siblings.size(); ++i )
-        BOOST_CHECK_EQUAL( (bool)fork_db.push_block( siblings[ i ], true, true ), i + 1 < siblings.size() );
+      for( size_t i = 0; i + 1 < siblings.size(); ++i )
+        BOOST_CHECK( fork_db.push_block( siblings[ i ], true, reach + 1 ) );
+      BOOST_CHECK_THROW( fork_db.push_block( siblings.back(), true, reach + 1 ), unlinkable_block_exception );
       BOOST_CHECK( !fork_db.is_known_block( siblings.back()->get_block_id() ) );
       BOOST_CHECK( fork_db.is_known_block( capped->get_block_id() ) );
     }
@@ -646,7 +650,26 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
       fork_db.set_sync_block_budget( budget );
       for( size_t i = 0; i < 60; ++i )
       {
-        BOOST_CHECK_EQUAL( (bool)fork_db.push_block( side_branch[ i ], true, true ), i < 50 );
+        if( i < 50 )
+          BOOST_CHECK( fork_db.push_block( side_branch[ i ], true, reach ) );
+        else if( i == 50 )
+          BOOST_CHECK_THROW( fork_db.push_block( side_branch[ i ], true, reach ), sync_block_budget_exception );
+        else
+        {
+          // its parent is not stored
+          try
+          {
+            fork_db.push_block( side_branch[ i ], true, reach );
+            BOOST_ERROR( "block " << i << " stored" );
+          }
+          catch( const sync_block_budget_exception& )
+          {
+            BOOST_ERROR( "block " << i << " refused for the budget" );
+          }
+          catch( const unlinkable_block_exception& )
+          {
+          }
+        }
         BOOST_CHECK_LE( fork_db.get_sync_block_bytes(), budget );
       }
       for( size_t i = 0; i < 60; ++i )
@@ -657,11 +680,11 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
       // a block checked as it is applied leaves the budget, and the next block then fits
       BOOST_REQUIRE( fork_db.mark_checked( side_branch[ 0 ]->get_block_id() ) );
       BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(), bytes_of( 1, 50 ) );
-      BOOST_REQUIRE( fork_db.push_block( side_branch[ 50 ], true, true ) );
+      BOOST_REQUIRE( fork_db.push_block( side_branch[ 50 ], true, reach ) );
       BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(), bytes_of( 1, 51 ) );
       BOOST_CHECK_EQUAL( held_bytes( fork_db ), fork_db.get_sync_block_bytes() );
-      // the block above the one dropped arrives before it: not stored, the budget left alone
-      BOOST_CHECK( !fork_db.push_block( side_branch[ 52 ], true, true ) );
+      // the block above the one not stored arrives before it: not stored, the budget left alone
+      BOOST_CHECK_THROW( fork_db.push_block( side_branch[ 52 ], true, reach ), unlinkable_block_exception );
       BOOST_CHECK( !fork_db.is_known_block( side_branch[ 52 ]->get_block_id() ) );
       BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(), bytes_of( 1, 51 ) );
 
@@ -682,6 +705,99 @@ BOOST_AUTO_TEST_CASE( fork_database_holds_sync_blocks_to_their_budget )
       fork_db.reset();
       BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(), 0u );
     }
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// An unchecked block of a sync listed in a chain that doesn't reach above the head is held to the bounds of the other
+/// unchecked blocks. At a height with MAX_UNCHECKED_BLOCKS_PER_HEIGHT blocks stored by_sync, one of a chain reaching
+/// above the head takes the place of the oldest of them whose chain the head has reached since, which goes with the
+/// blocks built on it and the lower blocks only it builds on; while their chains reach above the head, none of them
+/// gives way.
+BOOST_AUTO_TEST_CASE( fork_database_stores_sync_blocks_by_the_reach_of_their_chain )
+{
+  try {
+    const auto root = empty_block_on( block_id_type(), HIVE_INIT_MINER_NAME );
+    std::vector< std::shared_ptr<full_block_type> > main_branch{ root };
+    const auto extend_main_branch = [&]( size_t length )
+    {
+      while( main_branch.size() < length )
+        main_branch.push_back( empty_block_on( main_branch.back()->get_block_id(), HIVE_INIT_MINER_NAME ) );
+    };
+    extend_main_branch( 150 );
+    const auto branch_on_root = [&]( const std::string& producer, size_t length )
+    {
+      std::vector< std::shared_ptr<full_block_type> > branch;
+      for( block_id_type previous = root->get_block_id(); branch.size() < length; previous = branch.back()->get_block_id() )
+        branch.push_back( empty_block_on( previous, producer ) );
+      return branch;
+    };
+    fork_database fork_db;
+    fork_db.start_block( root );
+    for( size_t i = 1; i < main_branch.size(); ++i )
+      fork_db.push_block( main_branch[ i ] );
+    const auto head = [&]() { return fork_db.fetch_block( main_branch.back()->get_block_id() ); };
+
+    const auto not_longer = branch_on_root( "notlonger", 200 );
+    for( const auto& block : not_longer )
+    {
+      try
+      {
+        fork_db.push_block( block, true, main_branch.back()->get_block_num() );
+      }
+      catch( const unlinkable_block_exception& )
+      {
+        // stored among the blocks that don't link: its parent was dropped
+      }
+    }
+    for( size_t i = 0; i < not_longer.size(); ++i )
+      BOOST_CHECK_EQUAL( (bool)fork_db.fetch_block( not_longer[ i ]->get_block_id(), true ), i < fork_database::MAX_UNCHECKED_BLOCKS );
+    BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(), 0u );
+    fork_db.discard_branch( not_longer.front()->get_block_id(), head(), false );
+
+    const uint32_t reach = main_branch.back()->get_block_num() + 10;
+    std::vector< std::vector< std::shared_ptr<full_block_type> > > filling;
+    for( uint32_t b = 0; b < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++b )
+    {
+      filling.push_back( branch_on_root( "filling" + std::to_string( b ), 20 ) );
+      for( const auto& block : filling.back() )
+        BOOST_REQUIRE( fork_db.push_block( block, true, reach ) );
+    }
+    const auto longer = branch_on_root( "longer", 200 );
+    const uint32_t longer_reach = longer.back()->get_block_num();
+    BOOST_CHECK_THROW( fork_db.push_block( longer.front(), true, longer_reach ), unlinkable_block_exception );
+    BOOST_CHECK( !fork_db.is_known_block( longer.front()->get_block_id() ) );
+
+    const auto bytes_of = [&]( const std::vector< std::shared_ptr<full_block_type> >& blocks, size_t end )
+    {
+      uint64_t bytes = 0;
+      for( size_t i = 0; i < end; ++i )
+        bytes += blocks[ i ]->get_uncompressed_block_size();
+      return bytes;
+    };
+    uint64_t filling_bytes = 0;
+    for( const auto& branch : filling )
+      filling_bytes += bytes_of( branch, branch.size() );
+    BOOST_REQUIRE_EQUAL( fork_db.get_sync_block_bytes(), filling_bytes );
+
+    // the head reaches as far as their chains
+    const size_t old_length = main_branch.size();
+    extend_main_branch( reach );
+    for( size_t i = old_length; i < main_branch.size(); ++i )
+      fork_db.push_block( main_branch[ i ] );
+    BOOST_REQUIRE_EQUAL( fork_db.head()->get_block_num(), reach );
+
+    for( size_t i = 0; i < 30; ++i )
+      BOOST_REQUIRE( fork_db.push_block( longer[ i ], true, longer_reach ) );
+    for( const auto& block : filling.front() )
+      BOOST_CHECK( !fork_db.is_known_block( block->get_block_id() ) );
+    for( size_t b = 1; b < filling.size(); ++b )
+      for( const auto& block : filling[ b ] )
+        BOOST_CHECK( fork_db.is_known_block( block->get_block_id() ) );
+    BOOST_CHECK_EQUAL( fork_db.get_sync_block_bytes(),
+                       filling_bytes - bytes_of( filling.front(), filling.front().size() ) + bytes_of( longer, 30 ) );
   } catch (fc::exception& e) {
     edump((e.to_detail_string()));
     throw;
@@ -2180,7 +2296,8 @@ BOOST_AUTO_TEST_CASE( block_on_head_with_mismatched_signature_is_refused )
     BOOST_CHECK_EQUAL( finished.count, 0u );
 
     {
-      recording_block_flow_control< sync_block_flow_control > block_ctrl( mismatched.front(), database::skip_nothing );
+      recording_block_flow_control< sync_block_flow_control > block_ctrl( mismatched.front(), database::skip_nothing,
+                                                                           mismatched.front()->get_block_num() );
       BOOST_CHECK_THROW( chain_plugin2.push_block( block_ctrl ), fc::exception );
       BOOST_CHECK( !block_ctrl.refused() );
       BOOST_CHECK( !fixture2.get_block_reader().is_known_block( mismatched.front()->get_block_id() ) );
@@ -2926,6 +3043,15 @@ namespace
     return branch;
   }
 
+  /// The serialized size of @p blocks in all
+  uint64_t bytes_of_blocks( const std::vector< std::shared_ptr<full_block_type> >& blocks )
+  {
+    uint64_t bytes = 0;
+    for( const auto& block : blocks )
+      bytes += block->get_uncompressed_block_size();
+    return bytes;
+  }
+
   /// Whether the fork database of @p fixture has the block @p id among the blocks that link, or the block log has it
   bool is_linked_block( hived_fixture& fixture, const block_id_type& id )
   {
@@ -2935,19 +3061,29 @@ namespace
 
   /// Pushes the blocks of @p blocks from @p first on to the chain of @p fixture as blocks of a sync, but those it has
   /// linked, which the p2p layer doesn't ask for (find_first_item_not_in_blockchain()); stops after the one that makes
-  /// it switch forks. A block not stored (unlinkable_block_exception) is counted in @p not_stored, which must be given
-  /// then. Returns the index of the block it stopped at, or the number of blocks
+  /// it switch forks. The peer lists them in a chain reaching @p reach, by default the last of @p blocks. A block not
+  /// stored for the budget of unchecked sync blocks (sync_block_budget_exception) is counted in @p over_budget, another
+  /// one not stored (unlinkable_block_exception) in @p not_stored; each must be given then. Returns the index of the
+  /// block it stopped at, or the number of blocks
   size_t sync_blocks( hived_fixture& fixture, const std::vector< std::shared_ptr<full_block_type> >& blocks,
-    size_t first = 0, uint32_t* not_stored = nullptr )
+    size_t first = 0, uint32_t* not_stored = nullptr, uint32_t reach = 0, uint32_t* over_budget = nullptr )
   {
+    if( reach == 0 )
+      reach = blocks.back()->get_block_num();
     for( size_t i = first; i < blocks.size(); ++i )
     {
       if( is_linked_block( fixture, blocks[ i ]->get_block_id() ) )
         continue;
-      recording_block_flow_control< sync_block_flow_control > block_ctrl( blocks[ i ], database::skip_nothing );
+      recording_block_flow_control< sync_block_flow_control > block_ctrl( blocks[ i ], database::skip_nothing, reach );
       try
       {
         fixture.get_chain_plugin().push_block( block_ctrl );
+      }
+      catch( const sync_block_budget_exception& )
+      {
+        BOOST_REQUIRE( over_budget != nullptr );
+        ++*over_budget;
+        continue;
       }
       catch( const unlinkable_block_exception& )
       {
@@ -2997,7 +3133,8 @@ BOOST_AUTO_TEST_CASE( longer_branch_of_unchecked_sync_blocks_switched_to )
       finished_pushes finished( db3, chain_plugin3 );
       const block_id_type short_head = db3.head_block_id();
       const std::vector< std::shared_ptr<full_block_type> > up_to_head( longer.begin(), longer.begin() + short_length );
-      BOOST_REQUIRE_EQUAL( sync_blocks( fixture3, up_to_head ), up_to_head.size() );
+      // listed, as a sync's peer lists them, in the chain of the whole branch
+      BOOST_REQUIRE_EQUAL( sync_blocks( fixture3, up_to_head, 0, nullptr, longer.back()->get_block_num() ), up_to_head.size() );
       BOOST_CHECK( db3.head_block_id() == short_head );
       // the first block of the branch is signed by a witness of the schedule, with its key: checked when stored, so
       // the only push announced as finished
@@ -3063,12 +3200,53 @@ BOOST_AUTO_TEST_CASE( longer_branch_of_unchecked_sync_blocks_switched_to )
   FC_LOG_AND_RETHROW()
 }
 
-/// With the budget of unchecked sync blocks (sync-unchecked-blocks-budget) smaller than the longer branch of a split,
-/// but holding it up to a little above the node's head, the node switches to the branch once it is longer than its
-/// own and applies the rest of it on its head. With a budget that doesn't hold the branch up to the node's head, the
-/// node stores the lowest part of the branch up to the budget and no more: the sync blocks past it are not stored
-/// (reported as blocks that don't link, so the p2p layer asks for them again), however often they come. The blocks
-/// stored never take more than the budget.
+namespace
+{
+  /// A block on @p previous by @p witness at @p timestamp, signed with @p key, whose transactions (never applied) take
+  /// about @p bytes
+  std::shared_ptr<full_block_type> padded_block_on( const block_id_type& previous, const std::string& witness,
+    fc::time_point_sec timestamp, const fc::ecc::private_key& key, size_t bytes )
+  {
+    std::vector< std::shared_ptr<full_transaction_type> > transactions;
+    for( size_t added = 0; added < bytes; )
+    {
+      custom_operation padding;
+      padding.required_auths.insert( HIVE_INIT_MINER_NAME );
+      padding.id = static_cast< uint16_t >( transactions.size() );
+      padding.data.resize( std::min< size_t >( bytes - added, 60000 ), 'x' );
+      added += padding.data.size();
+      signed_transaction trx;
+      trx.operations.push_back( padding );
+      trx.set_expiration( timestamp + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+      transactions.push_back( full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, false ) );
+    }
+    block_header header;
+    header.previous = previous;
+    header.witness = witness;
+    header.timestamp = timestamp;
+    return full_block_type::create_from_block_header_and_transactions( header, transactions, &key );
+  }
+
+  /// A fixture with sync-unchecked-blocks-budget at @p budget, in @p dir, with the logging of @p logging_config
+  std::unique_ptr< hived_fixture > fixture_with_sync_budget( const fc::temp_directory& dir, const std::string& budget,
+    const fc::optional< fc::logging_config >& logging_config )
+  {
+    auto fixture = std::make_unique< hived_fixture >( true /*remove_db_files*/, true /*disable_p2p*/, dir.path().string() );
+    fixture->set_logging_config( logging_config );
+    fixture->postponed_init( {
+      hived_fixture::config_line_t( { "shared-file-dir", { dir.path().string() } } ),
+      hived_fixture::config_line_t( { "sync-unchecked-blocks-budget", { budget } } ) } );
+    return fixture;
+  }
+}
+
+/// With the smallest budget of unchecked sync blocks (sync-unchecked-blocks-budget, the largest block size), holding
+/// the longer branch of a split up to above the node's head, the node switches to the branch once it is longer than its
+/// own and applies the rest of it on its head. A branch listed in a longer chain whose blocks up to the node's head
+/// take more than the budget is stored up to the budget and no more: the sync block past it is not stored and reported
+/// as such (sync_block_budget_exception, so the p2p layer pauses the sync), the blocks above it are not stored for
+/// want of a parent, however often they come, and the node stays on its branch. The blocks stored never take more than
+/// the budget.
 BOOST_AUTO_TEST_CASE( unchecked_sync_blocks_held_to_budget )
 {
   try
@@ -3079,74 +3257,220 @@ BOOST_AUTO_TEST_CASE( unchecked_sync_blocks_held_to_budget )
     fc::temp_directory dir2( hive::utilities::temp_directory_path() );
     SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
     copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const block_id_type split_id = db1.head_block_id();
 
     const uint32_t short_length = 40;
     const auto longer = build_split( fixture1, fixture2, short_length, 3 * short_length );
-    const auto bytes_of = [&]( size_t first, size_t end )
-    {
-      uint64_t bytes = 0;
-      for( size_t i = first; i < end; ++i )
-        bytes += longer[ i ]->get_uncompressed_block_size();
-      return bytes;
-    };
+    const uint64_t budget = HIVE_MAX_BLOCK_SIZE;
+    BOOST_REQUIRE_LT( bytes_of_blocks( longer ), budget );
+    // a branch of large blocks, signed with a key no witness has (never applied, as the node never switches to it)
+    const fc::ecc::private_key foreign_key = database_fixture::generate_private_key( "foreign" );
+    std::vector< std::shared_ptr<full_block_type> > large;
+    for( block_id_type previous = split_id; large.size() < longer.size(); previous = large.back()->get_block_id() )
+      large.push_back( padded_block_on( previous, longer[ large.size() ]->get_block_header().witness,
+                                        longer[ large.size() ]->get_block_header().timestamp, foreign_key, 120000 ) );
+    size_t held_up_to = 0;
+    for( uint64_t bytes = 0; held_up_to < large.size() && bytes + large[ held_up_to ]->get_uncompressed_block_size() <= budget; )
+      bytes += large[ held_up_to++ ]->get_uncompressed_block_size();
+    BOOST_REQUIRE_LT( held_up_to, short_length );
 
-    // the first block of the branch is checked when stored, so the budget holds the rest up to the given block
-    for( const size_t held_up_to : { short_length + 10, short_length - 10 } )
-      BOOST_TEST_CONTEXT( "budget holding the branch up to block " << held_up_to )
+    for( const bool fits : { true, false } )
+      BOOST_TEST_CONTEXT( ( fits ? "the branch fits the budget" : "the branch takes more than the budget" ) )
       {
-        const uint64_t budget = bytes_of( 1, held_up_to );
-        BOOST_REQUIRE_LT( budget, bytes_of( 1, longer.size() ) );
+        const auto& branch = fits ? longer : large;
         fc::temp_directory dir3( hive::utilities::temp_directory_path() );
-        hived_fixture fixture3( true /*remove_db_files*/, true /*disable_p2p*/, dir3.path().string() );
-        fixture3.set_logging_config( common_logging_config );
-        fixture3.postponed_init( {
-          hived_fixture::config_line_t( { "shared-file-dir", { dir3.path().string() } } ),
-          hived_fixture::config_line_t( { "sync-unchecked-blocks-budget", { std::to_string( budget ) } } ) } );
-        database& db3 = *fixture3.db;
-        hive::plugins::chain::chain_plugin& chain_plugin3 = fixture3.get_chain_plugin();
+        const auto fixture3 = fixture_with_sync_budget( dir3, std::to_string( budget ), common_logging_config );
+        database& db3 = *fixture3->db;
+        hive::plugins::chain::chain_plugin& chain_plugin3 = fixture3->get_chain_plugin();
         copy_chain( fixture1, chain_plugin3, db3, db1.head_block_num() );
         const block_id_type short_head = db3.head_block_id();
 
         const auto held_bytes = [&]()
         {
           uint64_t bytes = 0;
-          for( const auto& block : longer )
-            if( chain_plugin3.is_unchecked_block( block->get_block_id() ) && is_linked_block( fixture3, block->get_block_id() ) )
+          for( const auto& block : branch )
+            if( chain_plugin3.is_unchecked_block( block->get_block_id() ) && is_linked_block( *fixture3, block->get_block_id() ) )
               bytes += block->get_uncompressed_block_size();
           return bytes;
         };
         uint32_t not_stored = 0;
-        size_t switched_at = longer.size();
-        for( size_t i = 0; i < longer.size() && switched_at == longer.size(); ++i )
+        uint32_t over_budget = 0;
+        size_t switched_at = branch.size();
+        const uint32_t reach = branch.back()->get_block_num();
+        for( size_t i = 0; i < branch.size() && switched_at == branch.size(); ++i )
         {
-          if( sync_blocks( fixture3, { longer[ i ] }, 0, &not_stored ) == 0 )
+          if( sync_blocks( *fixture3, { branch[ i ] }, 0, &not_stored, reach, &over_budget ) == 0 )
             switched_at = i;
           BOOST_REQUIRE_LE( held_bytes(), budget );
         }
 
-        if( held_up_to > short_length )
+        if( fits )
         {
           BOOST_CHECK_EQUAL( switched_at, short_length );
-          BOOST_CHECK_EQUAL( not_stored, 0u );
-          BOOST_CHECK_EQUAL( sync_blocks( fixture3, longer, switched_at + 1 ), longer.size() );
-          BOOST_CHECK( db3.head_block_id() == longer.back()->get_block_id() );
+          BOOST_CHECK_EQUAL( not_stored + over_budget, 0u );
+          BOOST_CHECK_EQUAL( sync_blocks( *fixture3, branch, switched_at + 1 ), branch.size() );
+          BOOST_CHECK( db3.head_block_id() == branch.back()->get_block_id() );
           BOOST_CHECK_EQUAL( held_bytes(), 0u );
         }
         else
         {
-          BOOST_CHECK_EQUAL( switched_at, longer.size() );
-          BOOST_CHECK_EQUAL( not_stored, longer.size() - held_up_to );
-          BOOST_CHECK_EQUAL( held_bytes(), budget );
-          for( size_t i = 0; i < longer.size(); ++i )
-            BOOST_CHECK_EQUAL( fixture3.get_block_reader().is_known_block( longer[ i ]->get_block_id() ), i < held_up_to );
+          BOOST_CHECK_EQUAL( switched_at, branch.size() );
+          BOOST_CHECK_EQUAL( over_budget, 1u );
+          BOOST_CHECK_EQUAL( not_stored, branch.size() - held_up_to - 1 );
+          BOOST_CHECK_EQUAL( held_bytes(), bytes_of_blocks( { branch.begin(), branch.begin() + held_up_to } ) );
+          for( size_t i = 0; i < branch.size(); ++i )
+            BOOST_CHECK_EQUAL( fixture3->get_block_reader().is_known_block( branch[ i ]->get_block_id() ), i < held_up_to );
           not_stored = 0;
-          BOOST_CHECK_EQUAL( sync_blocks( fixture3, longer, 0, &not_stored ), longer.size() );
-          BOOST_CHECK_EQUAL( not_stored, longer.size() - held_up_to );
-          BOOST_CHECK_EQUAL( held_bytes(), budget );
+          over_budget = 0;
+          BOOST_CHECK_EQUAL( sync_blocks( *fixture3, branch, 0, &not_stored, reach, &over_budget ), branch.size() );
+          BOOST_CHECK_EQUAL( over_budget, 1u );
+          BOOST_CHECK_EQUAL( not_stored, branch.size() - held_up_to - 1 );
           BOOST_CHECK( db3.head_block_id() == short_head );
         }
-        fixture3.validate_database();
+        fixture3->validate_database();
       }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A budget of unchecked sync blocks smaller than the largest block is refused at start, with an error naming the
+/// option
+BOOST_AUTO_TEST_CASE( sync_unchecked_blocks_budget_below_largest_block_refused )
+{
+  try
+  {
+    fc::temp_directory dir( hive::utilities::temp_directory_path() );
+    BOOST_CHECK_EXCEPTION( fixture_with_sync_budget( dir, std::to_string( HIVE_MAX_BLOCK_SIZE - 1 ), fc::logging_config() ),
+                           fc::exception, []( const fc::exception& e )
+    {
+      return e.to_detail_string().find( "sync-unchecked-blocks-budget" ) != std::string::npos;
+    } );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A node on the shorter side of a split gets, as sync blocks, four branches that fork at its last irreversible block
+/// and don't reach above its head, listed so, signed with a key no witness has; then the longer branch. The four are
+/// held to the bounds of the other unchecked blocks, so the node stores the longer branch beside them and switches to
+/// it as soon as it is longer than its own.
+BOOST_AUTO_TEST_CASE( sync_branches_not_longer_than_the_head_leave_room_for_a_longer_one )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const uint32_t split_num = db1.head_block_num();
+    const block_id_type split_id = db1.head_block_id();
+
+    const uint32_t short_length = 40;
+    const auto longer = build_split( fixture1, fixture2, short_length, 3 * short_length );
+    BOOST_REQUIRE_LE( db1.get_last_irreversible_block_num(), split_num );
+    const uint32_t short_head_num = db1.head_block_num();
+
+    fc::temp_directory dir3( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir3.path().string(), 3, common_logging_config );
+    copy_chain( fixture1, chain_plugin3, db3, short_head_num );
+    const block_id_type short_head = db3.head_block_id();
+
+    const fc::ecc::private_key foreign_key = database_fixture::generate_private_key( "foreign" );
+    for( uint32_t b = 0; b < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++b )
+    {
+      std::vector< std::shared_ptr<full_block_type> > branch;
+      for( block_id_type previous = split_id; branch.size() < short_length; previous = branch.back()->get_block_id() )
+        branch.push_back( signed_block_on( previous, longer[ branch.size() ]->get_block_header().witness,
+                                           longer[ branch.size() ]->get_block_header().timestamp + b, foreign_key ) );
+      BOOST_REQUIRE_EQUAL( branch.back()->get_block_num(), short_head_num );
+      uint32_t not_stored = 0;
+      BOOST_REQUIRE_EQUAL( sync_blocks( fixture3, branch, 0, &not_stored ), branch.size() );
+    }
+    BOOST_CHECK( db3.head_block_id() == short_head );
+
+    BOOST_CHECK_EQUAL( sync_blocks( fixture3, longer ), short_length );
+    BOOST_CHECK( db3.head_block_id() == longer[ short_length ]->get_block_id() );
+    BOOST_CHECK_EQUAL( sync_blocks( fixture3, longer, short_length + 1 ), longer.size() );
+    BOOST_CHECK( db3.head_block_id() == longer.back()->get_block_id() );
+    fixture3.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A branch of sync blocks whose first block above the split, kept unchecked, fails when the node switches to the
+/// branch on the sync block that makes it longer than the node's own: that sync block fails, the branch is removed
+/// whole, the node stays on its branch and the room the branch took is free (the longer branch is stored and switched
+/// to). The same branch received live is refused without an exception.
+BOOST_AUTO_TEST_CASE( sync_branch_failing_at_lower_unchecked_block_fails_the_sync_block )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const block_id_type split_id = db1.head_block_id();
+
+    const uint32_t short_length = 40;
+    const auto longer = build_split( fixture1, fixture2, short_length, 3 * short_length );
+    const uint32_t short_head_num = db1.head_block_num();
+
+    fc::temp_directory dir3( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir3.path().string(), 3, common_logging_config );
+    copy_chain( fixture1, chain_plugin3, db3, short_head_num );
+    const block_id_type short_head = db3.head_block_id();
+
+    // a branch one block longer than the node's, signed with a key its producers don't have: kept unchecked, it fails
+    // at its first block when applied
+    const auto failing_branch = [&]( const std::string& seed )
+    {
+      const fc::ecc::private_key key = database_fixture::generate_private_key( seed );
+      std::vector< std::shared_ptr<full_block_type> > branch;
+      for( block_id_type previous = split_id; branch.size() <= short_length; previous = branch.back()->get_block_id() )
+        branch.push_back( signed_block_on( previous, longer[ branch.size() ]->get_block_header().witness,
+                                           longer[ branch.size() ]->get_block_header().timestamp, key ) );
+      BOOST_REQUIRE_EQUAL( branch.back()->get_block_num(), short_head_num + 1 );
+      return branch;
+    };
+
+    const auto synced = failing_branch( "synced" );
+    const std::vector< std::shared_ptr<full_block_type> > below_tip( synced.begin(), synced.end() - 1 );
+    BOOST_REQUIRE_EQUAL( sync_blocks( fixture3, below_tip, 0, nullptr, synced.back()->get_block_num() ), below_tip.size() );
+    for( const auto& block : below_tip )
+      BOOST_REQUIRE( chain_plugin3.is_unchecked_block( block->get_block_id() ) );
+    {
+      recording_block_flow_control< sync_block_flow_control > block_ctrl( synced.back(), database::skip_nothing,
+                                                                           synced.back()->get_block_num() );
+      BOOST_CHECK_THROW( chain_plugin3.push_block( block_ctrl ), fc::exception );
+      BOOST_CHECK( !block_ctrl.refused() );
+    }
+    BOOST_CHECK( db3.head_block_id() == short_head );
+    for( const auto& block : synced )
+      BOOST_CHECK( !fixture3.get_block_reader().is_known_block( block->get_block_id() ) );
+
+    const auto relayed = failing_branch( "relayed" );
+    for( size_t i = 0; i + 1 < relayed.size(); ++i )
+    {
+      recording_p2p_block_flow_control block_ctrl( relayed[ i ], database::skip_nothing );
+      BOOST_REQUIRE( !chain_plugin3.push_block( block_ctrl ) );
+      BOOST_REQUIRE( block_ctrl.kept_unchecked() );
+    }
+    {
+      recording_p2p_block_flow_control block_ctrl( relayed.back(), database::skip_nothing );
+      bool switched = true;
+      BOOST_CHECK_NO_THROW( switched = chain_plugin3.push_block( block_ctrl ) );
+      BOOST_CHECK( !switched );
+      BOOST_CHECK( block_ctrl.refused() );
+    }
+    BOOST_CHECK( db3.head_block_id() == short_head );
+    BOOST_CHECK( !fixture3.get_block_reader().is_known_block( relayed.front()->get_block_id() ) );
+
+    BOOST_CHECK_EQUAL( sync_blocks( fixture3, longer ), short_length );
+    BOOST_CHECK( db3.head_block_id() == longer[ short_length ]->get_block_id() );
+    fixture3.validate_database();
   }
   FC_LOG_AND_RETHROW()
 }

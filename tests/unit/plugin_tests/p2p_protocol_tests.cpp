@@ -80,6 +80,30 @@ block_ptr block_on( const block_ptr& block, const block_id_type& previous, const
   return hive::chain::full_block_type::create_from_block_header_and_transactions( copy, block->get_full_transactions(), &key );
 }
 
+/**
+ * A block with the header of @p model on @p previous, signed with @p key, whose transactions (never applied) take
+ * about @p bytes
+ */
+block_ptr padded_block_on( const block_ptr& model, const block_id_type& previous, const fc::ecc::private_key& key, size_t bytes )
+{
+  std::vector< hive::chain::full_transaction_ptr > transactions;
+  for( size_t added = 0; added < bytes; )
+  {
+    hive::protocol::custom_operation padding;
+    padding.required_auths.insert( HIVE_INIT_MINER_NAME );
+    padding.id = static_cast< uint16_t >( transactions.size() );
+    padding.data.resize( std::min< size_t >( bytes - added, 60000 ), 'x' );
+    added += padding.data.size();
+    hive::protocol::signed_transaction trx;
+    trx.operations.push_back( padding );
+    trx.set_expiration( model->get_block_header().timestamp + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+    transactions.push_back( hive::chain::full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, false ) );
+  }
+  hive::protocol::block_header header = model->get_block_header();
+  header.previous = previous;
+  return hive::chain::full_block_type::create_from_block_header_and_transactions( header, transactions, &key );
+}
+
 struct p2p_protocol_fixture : public witness_fixture
 {
   p2p_protocol_fixture() : peer_thread( "test_peers" ) {}
@@ -7040,6 +7064,35 @@ BOOST_AUTO_TEST_CASE( switch_failing_at_unchecked_lower_block_refused_quietly_te
   } );
 }
 
+/// Category 1 (block validation during sync): a peer one block ahead of the node on a branch whose first block is signed
+/// with a key its producer doesn't have: the node keeps that block unchecked until the sync block that makes the branch
+/// longer than its chain, and the switch then fails at it. That sync block fails: the peer, which listed the failed
+/// block as part of its chain, is disconnected as for an invalid sync block, the branch is removed and the node stays on
+/// its chain. (A peer that only relayed such a block live is kept: switch_failing_at_unchecked_lower_block_refused_quietly_test.)
+BOOST_AUTO_TEST_CASE( sync_switch_failing_at_unchecked_lower_block_disconnects_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const std::vector< block_ptr > fork = generate_chain( 8, 6 );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
+  std::vector< block_ptr > forked( fork.begin(), fork.begin() + 5 );
+  forked.push_back( block_on( fork[ 5 ], forked.back()->get_block_id(), foreign_key ) );
+  forked.push_back( block_on( fork[ 6 ], forked.back()->get_block_id(), init_account_priv_key ) );
+  forked.push_back( block_on( fork[ 7 ], forked.back()->get_block_id(), init_account_priv_key ) );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 7 );
+    auto peer = make_peer( "source of a branch failing at its first block" );
+    peer->serve_blocks( forked );
+    peer->connect( node_endpoint() );
+    require_closed_with( *peer, "You offered us a block that we reject as invalid" );
+    BOOST_CHECK( head_block_id() == chain[ 6 ]->get_block_id() );
+    for( size_t i = 5; i < forked.size(); ++i )
+      BOOST_CHECK( !get_block_reader().is_known_block( forked[ i ]->get_block_id() ) );
+  } );
+}
+
 /// Connection limit (category 2): with maximum_number_of_connections connections, the next peer's hello is
 /// rejected with not_accepting_connections
 BOOST_AUTO_TEST_CASE( connection_limit_test )
@@ -9034,6 +9087,96 @@ BOOST_AUTO_TEST_CASE( invalid_sync_block_test )
     good->serve_blocks( chain );
     good->connect( node_endpoint() );
     BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return get_block_num() == chain.size(); }, fc::seconds( 60 ) ), "head is " << get_block_num() );
+  } );
+}
+
+namespace
+{
+  /// counts the warnings that the unchecked sync blocks are at their budget, naming the option, and those that a sync
+  /// block could not be linked
+  class sync_budget_warning_catcher : public fc::appender
+  {
+  public:
+    void log( const fc::log_message& m ) override
+    {
+      if( m.get_context().get_log_level() != fc::log_level::warn )
+        return;
+      const std::string& format = m.get_format();
+      if( format.find( "(sync-unchecked-blocks-budget)" ) != std::string::npos )
+        ++_budget_warnings;
+      if( format.find( "Could not link" ) != std::string::npos )
+        ++_unlinkable_warnings;
+    }
+
+    uint32_t budget_warnings() const { return _budget_warnings; }
+    uint32_t unlinkable_warnings() const { return _unlinkable_warnings; }
+
+  private:
+    std::atomic< uint32_t > _budget_warnings = 0;
+    std::atomic< uint32_t > _unlinkable_warnings = 0;
+  };
+}
+
+/// Sync blocks of a branch the peer lists longer than the node's chain, kept unchecked, take more than
+/// sync-unchecked-blocks-budget (the smallest it may be) below one block above the node's head. The block past the
+/// budget is not asked for again at once: sync with the peer pauses for sync_block_budget_pause_seconds (2 s here) and
+/// starts anew, so the requests for that block are at least that far apart. The budget is warned about once in that
+/// time, naming the option, no sync block is reported as one that doesn't link, and the peer is kept.
+BOOST_AUTO_TEST_CASE( sync_paused_while_unchecked_sync_blocks_at_their_budget_test )
+{
+  // early in the chain, where the last irreversible block is well below the head
+  const uint32_t length = 18;
+  const std::vector< block_ptr > chain = generate_chain( length + 5 );
+  const fc::ecc::private_key foreign_key = fc::ecc::private_key::generate();
+
+  const auto catcher = fc::shared_ptr< sync_budget_warning_catcher >( new sync_budget_warning_catcher() );
+  fc::logger logger = fc::logger::get( DEFAULT_LOGGER );
+  const fc::log_level level = logger.get_log_level();
+  if( !logger.is_enabled( fc::log_level::warn ) )
+    logger.set_log_level( fc::log_level::warn );
+  logger.add_appender( catcher );
+  BOOST_SCOPE_EXIT( &logger, &catcher, level ) { logger.remove_appender( catcher ); logger.set_log_level( level ); } BOOST_SCOPE_EXIT_END
+  // batches small enough for the peer's send queue
+  start_node( R"("sync_block_budget_pause_seconds":2,"maximum_blocks_per_peer_during_syncing":5)", false,
+              { config_line_t( { "sync-unchecked-blocks-budget", { std::to_string( HIVE_MAX_BLOCK_SIZE ) } } ) } );
+  run( [&]()
+  {
+    sync_node( chain, length );
+    // large blocks from the one above the last irreversible block on, signed with a key no witness has, longer than
+    // the node's chain; a few of them fit the budget, and they take more than it below one block above the head
+    const uint32_t fork_from = std::max( last_irreversible_block_num() + 1, 2u );
+    BOOST_REQUIRE_GE( length + 1 - fork_from, 4u );
+    const size_t block_bytes = HIVE_MAX_BLOCK_SIZE / std::min< uint32_t >( length + 1 - fork_from, 16 ) + 1000;
+    std::vector< block_ptr > forked( chain.begin(), chain.begin() + fork_from - 1 );
+    while( forked.size() < chain.size() )
+      forked.push_back( padded_block_on( chain[ forked.size() ], forked.back()->get_block_id(), foreign_key, block_bytes ) );
+    size_t over_budget = fork_from - 1;
+    for( uint64_t bytes = 0; bytes + forked[ over_budget ]->get_uncompressed_block_size() <= HIVE_MAX_BLOCK_SIZE; )
+      bytes += forked[ over_budget++ ]->get_uncompressed_block_size();
+    BOOST_REQUIRE_GE( over_budget, fork_from + 1 );
+    BOOST_REQUIRE_LE( forked[ over_budget ]->get_block_num(), length );
+    const item_hash_t over_budget_id( forked[ over_budget ]->get_block_id() );
+
+    auto peer = make_peer( "source of a longer branch of large blocks" );
+    peer->serve_blocks( forked );
+    peer->connect( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return times_requested( *peer, over_budget_id ) >= 3; }, fc::seconds( 30 ) ),
+                           "requested " << times_requested( *peer, over_budget_id ) << " times" );
+    std::vector< fc::time_point > requested;
+    for( const received_message& r : peer->received( fetch_items_message_type ) )
+    {
+      const fetch_items_message request = r.msg.as< fetch_items_message >();
+      if( std::find( request.items_to_fetch.begin(), request.items_to_fetch.end(), over_budget_id ) != request.items_to_fetch.end() )
+        requested.push_back( r.time );
+    }
+    for( size_t i = 1; i < requested.size(); ++i )
+      BOOST_CHECK_GE( ( requested[ i ] - requested[ i - 1 ] ).count(), fc::milliseconds( 1900 ).count() );
+    BOOST_CHECK_EQUAL( catcher->budget_warnings(), 1u );
+    BOOST_CHECK_EQUAL( catcher->unlinkable_warnings(), 0u );
+    BOOST_CHECK( head_block_id() == chain[ length - 1 ]->get_block_id() );
+    for( size_t i = fork_from - 1; i < forked.size(); ++i )
+      BOOST_CHECK_EQUAL( get_block_reader().is_known_block( forked[ i ]->get_block_id() ), i < over_budget );
+    require_kept( *peer );
   } );
 }
 

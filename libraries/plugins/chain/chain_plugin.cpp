@@ -1888,7 +1888,7 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("rc-stats-report-type", bpo::value<string>()->default_value( "REGULAR" ), "Level of detail of daily RC stat reports: NONE, MINIMAL, REGULAR, FULL. Default REGULAR." )
       ("rc-stats-report-output", bpo::value<string>()->default_value( "ILOG" ), "Where to put daily RC stat reports: DLOG, ILOG, NOTIFY, LOG_NOTIFY, JSONL. Default ILOG. JSONL puts output to rc_stats.jsonl" )
       ("block-log-split", bpo::value<int>()->default_value( 9999 ), "Whether the block log should be single file (-1), not used at all & keeping only head block in memory (0), or split into files each containing 1M blocks & keeping N full million latest blocks (N). Default 9999." )
-      ("sync-unchecked-blocks-budget", bpo::value<string>()->default_value( "256M" ), "Memory, by serialized block size, the blocks received while syncing from a peer may take in all while they wait, on a branch other than ours, for the node to switch to that branch and check their producer signatures against it. Such blocks are kept at most 4 at one height among themselves, but are not held to the other bounds of unchecked blocks (their total count, and their height above the head). Past the budget a sync block is not stored and is requested again once the blocks stored so take less; the node switches to the branch as soon as what is stored of it is longer than ours, so the budget has to hold that branch up to one block above our head. Default 256M." )
+      ("sync-unchecked-blocks-budget", bpo::value<string>()->default_value( "256M" ), "Memory, by serialized block size, the blocks received while syncing from a peer may take in all while they wait, on a branch other than ours that the peer showed to be longer than ours, for the node to switch to that branch and check their producer signatures against it. Such blocks are kept at most 4 at one height among themselves, but are not held to the other bounds of unchecked blocks (their total count, and their height above the head). The node switches to the branch as soon as what is stored of it is longer than ours, and only that frees the budget, so a split whose blocks from the fork point to one block above our head take more than the budget can't be switched to until the budget is raised; past the budget a sync block is not stored, sync with the peer pauses and is tried again later, and a warning is logged. At least the largest block size (2M). Default 256M." )
       ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
       ("rc-flood-relay-percent", bpo::value<uint16_t>()->default_value( 75 ), "Percentage of the RC flood level (rc-flood-level + 1 full blocks of pending) beyond which the pending this node relayed "
@@ -1937,8 +1937,12 @@ void chain_plugin::plugin_initialize(const variables_map& options)
   my->block_storage = block_storage_i::create_storage( my->block_log_split, get_app(), my->thread_pool );
   my->default_block_writer = 
     std::make_unique< sync_block_writer >( *( my->block_storage.get() ), my->db, get_app() );
-  my->default_block_writer->set_sync_unchecked_blocks_budget(
-    fc::parse_size( options.at( "sync-unchecked-blocks-budget" ).as< string >() ) );
+  const uint64_t sync_unchecked_blocks_budget = fc::parse_size( options.at( "sync-unchecked-blocks-budget" ).as< string >() );
+  // the first block of a branch has to fit
+  FC_ASSERT( sync_unchecked_blocks_budget >= HIVE_MAX_BLOCK_SIZE,
+    "sync-unchecked-blocks-budget is ${budget} bytes, less than the largest block size, ${max_block_size} bytes",
+    ( "budget", sync_unchecked_blocks_budget )( "max_block_size", HIVE_MAX_BLOCK_SIZE ) );
+  my->default_block_writer->set_sync_unchecked_blocks_budget( sync_unchecked_blocks_budget );
 
   get_app().setup_notifications(options);
   my->shared_memory_dir = get_app().data_dir() / "blockchain";

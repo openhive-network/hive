@@ -335,15 +335,20 @@ namespace graphene { namespace net {
           *  @brief Called when a new block comes in from the network
           *
           *  @param sync_mode true if the message was fetched through the sync process, false during normal operation
+          *  @param sync_reach in sync mode, the highest block number of the chain the peers that offered the block
+          *         listed it in (the ids they sent and the count of ids they said follow); 0 otherwise
           *  @returns whether the block was applied, made the blockchain switch forks, or was only stored
           *           on a shorter fork (and therefore not validated)
           *
           *  @throws block_body_mismatch_exception if the block's transactions don't match the merkle root
           *          in its header (only this copy is bad, the block id itself may be genuine)
+          *  @throws sync_block_budget_exception if the sync block was not stored because the unchecked sync blocks
+          *          the client holds are at their budget
           *  @throws exception if error validating the item, otherwise the item is
           *          safe to broadcast on.
           */
-         virtual block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) = 0;
+         virtual block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode,
+                                                    uint32_t sync_reach) = 0;
 
          /**
           *  @brief Called when a new transaction comes in from the network; hands it over for validation
