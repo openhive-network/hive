@@ -384,7 +384,14 @@ the breaker; the sync restart only asks the peers we keep; peer expansion, on by
 dialed delivers blocks while none we had does. Silent-peer replacement and peer expansion split on the same 60 s head age
 (`HEAD_BEHIND_SEC`), so at most one of them starts at a time.
 
-The connect loop doesn't dial an address whose node is connected: the node id that answers our hello at each address
+A node is known by its key (`private_key` in node_config.json), which the hello's signature proves. A hello with our
+own key is rejected as `connected_to_self`, and one with the key of a node we hold a connection to, active or
+handshaking, as `already_connected` (of two connections between the same nodes, the node ids order which end
+rejects, `rejects_duplicate_hello()`). The node id a hello carries in its user_data is drawn at each start and is not
+signed: it names the node in logs and API data, and no connection is refused for it, except a hello naming the zero
+id. Nodes that share a key (a copied node_config.json) are taken for one node, so each node needs a key of its own.
+
+The connect loop doesn't dial an address whose node is connected: the node key that answers our hello at each address
 we dial is remembered (for as many addresses as the peer database holds), and while that node is connected, active or
 handshaking, over another address, the address is skipped. So a node reachable over IPv4 and IPv6 is dialed at its
 other address at most once while it stays connected, instead of every `peer_connection_retry_timeout` (an
@@ -651,7 +658,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_DEFAULT_DESIRED_CONNECTIONS` | `20` | connections | default desired_number_of_connections | inherited/reasoned |
 | `GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS` | `200` | connections | default maximum_number_of_connections | inherited/reasoned |
 | `GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME` | `30` | s | default peer_connection_retry_timeout | inherited/reasoned |
-| `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json, held as each record is stored; also bounds the node ids remembered per dialed address | inherited/reasoned |
+| `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json, held as each record is stored; also bounds the node keys remembered per dialed address | inherited/reasoned |
 | `GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE` | `100` | records | unverified records from one source group (IPv4 /24, IPv6 /48) | reasoned |
 | `GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES` | `15` | min | address request interval | inherited/reasoned |
 | `GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES` | `5` | min | firewall check interval | inherited/reasoned |

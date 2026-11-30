@@ -1056,29 +1056,33 @@ BOOST_AUTO_TEST_CASE( different_chain_test )
   } );
 }
 
-/// A7: a hello carrying the node's own node id with a key other than the node's is rejected as invalid and closed, and
-/// the addresses its peer offers in reply to the node's address request are not stored. A dial that reaches the node
-/// itself, which carries its key, ends in connected_to_self (see the next case)
+/// A7: the node id a hello carries is not signed and names no node: a hello carrying the node's own node id with a key
+/// other than the node's is accepted. A hello carrying the node's key, whatever node id it names, is rejected as
+/// connected_to_self (a dial that reaches the node itself, see the next case, carries both)
 BOOST_AUTO_TEST_CASE( own_node_id_with_another_key_test )
 {
-  start_node();
+  const fc::ecc::private_key node_key = fc::ecc::private_key::generate();
+  start_node( R"("private_key":)" + fc::json::to_string( fc::variant( node_key ) ) );
   run( [&]()
   {
     auto probe = make_peer( "probe" );
     connect_active( *probe );
     const node_id_t node_id = probe->node_hello()->user_data[ "node_id" ].as< node_id_t >();
+    BOOST_REQUIRE( probe->node_hello()->node_public_key == node_id_t( node_key.get_public_key().serialize() ) );
 
-    auto offered = make_peer( "peer whose address the mirror offers" );
-    const address_message offer = address_offer( offered->listen() );
-    auto mirror = make_peer( "mirror" );
+    auto mirror = make_peer( "peer naming the node's id" );
     mirror->hello().node_id = node_id;
-    mirror->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
-    mirror->connect( node_endpoint() );
-    require_rejected( *mirror, rejection_reason_code::invalid_hello_message );
-    require_closed_with( *mirror, "node id held with another key" );
-    fc::usleep( quiet_period );
-    BOOST_CHECK( !offered->connected() );
+    connect_active( *mirror );
+
+    auto own_key = make_peer( "peer with the node's key and an id of its own" );
+    own_key->hello().key = node_key;
+    BOOST_REQUIRE( own_key->node_id() != node_id );
+    own_key->connect( node_endpoint() );
+    require_rejected( *own_key, rejection_reason_code::connected_to_self );
+
     require_kept( *probe );
+    require_kept( *mirror );
+    BOOST_CHECK( node_lists( *mirror ) );
   } );
 }
 
@@ -1170,10 +1174,11 @@ BOOST_AUTO_TEST_CASE( already_connected_test )
   } );
 }
 
-/// A8a: a hello carrying the node id of a connected peer with a key other than that peer's is rejected as invalid and
-/// closed, whether that id orders before or after the node's, and the addresses its peer offers in reply to the node's
-/// address request are not stored; the connected peer stays. The connected peer's key with a fresh id, as that node
-/// sends after it restarts, is accepted
+/// A8a: connections are told apart by key, not by the node id their hellos carry. A peer with the key of a connected
+/// peer and another node id, as that node sends after it restarts, is rejected as already_connected while the first
+/// connection stays (its id orders after the node's, so the node is the one that rejects, see A8). Peers with keys of
+/// their own and the node id of a connected peer are accepted, whether that id orders before or after the node's, and
+/// all of them stay
 BOOST_AUTO_TEST_CASE( connected_node_id_with_another_key_test )
 {
   start_node();
@@ -1186,43 +1191,55 @@ BOOST_AUTO_TEST_CASE( connected_node_id_with_another_key_test )
       node_id = probe->node_hello()->user_data[ "node_id" ].as< node_id_t >();
     }
     BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
-    // ids compare bytewise: the next and the previous number order after and before the node's id
+    // ids compare bytewise: the next and the previous numbers order after and before the node's id
     node_id_t higher = node_id;
     for( size_t i = sizeof( higher.data ); i-- > 0 && ++reinterpret_cast< unsigned char& >( higher.data[ i ] ) == 0; )
+      ;
+    node_id_t even_higher = higher;
+    for( size_t i = sizeof( even_higher.data ); i-- > 0 && ++reinterpret_cast< unsigned char& >( even_higher.data[ i ] ) == 0; )
       ;
     node_id_t lower = node_id;
     for( size_t i = sizeof( lower.data ); i-- > 0 && reinterpret_cast< unsigned char& >( lower.data[ i ] )-- == 0; )
       ;
-    BOOST_REQUIRE( lower < node_id && node_id < higher );
+    BOOST_REQUIRE( lower < node_id && node_id < higher && higher < even_higher );
 
     std::vector< std::unique_ptr< test_peer > > kept;
     for( const node_id_t& id : { lower, higher } )
       BOOST_TEST_CONTEXT( ( id < node_id ? "lower" : "higher" ) << " id than the node's" )
       {
-        auto connected = make_peer( "connected peer" );
-        connected->hello().node_id = id;
-        connect_active( *connected );
+        auto first = make_peer( "peer that names the id first" );
+        first->hello().node_id = id;
+        connect_active( *first );
 
-        auto offered = make_peer( "peer whose address the forging peer offers" );
-        const address_message offer = address_offer( offered->listen() );
-        auto forging = make_peer( "peer naming the connected peer's id" );
-        forging->hello().node_id = id;
-        forging->on( address_request_message_type, [offer]( test_peer& self, const message& ) { self.send( offer ); } );
-        forging->connect( node_endpoint() );
-        require_rejected( *forging, rejection_reason_code::invalid_hello_message );
-        require_closed_with( *forging, "node id held with another key" );
-        fc::usleep( quiet_period );
-        BOOST_CHECK( !offered->connected() );
-        require_kept( *connected );
-        BOOST_CHECK( node_lists( *connected ) );
+        auto second = make_peer( "node whose id it is, connecting later" );
+        second->hello().node_id = id;
+        connect_active( *second );
 
-        auto restarted = make_peer( "connected peer after a restart" );
-        restarted->hello().key = connected->key();
-        connect_active( *restarted );
-        require_kept( *restarted );
-        kept.push_back( std::move( connected ) );
-        kept.push_back( std::move( restarted ) );
+        auto later = make_peer( "another node naming the id with a key of its own" );
+        later->hello().node_id = id;
+        connect_active( *later );
+
+        require_kept( *first );
+        require_kept( *second );
+        require_kept( *later );
+        BOOST_CHECK( node_lists( *first ) );
+        BOOST_CHECK( node_lists( *second ) );
+        BOOST_CHECK( node_lists( *later ) );
+        kept.push_back( std::move( first ) );
+        kept.push_back( std::move( second ) );
+        kept.push_back( std::move( later ) );
       }
+
+    auto connected = make_peer( "connected peer" );
+    connected->hello().node_id = higher;
+    connect_active( *connected );
+    auto restarted = make_peer( "connected peer after a restart" );
+    restarted->hello().key = connected->key();
+    restarted->hello().node_id = even_higher;
+    restarted->connect( node_endpoint() );
+    require_rejected( *restarted, rejection_reason_code::already_connected );
+    require_kept( *connected );
+    BOOST_CHECK( node_lists( *connected ) );
   } );
 }
 
