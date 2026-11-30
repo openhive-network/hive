@@ -141,19 +141,29 @@ bool sync_block_writer::is_signed_by_named_witness( const full_block_type& full_
 }
 
 fork_block_check_result sync_block_writer::check_fork_block( const full_block_type& full_block, const item_ptr& parent,
-  const block_id_type& state_head_block_id ) const
+  const block_id_type& state_head_block_id )
 {
+  // push_block_without_state_change() checked a block it left to push_block() on the same head
+  if( _last_fork_block_check && _last_fork_block_check->block_id == full_block.get_block_id() &&
+      _last_fork_block_check->state_head_block_id == state_head_block_id )
+  {
+    fork_block_check_result check = std::move( _last_fork_block_check->result );
+    _last_fork_block_check.reset();
+    return check;
+  }
+  _last_fork_block_check.reset();
+  fork_block_check_result check;
   try
   {
-    return hive::chain::check_fork_block( _db, full_block, parent, _fork_db.fetch_block( state_head_block_id, true ) );
+    check = _fork_block_checker.check( _db, full_block, parent, _fork_db.fetch_block( state_head_block_id, true ),
+                                       _fork_db.fetch_block_by_number( full_block.get_block_num() ) );
   }
   catch( const fc::exception& e )
   {
-    fork_block_check_result unchecked;
-    unchecked.result = fork_block_check_result::verdict::unswitchable;
-    unchecked.reason = "it can't be checked: " + e.to_string();
-    return unchecked;
+    check.result = fork_block_check_result::verdict::unswitchable;
+    check.reason = "it can't be checked: " + e.to_string();
   }
+  return check;
 }
 
 void sync_block_writer::log_refused_fork_block( const full_block_type& full_block, const fork_block_check_result& check )
@@ -162,8 +172,12 @@ void sync_block_writer::log_refused_fork_block( const full_block_type& full_bloc
   if( block_num != _last_refused_fork_block_num )
   {
     _last_refused_fork_block_num = block_num;
-    ilog( "Not storing block ${block_id} (#${block_num}) of another branch: ${reason}",
-          ( "block_id", full_block.get_block_id() )( block_num )( "reason", check.reason ) );
+    if( check.result == fork_block_check_result::verdict::unchecked )
+      ilog( "Keeping block ${block_id} (#${block_num}) of another branch unchecked: ${reason}",
+            ( "block_id", full_block.get_block_id() )( block_num )( "reason", check.reason ) );
+    else
+      ilog( "Not storing block ${block_id} (#${block_num}) of another branch: ${reason}",
+            ( "block_id", full_block.get_block_id() )( block_num )( "reason", check.reason ) );
   }
 }
 
@@ -203,26 +217,37 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
   item_ptr state_head;
   if( linked_blocks != nullptr )
   {
+    using link_check_result = fork_database::link_check_result;
     state_head = _fork_db.fetch_block( state_head_block_id, true );
     link_check = [&]( const item_ptr& item )
     {
+      // the pushed block, stored unchecked as it links, was checked before
+      if( item->get_block_id() == full_block->get_block_id() )
+        return link_check_result::unchecked;
       fork_block_check_result check;
       try
       {
-        check = hive::chain::check_fork_block( _db, *item->full_block, item->prev.lock(), state_head );
+        // under the fork database's write lock
+        check = _fork_block_checker.check( _db, *item->full_block, item->prev.lock(), state_head,
+                                           _fork_db.fetch_block_by_number_unlocked( item->get_block_num() ) );
       }
       catch( const fc::exception& e )
       {
         check.result = fork_block_check_result::verdict::unswitchable;
         check.reason = "it can't be checked: " + e.to_string();
       }
-      if( check.result != fork_block_check_result::verdict::passed )
+      switch( check.result )
       {
-        log_refused_fork_block( *item->full_block, check );
-        return false;
+        case fork_block_check_result::verdict::passed:
+          linked_blocks->push_back( item );
+          return link_check_result::checked;
+        case fork_block_check_result::verdict::unchecked:
+          log_refused_fork_block( *item->full_block, check );
+          return link_check_result::unchecked;
+        default:
+          log_refused_fork_block( *item->full_block, check );
+          return link_check_result::refused;
       }
-      linked_blocks->push_back( item );
-      return true;
     };
   }
   const item_ptr new_head = _fork_db.push_block( full_block, unchecked, link_check );
@@ -287,12 +312,11 @@ bool sync_block_writer::push_block_without_state_change( const std::shared_ptr<f
 {
   if( refuse_block_on_discarded_block( *full_block, block_ctrl ) )
     return true;
-  if( skip & database::skip_witness_signature )
-    return false;
   const block_id_type& previous = full_block->get_block_header().previous;
   if( previous == state_head_block_id )
   {
-    if( !block_ctrl.refuses_mismatched_signature_quietly() || is_signed_by_named_witness( *full_block ) )
+    if( ( skip & database::skip_witness_signature ) || !block_ctrl.refuses_mismatched_signature_quietly() ||
+        is_signed_by_named_witness( *full_block ) )
       return false;
     // which the pending transactions may have changed in the state; push_block() decides then
     const std::string& witness_name = full_block->get_block_header().witness;
@@ -313,16 +337,29 @@ bool sync_block_writer::push_block_without_state_change( const std::shared_ptr<f
     block_ctrl.on_fork_unchecked();
     return true;
   }
-  // a block that links to stored blocks may change the state when it is above the head, or links blocks stored before
-  // it; one that passes the check is stored by push_block(), as any block that may, and so is a copy of one stored
-  if( full_block->get_block_num() > state_head_block_num || _fork_db.has_unlinked_child( full_block->get_block_id() ) ||
-      _fork_db.is_known_block( full_block->get_block_id() ) )
+  // a copy of a block stored already is left to push_block(), which neither checks nor refuses it
+  if( _fork_db.is_known_block( full_block->get_block_id() ) )
     return false;
   // the state at the fork point is kept by the undo states, which the pending transactions only add to
   const fork_block_check_result check = check_fork_block( *full_block, parent, state_head_block_id );
-  if( check.result == fork_block_check_result::verdict::passed )
+  // stored, a block may change the state when it is above the head, or links blocks stored before it: push_block()
+  // stores it then, taking this result for the same block on the same head
+  const bool may_change_state = full_block->get_block_num() > state_head_block_num ||
+                                _fork_db.has_unlinked_child( full_block->get_block_id() );
+  if( check.result == fork_block_check_result::verdict::passed ||
+      ( check.result == fork_block_check_result::verdict::unchecked && may_change_state ) )
+  {
+    _last_fork_block_check = last_fork_block_check{ full_block->get_block_id(), state_head_block_id, check };
     return false;
+  }
   check_merkle_root( *full_block, skip );
+  if( check.result == fork_block_check_result::verdict::unchecked )
+  {
+    log_refused_fork_block( *full_block, check );
+    store_in_fork_db( full_block, block_ctrl, true, state_head_block_id, nullptr );
+    block_ctrl.on_fork_unchecked();
+    return true;
+  }
   refuse_fork_block( *full_block, check, block_ctrl );
   return true;
 }
@@ -350,24 +387,31 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
     return false;
   }
   // a block on another branch is checked against the state where the branch leaves our chain and the blocks of the
-  // branch before it is stored; one whose parent is not stored waits unchecked until it links
+  // branch before it is stored, below the last checkpoint (skip_witness_signature) as well; one whose parent is not
+  // stored waits unchecked until it links
   bool unchecked = false;
   // a copy of a block stored already (of our chain, maybe) is not checked again, nor refused
-  if( check_signatures && !on_head && !_fork_db.is_known_block( full_block->get_block_id() ) )
+  if( !on_head && !_fork_db.is_known_block( full_block->get_block_id() ) )
   {
     const item_ptr parent = _fork_db.fetch_block( full_block->get_block_header().previous, true );
-    if( parent )
+    if( !parent )
+      unchecked = true;
+    else
     {
       const fork_block_check_result check = check_fork_block( *full_block, parent, state_head_block_id );
-      if( check.result != fork_block_check_result::verdict::passed )
+      if( check.result == fork_block_check_result::verdict::unchecked )
+      {
+        log_refused_fork_block( *full_block, check );
+        unchecked = true;
+      }
+      else if( check.result != fork_block_check_result::verdict::passed )
       {
         refuse_fork_block( *full_block, check, block_ctrl );
         return false;
       }
     }
-    else
-      unchecked = true;
   }
+  _last_fork_block_check.reset();
 
   std::vector<std::shared_ptr<full_block_type>> blocks;
   // the blocks stored before that linked as the block was stored and passed their check: handed over to be relayed
@@ -387,8 +431,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
 
   if (true) //if fork checking enabled
   {
-    const item_ptr new_head = store_in_fork_db( full_block, block_ctrl, unchecked, state_head_block_id,
-                                                check_signatures ? &linked_blocks : nullptr );
+    const item_ptr new_head = store_in_fork_db( full_block, block_ctrl, unchecked, state_head_block_id, &linked_blocks );
     if( !new_head )
     {
       block_ctrl.on_fork_unchecked();

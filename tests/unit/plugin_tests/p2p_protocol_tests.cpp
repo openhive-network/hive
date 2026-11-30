@@ -80,6 +80,16 @@ block_ptr block_on( const block_ptr& block, const block_id_type& previous, const
   return hive::chain::full_block_type::create_from_block_header_and_transactions( copy, block->get_full_transactions(), &key );
 }
 
+/// A copy of @p block on @p previous naming @p witness as its producer, signed with @p key
+block_ptr block_by_on( const block_ptr& block, const block_id_type& previous, const std::string& witness,
+                       const fc::ecc::private_key& key )
+{
+  hive::chain::signed_block copy = block->get_block();
+  copy.previous = previous;
+  copy.witness = witness;
+  return hive::chain::full_block_type::create_from_block_header_and_transactions( copy, block->get_full_transactions(), &key );
+}
+
 struct p2p_protocol_fixture : public witness_fixture
 {
   p2p_protocol_fixture() : peer_thread( "test_peers" ) {}
@@ -725,6 +735,42 @@ struct second_node : public witness_fixture
   }
 
   p2p_plugin& p2p() { return theApp.get_plugin< p2p_plugin >(); }
+
+  block_id_type head_block_id()
+  {
+    block_id_type head;
+    db->with_read_lock( [&]() { head = db->head_block_id(); } );
+    return head;
+  }
+};
+
+/**
+ * Another hived node, without a witness, in the data directory it is given, with the genesis and logging it is given,
+ * that accepts connections and tells no peer of others. Its data directory is not cleared when it starts or stops, so
+ * another one started there, its peer database included, is the same node restarted. Stop it with stop() before its
+ * data directory goes.
+ */
+struct restartable_node : public witness_fixture
+{
+  restartable_node( const fc::path& data_dir, fc::time_point_sec genesis, const fc::optional< fc::logging_config >& logging )
+    : witness_fixture( false )
+  {
+    set_data_dir( data_dir.string() );
+    set_genesis_time( genesis );
+    set_logging_config( logging );
+    initialize( 0, {}, {}, { config_line_t( { "p2p-parameters",
+      { R"({"listen_endpoint":"127.0.0.1:0","accept_incoming_connections":true,"peer_advertising_disabled":true})" } } ) } );
+  }
+
+  void stop()
+  {
+    theApp.generate_interrupt_request();
+    theApp.wait4interrupt_request();
+    theApp.quit( true );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+  }
+
+  fc::ip::endpoint endpoint() { return theApp.get_plugin< p2p_plugin >().get_info()[ "listening_on" ].as< fc::ip::endpoint >(); }
 
   block_id_type head_block_id()
   {
@@ -7480,7 +7526,7 @@ BOOST_AUTO_TEST_CASE( block_with_mismatched_signature_refused_quietly_test )
   } );
 }
 
-/// A live block on another branch signed with a key its witness doesn't have is refused for its producer without
+/// A live block on another branch naming a producer that is no witness is refused for its producer without
 /// blaming its sender (honest peers relay such blocks unchecked): it is neither stored nor advertised to an in-sync
 /// peer, nor fetched again when another peer advertises it, while a block of that branch whose producer fits is
 /// advertised, as before. A block whose parent the node doesn't have is kept unchecked: not advertised, and a peer
@@ -7499,7 +7545,7 @@ BOOST_AUTO_TEST_CASE( fork_block_refused_for_its_producer_and_unlinked_block_ser
     connect_in_sync( *observer );
 
     const block_ptr checked = fork[ 5 ];
-    const block_ptr refused = with_bad_signature( fork[ 5 ] );
+    const block_ptr refused = block_by_on( fork[ 5 ], fork[ 5 ]->get_block_header().previous, "nobody", init_account_priv_key );
     const block_ptr unchecked = block_on( fork[ 6 ], fake_block_id( 6, "parent the node doesn't have" ), init_account_priv_key );
     auto sender = connect_live_peer( "peer relaying another branch", { checked, refused } );
     sender->advertise( block_message_type, { item_hash_t( checked->get_block_id() ), item_hash_t( refused->get_block_id() ) } );
@@ -7739,28 +7785,27 @@ BOOST_AUTO_TEST_CASE( block_with_failing_transaction_closed_with_decodable_reaso
   } );
 }
 
-/// A peer that delivers for sync a block whose producer doesn't fit its branch (the first block of a branch longer than
-/// the node's chain, signed with a key its witness doesn't have) listed that block as part of its chain: it is
-/// disconnected and banned, so dialing the node again with its node key it is rejected. A peer that relays another
-/// such block live is kept, without a strike, and that block is not fetched again from another peer. The node stays
-/// on its chain.
+/// A peer that delivers for sync a block that can't be valid on its branch (the first block of a branch longer than the
+/// node's chain, naming a producer that is no witness) listed that block as part of its chain: it is disconnected and
+/// banned, so dialing the node again with its node key it is rejected. A peer that relays another such block live is
+/// kept, without a strike, and that block is not fetched again from another peer. The node stays on its chain.
 BOOST_AUTO_TEST_CASE( sync_peer_of_block_refused_for_its_producer_banned_test )
 {
   const std::vector< block_ptr > chain = generate_chain( 6 );
   const std::vector< block_ptr > fork = generate_chain( 9, 5 );
   BOOST_REQUIRE( fork[ 3 ]->get_block_id() == chain[ 3 ]->get_block_id() );
   BOOST_REQUIRE( fork[ 4 ]->get_block_id() != chain[ 4 ]->get_block_id() );
-  // the fork from its block 5 on, the first block of it signed with @p key, so the rest builds on a block that doesn't fit
-  const auto branch_signed_with = [&]( const fc::ecc::private_key& key )
+  // the fork from its block 5 on, the first block of it naming @p producer and signed with @p key, so the rest builds on it
+  const auto branch_of = [&]( const std::string& producer, const fc::ecc::private_key& key )
   {
     std::vector< block_ptr > branch( fork.begin(), fork.begin() + 4 );
-    branch.push_back( block_on( fork[ 4 ], fork[ 3 ]->get_block_id(), key ) );
+    branch.push_back( block_by_on( fork[ 4 ], fork[ 3 ]->get_block_id(), producer, key ) );
     for( size_t i = 5; i < fork.size(); ++i )
       branch.push_back( block_on( fork[ i ], branch.back()->get_block_id(), init_account_priv_key ) );
     return branch;
   };
-  const std::vector< block_ptr > synced_branch = branch_signed_with( fc::ecc::private_key::generate() );
-  const block_ptr relayed = branch_signed_with( fc::ecc::private_key::generate() )[ 4 ];
+  const std::vector< block_ptr > synced_branch = branch_of( "nobody", init_account_priv_key );
+  const block_ptr relayed = branch_of( "noone", init_account_priv_key )[ 4 ];
   start_node();
   run( [&]()
   {
@@ -7795,6 +7840,96 @@ BOOST_AUTO_TEST_CASE( sync_peer_of_block_refused_for_its_producer_banned_test )
     BOOST_CHECK( !relay->closed() );
     BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
   } );
+}
+
+/// A peer delivers for sync a branch whose first block can't be valid on it (it names a producer that is no witness),
+/// before a peer delivering a longer branch from the same fork point whose blocks are valid: the first peer is
+/// disconnected and banned, the second is kept, and the node switches to its branch.
+BOOST_AUTO_TEST_CASE( junk_branch_before_valid_branch_bans_only_its_peer_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 6 );
+  const std::vector< block_ptr > fork = generate_chain( 9, 5 );
+  BOOST_REQUIRE( fork[ 3 ]->get_block_id() == chain[ 3 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() != chain[ 4 ]->get_block_id() );
+  std::vector< block_ptr > junk( fork.begin(), fork.begin() + 4 );
+  junk.push_back( block_by_on( fork[ 4 ], fork[ 3 ]->get_block_id(), "nobody", init_account_priv_key ) );
+  for( size_t i = 5; i < fork.size(); ++i )
+    junk.push_back( block_on( fork[ i ], junk.back()->get_block_id(), init_account_priv_key ) );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 6 );
+
+    auto junk_source = make_peer( "peer serving a junk branch" );
+    junk_source->serve_blocks( junk );
+    junk_source->connect( node_endpoint() );
+    require_closed_with( *junk_source, "producer does not fit" );
+    BOOST_CHECK( head_block_id() == chain[ 5 ]->get_block_id() );
+
+    auto source = make_peer( "peer serving a valid branch" );
+    source->serve_blocks( fork );
+    source->connect( node_endpoint() );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == fork.back()->get_block_id(); }, fc::seconds( 30 ) ),
+                           "the node did not switch to the valid branch, its head is #" << get_block_num() );
+    require_kept( *source );
+    for( size_t i = 4; i < junk.size(); ++i )
+      BOOST_CHECK( !get_block_reader().is_known_block( junk[ i ]->get_block_id() ) );
+  } );
+}
+
+/// A node bans a peer that delivered for sync a block that can't be valid on its branch, and rejects it when it dials
+/// again. Restarted in the same data directory, the node takes that peer up: no ban outlives the node. The node is a
+/// restartable_node, the case's own node not started, so that nothing the nodes do as they stop reaches it.
+BOOST_AUTO_TEST_CASE( ban_of_sync_peer_gone_after_restart_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 6 );
+  const std::vector< block_ptr > fork = generate_chain( 9, 5 );
+  BOOST_REQUIRE( fork[ 3 ]->get_block_id() == chain[ 3 ]->get_block_id() );
+  std::vector< block_ptr > junk( fork.begin(), fork.begin() + 4 );
+  junk.push_back( block_by_on( fork[ 4 ], fork[ 3 ]->get_block_id(), "nobody", init_account_priv_key ) );
+  for( size_t i = 5; i < fork.size(); ++i )
+    junk.push_back( block_on( fork[ i ], junk.back()->get_block_id(), init_account_priv_key ) );
+  fc::temp_directory node_dir( hive::utilities::temp_directory_path() );
+  const auto peer_of = [&]( restartable_node& node, const std::string& name )
+  {
+    return std::make_unique< test_peer >( peer_thread, node.db->get_chain_id(), name );
+  };
+  // as run() does: the nodes' own threads go on while this one waits
+  fc::thread body_thread;
+  body_thread.async( [&]()
+  {
+    fc::ecc::private_key banned_key;
+    {
+      restartable_node node( node_dir.path(), get_genesis_time(), get_logging_config() );
+      BOOST_SCOPE_EXIT( &node ) { node.stop(); } BOOST_SCOPE_EXIT_END
+      auto source = peer_of( node, "initial source" );
+      source->serve_blocks( chain );
+      source->connect( node.endpoint() );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return node.head_block_id() == chain.back()->get_block_id(); }, fc::seconds( 30 ) ),
+                             "the node did not sync" );
+
+      auto junk_source = peer_of( node, "peer serving a junk branch" );
+      junk_source->serve_blocks( junk );
+      junk_source->connect( node.endpoint() );
+      require_closed_with( *junk_source, "producer does not fit" );
+      banned_key = junk_source->key();
+
+      auto again = peer_of( node, "the banned peer again" );
+      again->hello().key = banned_key;
+      again->connect( node.endpoint() );
+      BOOST_REQUIRE_MESSAGE( again->wait_closed( reply_timeout ), "the node did not close the connection" );
+      BOOST_REQUIRE_MESSAGE( again->rejection(), "the node did not reject the hello" );
+    }
+
+    restartable_node restarted( node_dir.path(), get_genesis_time(), get_logging_config() );
+    BOOST_SCOPE_EXIT( &restarted ) { restarted.stop(); } BOOST_SCOPE_EXIT_END
+    auto after_restart = peer_of( restarted, "the banned peer after the restart" );
+    after_restart->hello().key = banned_key;
+    after_restart->connect( restarted.endpoint() );
+    BOOST_CHECK_MESSAGE( after_restart->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ),
+                         "the restarted node did not take up the peer" );
+    BOOST_CHECK( !after_restart->rejection() );
+  } ).wait();
 }
 
 /// Connection limit (category 2): with maximum_number_of_connections connections, the next peer's hello is

@@ -2221,9 +2221,10 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_removes_every_block_built_on_failed_blo
 }
 
 /// A block on another branch counts and is relayed as before when its producer fits the branch: the witness scheduled
-/// for its slot, signed with that witness's key; otherwise (a witness out of the schedule with its own key, another
-/// key, a name no witness has) it is refused for its producer: not stored, without an exception, a notification of a
-/// finished push or the pending transactions applied again. A block whose parent is not stored is kept unchecked, at
+/// for its slot, signed with that witness's key. One that can't be valid on the branch (a witness out of the schedule
+/// with its own key, a name no witness has) is refused for its producer: not stored, without an exception, a
+/// notification of a finished push or the pending transactions applied again. One of the scheduled witness signed with
+/// another key is kept unchecked, without any of those either. A block whose parent is not stored is kept unchecked, at
 /// most MAX_UNCHECKED_BLOCKS_PER_HEIGHT of them at one height: one more takes the place of the oldest one, which
 /// nothing builds on, without an exception.
 BOOST_AUTO_TEST_CASE( fork_blocks_refused_unless_their_producer_fits )
@@ -2264,11 +2265,20 @@ BOOST_AUTO_TEST_CASE( fork_blocks_refused_unless_their_producer_fits )
     }
     BOOST_CHECK_EQUAL( finished.count, 1u );
 
-    const std::vector< std::shared_ptr<full_block_type> > unchecked = {
+    {
+      const fc::time_point_sec next_time = fork_time + HIVE_BLOCK_INTERVAL;
+      const auto with_other_key = signed_block_on( fork_parent, witness_scheduled_at( db1, next_time ), next_time, alice_key );
+      recording_block_flow_control< existing_block_flow_control > block_ctrl( with_other_key );
+      BOOST_CHECK_NO_THROW( BOOST_CHECK( !chain_plugin1.push_block( block_ctrl ) ) );
+      BOOST_CHECK( block_ctrl.kept_unchecked() );
+      BOOST_CHECK( !block_ctrl.refused() );
+      BOOST_CHECK( !block_ctrl.pending_reapplied );
+      BOOST_CHECK( chain_plugin1.is_unchecked_block( with_other_key->get_block_id() ) );
+    }
+    const std::vector< std::shared_ptr<full_block_type> > refused = {
       signed_block_on( fork_parent, "alice", fork_time, alice_key ),
-      signed_block_on( fork_parent, scheduled, fork_time, alice_key ),
       signed_block_on( fork_parent, "nobody", fork_time, fixture1.init_account_priv_key ) };
-    for( const auto& block : unchecked )
+    for( const auto& block : refused )
     {
       recording_block_flow_control< existing_block_flow_control > block_ctrl( block );
       BOOST_CHECK_NO_THROW( BOOST_CHECK( !chain_plugin1.push_block( block_ctrl ) ) );
@@ -2322,8 +2332,9 @@ BOOST_AUTO_TEST_CASE( fork_blocks_refused_unless_their_producer_fits )
 }
 
 /// Unchecked blocks are no votes: a branch of six blocks on top of a block, naming six witnesses of the schedule, that
-/// came before their parent and linked without a check (the signature check skipped then), doesn't make the block
-/// irreversible, while the same branch stored in order does.
+/// came before their parent and linked as blocks of another branch with no state head to check them against (kept
+/// unchecked then), doesn't make the block irreversible, while the same branch stored in order, each block on the
+/// state head, does.
 BOOST_FIXTURE_TEST_CASE( unchecked_blocks_are_no_votes, clean_database_fixture )
 {
   try {
@@ -2348,11 +2359,13 @@ BOOST_FIXTURE_TEST_CASE( unchecked_blocks_are_no_votes, clean_database_fixture )
       for( uint32_t i = 0; i < 6; ++i )
         branch.push_back( signed_block_on( i == 0 ? voted->get_block_id() : branch.back()->get_block_id(),
                                            scheduled_witnesses[ i ]->owner, fc::time_point_sec( 9 + 3 * i ), init_account_priv_key ) );
-      // a state head above every block keeps them all in the fork database without applying any
+      // a state head above every block keeps them all in the fork database without applying any; one in order is taken
+      // as built on the state head, so it is not checked as a block of another branch
       const auto push = [&]( const std::shared_ptr< full_block_type >& block, uint32_t skip )
       {
         existing_block_flow_control block_ctrl( block );
-        writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), block_id_type(), skip, nullptr, nullptr );
+        const block_id_type state_head = in_order ? block->get_block_header().previous : block_id_type();
+        writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), state_head, skip, nullptr, nullptr );
         BOOST_REQUIRE( block_ctrl.ignored() );
       };
       push( root, database::skip_merkle_check | database::skip_witness_signature );
@@ -2829,20 +2842,21 @@ BOOST_FIXTURE_TEST_CASE( checked_head_preferred_to_unchecked_head_of_equal_heigh
         while( ( unchecked_head->get_block_id() < checked_head->get_block_id() ) != unchecked_first );
 
         sync_block_writer writer( *block_storage, *db, theApp );
-        // a state head above every block keeps them all in the fork database without applying any
-        const auto push = [&]( const std::shared_ptr< full_block_type >& block, uint32_t skip )
+        // a state head above every block keeps them all in the fork database without applying any; one taken as built
+        // on the state head is not checked as a block of another branch
+        const auto push = [&]( const std::shared_ptr< full_block_type >& block, uint32_t skip, bool on_state_head )
         {
           existing_block_flow_control block_ctrl( block );
-          writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), block_id_type(), skip, nullptr, nullptr );
+          const block_id_type state_head = on_state_head ? block->get_block_header().previous : block_id_type();
+          writer.push_block( block, block_ctrl, std::numeric_limits< uint32_t >::max(), state_head, skip, nullptr, nullptr );
           BOOST_REQUIRE( block_ctrl.ignored() );
         };
-        // the unchecked head came before its parent, and linked without a check (the signature check skipped then)
-        push( branch.front(), database::skip_merkle_check | database::skip_witness_signature );
-        BOOST_CHECK_THROW( push( unchecked_head, database::skip_merkle_check ), unlinkable_block_exception );
-        std::vector< std::shared_ptr< full_block_type > > blocks( branch.begin() + 1, branch.end() );
+        std::vector< std::shared_ptr< full_block_type > > blocks( branch.begin(), branch.end() );
         blocks.push_back( checked_head );
         for( const auto& block : blocks )
-          push( block, database::skip_merkle_check | database::skip_witness_signature );
+          push( block, database::skip_merkle_check | database::skip_witness_signature, true );
+        // the unchecked head, of another branch, with no state head to check it against
+        push( unchecked_head, database::skip_merkle_check, false );
         BOOST_REQUIRE( !writer.is_unchecked_block( checked_head->get_block_id() ) );
         BOOST_REQUIRE( writer.is_unchecked_block( unchecked_head->get_block_id() ) );
 
@@ -2941,17 +2955,87 @@ namespace
   }
 
   /// Pushes to @p chain, in order, as sync delivers them, the blocks of the chain of @p from above @p fork_point_num;
-  /// requires that none is refused or kept unchecked
-  void deliver_chain_above( hived_fixture& from, hive::plugins::chain::chain_plugin& chain, uint32_t fork_point_num )
+  /// requires that none is refused, and returns the numbers of those kept unchecked
+  std::vector< uint32_t > deliver_chain_above( hived_fixture& from, hive::plugins::chain::chain_plugin& chain, uint32_t fork_point_num )
   {
+    std::vector< uint32_t > kept_unchecked;
     for( uint32_t num = fork_point_num + 1; num <= from.db->head_block_num(); ++num )
     {
       const auto block = from.get_block_reader().get_block_by_number( num );
       existing_block_flow_control block_ctrl( block );
       BOOST_REQUIRE_NO_THROW( chain.push_block( block_ctrl ) );
-      BOOST_REQUIRE_MESSAGE( !block_ctrl.refused() && !block_ctrl.kept_unchecked(),
-                             "block #" << num << " was " << ( block_ctrl.refused() ? "refused" : "kept unchecked" ) );
+      BOOST_REQUIRE_MESSAGE( !block_ctrl.refused(), "block #" << num << " was refused" );
+      if( block_ctrl.kept_unchecked() )
+        kept_unchecked.push_back( num );
     }
+    return kept_unchecked;
+  }
+
+  /// Requires that the blocks of @p block_nums, of a branch leaving the chain at @p fork_point_num, are all of the first
+  /// schedule group past the two the schedules there tell exactly, whose order of witnesses is not known before it
+  void require_only_in_first_group_past_exact_ones( const std::vector< uint32_t >& block_nums, uint32_t fork_point_num )
+  {
+    const uint32_t first = ( fork_point_num / HIVE_MAX_WITNESSES + 2 ) * HIVE_MAX_WITNESSES + 1;
+    for( const uint32_t num : block_nums )
+      BOOST_CHECK_MESSAGE( num >= first && num < first + HIVE_MAX_WITNESSES, "block #" << num << " was kept unchecked" );
+  }
+
+  /// The absolute slot of @p timestamp in @p db (dynamic_global_property_object::current_aslot), at or before its head's
+  /// time as well
+  int64_t absolute_slot_in( const database& db, fc::time_point_sec timestamp )
+  {
+    return int64_t( db.get_dynamic_global_properties().get_current_aslot() ) +
+           int64_t( timestamp.sec_since_epoch() / HIVE_BLOCK_INTERVAL ) -
+           int64_t( db.head_block_time().sec_since_epoch() / HIVE_BLOCK_INTERVAL );
+  }
+
+  /// The schedule @p db had at block @p fork_point_num that names the witness of block @p block_num of a branch leaving
+  /// the chain there: the current one up to the first reshuffle after it, the future one in the next schedule group
+  const witness_schedule_object& fork_point_schedule_of( const database& db, uint32_t fork_point_num, uint32_t block_num )
+  {
+    const uint32_t first_reshuffle = ( fork_point_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+    BOOST_REQUIRE_LE( block_num, first_reshuffle + HIVE_MAX_WITNESSES );
+    const witness_schedule_object& now = block_num <= first_reshuffle ? db.get_witness_schedule_object() :
+                                                                        db.get_future_witness_schedule_object();
+    const witness_schedule_object* wso = db.get_index< witness_schedule_index >().find_at_revision( now.get_id(), fork_point_num );
+    BOOST_REQUIRE( wso != nullptr );
+    return *wso;
+  }
+
+  /// The witness that fork_point_schedule_of() names for the slot of @p timestamp
+  account_name_type witness_scheduled_by_fork_point( const database& db, fc::time_point_sec timestamp, uint32_t fork_point_num,
+                                                     uint32_t block_num )
+  {
+    const witness_schedule_object& wso = fork_point_schedule_of( db, fork_point_num, block_num );
+    return wso.current_shuffled_witnesses[ absolute_slot_in( db, timestamp ) % wso.num_scheduled_witnesses ];
+  }
+
+  /// How a block of another branch was stored
+  enum class fork_block_outcome { checked, unchecked, refused, refused_for_producer };
+
+  std::ostream& operator<<( std::ostream& out, fork_block_outcome outcome )
+  {
+    static const char* const names[] = { "checked", "unchecked", "refused", "refused for its producer" };
+    return out << names[ static_cast< int >( outcome ) ];
+  }
+
+  /// Pushes @p block, of another branch than the head's and not completing a longer one, to the chain of @p fixture;
+  /// how it was stored
+  fork_block_outcome push_fork_block( hived_fixture& fixture, const std::shared_ptr<full_block_type>& block )
+  {
+    existing_block_flow_control block_ctrl( block );
+    BOOST_CHECK_NO_THROW( fixture.get_chain_plugin().push_block( block_ctrl ) );
+    BOOST_CHECK( !block_ctrl.forked() );
+    if( !fixture.get_block_reader().is_known_block( block->get_block_id() ) )
+    {
+      BOOST_CHECK( block_ctrl.refused() );
+      return block_ctrl.producer_refused() ? fork_block_outcome::refused_for_producer : fork_block_outcome::refused;
+    }
+    BOOST_CHECK( !block_ctrl.refused() );
+    if( !fixture.get_chain_plugin().is_unchecked_block( block->get_block_id() ) )
+      return fork_block_outcome::checked;
+    BOOST_CHECK( block_ctrl.kept_unchecked() );
+    return fork_block_outcome::unchecked;
   }
 
   /// The names of the witnesses in the state of @p db
@@ -2972,61 +3056,68 @@ namespace
   }
 }
 
-/// A network splits for 19 minutes, ten of the 21 witnesses on one side and eleven on the other. On the longer side
-/// ten witnesses change their signing keys early (half of them by witness_update_operation, half by
-/// witness_set_properties_operation) and sign their blocks with the new keys; on the shorter side two witnesses of the
-/// longer side change theirs too, so the node there no longer has the keys they sign the longer side's blocks with.
-/// Each side's schedules shuffle at their own times. A node of the shorter side gets the longer side's chain, block by
-/// block as sync delivers it: it stores every block (none is refused or kept unchecked), switches to that chain once
-/// it is longer, and ends at its head.
+/// A network splits for 19 minutes, ten of the 21 witnesses on one side and eleven on the other, and the signing keys of
+/// ten witnesses of the longer side change early, half of them by witness_update_operation, half by
+/// witness_set_properties_operation: on the longer side, which signs its blocks with the new keys, or on the shorter
+/// side, so the node there no longer has the keys the longer side signs its blocks with. Each side's schedules shuffle
+/// at their own times. A node of the shorter side gets the longer side's chain, block by block as sync delivers it: it
+/// refuses none, keeps none unchecked past the first schedule group after the exactly checked ones, switches to that
+/// chain once it is longer, and ends at its head.
 BOOST_AUTO_TEST_CASE( long_split_with_signing_key_changes_heals )
 {
   try
   {
-    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
-    auto common_logging_config = fixture1.get_logging_config();
-    const auto init_key = fixture1.init_account_priv_key;
-    fixture1.generate_blocks( 63 );
-    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
-    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
-    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
-    const uint32_t fork_point = db1.head_block_num();
-    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
+    for( const bool on_longer_side : { true, false } )
+      BOOST_TEST_CONTEXT( "keys changed on the " << ( on_longer_side ? "longer" : "shorter" ) << " side" )
+      {
+        SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+        auto common_logging_config = fixture1.get_logging_config();
+        const auto init_key = fixture1.init_account_priv_key;
+        fixture1.generate_blocks( 63 );
+        fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+        SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+        copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+        const uint32_t fork_point = db1.head_block_num();
+        BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
 
-    const std::vector< account_name_type > names = witness_names( db1 );
-    BOOST_REQUIRE_EQUAL( names.size(), size_t( HIVE_MAX_WITNESSES ) );
-    const std::vector< account_name_type > longer_side( names.begin() + 10, names.end() );
-    split_side shorter( fixture1, std::set< account_name_type >( names.begin(), names.begin() + 10 ), init_key );
-    split_side longer( fixture2, std::set< account_name_type >( longer_side.begin(), longer_side.end() ), init_key );
-    const auto longer_side_key = [&]( uint32_t i ) { return fixture2.generate_private_key( "longer side key " + std::to_string( i ) ); };
-    produce_split( shorter, longer, db1, 19 * 60 / HIVE_BLOCK_INTERVAL, [&]( uint32_t slot )
-    {
-      if( slot <= 10 )
-        longer.change_key( longer_side[ slot - 1 ], longer_side_key( slot - 1 ), slot % 2 == 0 );
-      else if( slot == 11 || slot == 12 )
-        shorter.change_key( longer_side[ slot - 2 ], fixture1.generate_private_key( "shorter side key " + std::to_string( slot ) ),
-                            slot == 12 );
-    } );
-    BOOST_REQUIRE_GT( db2.head_block_num(), db1.head_block_num() );
-    for( uint32_t i = 0; i < 10; ++i )
-      BOOST_REQUIRE( db2.get_witness( longer_side[ i ] ).signing_key == public_key_type( longer_side_key( i ).get_public_key() ) );
-    for( uint32_t i = 9; i < 11; ++i )
-      BOOST_REQUIRE( db1.get_witness( longer_side[ i ] ).signing_key != db2.get_witness( longer_side[ i ] ).signing_key );
+        const std::vector< account_name_type > names = witness_names( db1 );
+        BOOST_REQUIRE_EQUAL( names.size(), size_t( HIVE_MAX_WITNESSES ) );
+        const std::vector< account_name_type > longer_side( names.begin() + 10, names.end() );
+        split_side shorter( fixture1, std::set< account_name_type >( names.begin(), names.begin() + 10 ), init_key );
+        split_side longer( fixture2, std::set< account_name_type >( longer_side.begin(), longer_side.end() ), init_key );
+        split_side& changing_side = on_longer_side ? longer : shorter;
+        const auto new_key = [&]( uint32_t i ) { return fixture2.generate_private_key( "new key " + std::to_string( i ) ); };
+        produce_split( shorter, longer, db1, 19 * 60 / HIVE_BLOCK_INTERVAL, [&]( uint32_t slot )
+        {
+          if( slot <= 10 )
+            changing_side.change_key( longer_side[ slot - 1 ], new_key( slot - 1 ), slot % 2 == 0 );
+        } );
+        BOOST_REQUIRE_GT( db2.head_block_num(), db1.head_block_num() );
+        const database& changed = on_longer_side ? db2 : db1;
+        for( uint32_t i = 0; i < 10; ++i )
+        {
+          BOOST_REQUIRE( changed.get_witness( longer_side[ i ] ).signing_key == public_key_type( new_key( i ).get_public_key() ) );
+          BOOST_REQUIRE( db1.get_witness( longer_side[ i ] ).signing_key != db2.get_witness( longer_side[ i ] ).signing_key );
+        }
 
-    deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point );
-    BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
-    fixture1.validate_database();
+        require_only_in_first_group_past_exact_ones( deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point ),
+                                                     fork_point );
+        BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
+        fixture1.validate_database();
+      }
   }
   FC_LOG_AND_RETHROW()
 }
 
-/// A network of 33 witnesses splits for an hour, eight elected witnesses on one side and the rest on the other. On the
-/// longer side votes make eight witnesses elected that the shorter side doesn't schedule, so after two reshuffles its
-/// schedules hold witnesses the shorter side's state doesn't schedule, in an order of their own; its witnesses repeat
-/// within a schedule group, as the shorter side's slots are missed, and its timeshare witness may be one outside the 30
-/// with the most votes. A node of the shorter side gets the longer side's chain as sync delivers it: it stores every
-/// block, switches to that chain once it is longer, and ends at its head.
-BOOST_AUTO_TEST_CASE( long_split_with_schedule_drift_heals )
+/// A network of 39 witnesses splits for half an hour. Where it splits, the 20 elected witnesses are those the init miner
+/// votes for, all of them init miners; eighteen witnesses registered without votes and one init miner have none. On
+/// the longer side the init miner moves its votes from the nine elected witnesses of the shorter side to nine of the
+/// registered ones, whose names come last, so after two reshuffles nine of the witnesses the longer side's schedules
+/// name are outside the 20 with the most votes where the network split, and outside the 30 first by votes and name
+/// on the shorter side, in an order of their own. A node of the shorter side gets the longer side's chain as sync
+/// delivers it: it refuses none, keeps none unchecked past the first schedule group after the exactly checked ones,
+/// switches to that chain once it is longer, and ends at its head.
+BOOST_AUTO_TEST_CASE( long_split_with_heavy_vote_drift_heals )
 {
   try
   {
@@ -3047,254 +3138,451 @@ BOOST_AUTO_TEST_CASE( long_split_with_schedule_drift_heals )
     fixture2.set_account_creation_fee( fee, carrier->get_full_transactions().front()->get_transaction_id() );
     copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
     BOOST_REQUIRE( db2.get_witness_schedule_object().median_props.account_creation_fee == fee );
-    // all without votes, so the 20 elected are the first 20 by name, all of them init miners, and the timeshare
-    // witness is one of the others
-    for( uint32_t i = 1; i <= 12; ++i )
-    {
-      const std::string name = ( i < 10 ? "witness0" : "witness" ) + std::to_string( i );
-      fixture1.account_create( name, init_key.get_public_key() );
-      fixture1.witness_create( name, init_key, "url", init_key.get_public_key(), HIVE_asset( 0 ) );
-    }
+
+    std::vector< account_name_type > registered;
+    for( const std::string prefix : { "backup0", "witness0" } )
+      for( uint32_t i = 1; i <= 9; ++i )
+      {
+        const std::string name = prefix + std::to_string( i );
+        fixture1.account_create( name, init_key.get_public_key() );
+        fixture1.witness_create( name, init_key, "url", init_key.get_public_key(), HIVE_asset( 0 ) );
+        registered.push_back( name );
+      }
+    // the ones votes move to: those whose names come last
+    registered.erase( registered.begin(), registered.begin() + 9 );
+    std::vector< account_name_type > voted = { HIVE_INIT_MINER_NAME };
+    for( uint32_t i = 1; i < 20; ++i )
+      voted.push_back( HIVE_INIT_MINER_NAME + std::to_string( i ) );
+    for( const account_name_type& witness : voted )
+      fixture1.witness_vote( HIVE_INIT_MINER_NAME, witness, init_key );
     fixture1.generate_blocks( 2 * HIVE_MAX_WITNESSES );
     copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
     const uint32_t fork_point = db1.head_block_num();
     BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
+    for( const account_name_type& witness : voted )
+      BOOST_REQUIRE( is_scheduled( db1, witness ) );
 
-    const std::set< account_name_type > shorter_side = { "initminer2", "initminer20", "initminer3", "initminer4",
-                                                         "initminer5", "initminer6", "initminer7", "initminer8" };
+    const std::vector< account_name_type > moved_from( voted.begin() + 11, voted.end() );
+    BOOST_REQUIRE_EQUAL( moved_from.size(), 9u );
     std::set< account_name_type > longer_side;
     for( const account_name_type& name : witness_names( db1 ) )
-      if( shorter_side.count( name ) == 0 )
+      if( std::find( moved_from.begin(), moved_from.end(), name ) == moved_from.end() )
         longer_side.insert( name );
-    BOOST_REQUIRE_EQUAL( longer_side.size(), 25u );
-    split_side shorter( fixture1, shorter_side, init_key );
+    BOOST_REQUIRE_EQUAL( longer_side.size(), 30u );
+    split_side shorter( fixture1, std::set< account_name_type >( moved_from.begin(), moved_from.end() ), init_key );
     split_side longer( fixture2, longer_side, init_key );
-    produce_split( shorter, longer, db1, 60 * 60 / HIVE_BLOCK_INTERVAL, [&]( uint32_t slot )
+    produce_split( shorter, longer, db1, 30 * 60 / HIVE_BLOCK_INTERVAL, [&]( uint32_t slot )
     {
       if( slot == 1 )
-        for( uint32_t i = 1; i <= 8; ++i )
-          fixture2.witness_vote( HIVE_INIT_MINER_NAME, "witness0" + std::to_string( i ), init_key );
+        for( uint32_t i = 0; i < moved_from.size(); ++i )
+        {
+          fixture2.witness_vote( HIVE_INIT_MINER_NAME, moved_from[ i ], init_key, false );
+          fixture2.witness_vote( HIVE_INIT_MINER_NAME, registered[ i ], init_key );
+        }
     } );
     BOOST_REQUIRE_GT( db2.head_block_num(), db1.head_block_num() );
-    // the voted ones are all elected on the longer side; on the shorter side one at most is scheduled, the timeshare one
-    uint32_t scheduled_on_longer_side = 0;
-    uint32_t scheduled_on_shorter_side = 0;
-    for( uint32_t i = 1; i <= 8; ++i )
+    for( const account_name_type& witness : registered )
     {
-      scheduled_on_longer_side += is_scheduled( db2, "witness0" + std::to_string( i ) );
-      scheduled_on_shorter_side += is_scheduled( db1, "witness0" + std::to_string( i ) );
+      BOOST_REQUIRE( is_scheduled( db2, witness ) );
+      BOOST_REQUIRE( !is_scheduled( db1, witness ) || db1.get_witness( witness ).schedule == witness_object::timeshare );
     }
-    BOOST_REQUIRE_EQUAL( scheduled_on_longer_side, 8u );
-    BOOST_REQUIRE_LE( scheduled_on_shorter_side, 1u );
 
-    deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point );
+    require_only_in_first_group_past_exact_ones( deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point ),
+                                                 fork_point );
     BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
     fixture1.validate_database();
   }
   FC_LOG_AND_RETHROW()
 }
 
-/// Up to the first reshuffle of a branch, its blocks are checked against the schedule where the branch leaves the
-/// chain: a block in the head's slot by another scheduled witness, signed with that witness's key, is refused for its
-/// producer, and so is a block of the witness scheduled for the head's slot in the next slot; the block of the witness
-/// scheduled for that next slot is stored.
-BOOST_FIXTURE_TEST_CASE( fork_block_of_another_scheduled_witness_refused, clean_database_fixture )
+/// A fork of two blocks leaving the chain one or two blocks below a block number that is a multiple of 21, where the
+/// schedule is shuffled, while the chain went past that reshuffle, is stored as checked: the branch's block of that
+/// number is checked against the schedule in force where the branch leaves the chain, the next one against the future
+/// schedule there, which the reshuffle made the current one.
+BOOST_FIXTURE_TEST_CASE( two_block_fork_across_reshuffle_stored_checked, clean_database_fixture )
 {
   try {
     generate_blocks( 63 );
-    const auto head = get_block_reader().head_block();
-    const block_id_type fork_parent = head->get_block_header().previous;
-    const fc::time_point_sec head_time = head->get_block_header().timestamp;
-    const account_name_type head_witness = head->get_block_header().witness;
-    const account_name_type next_witness = witness_scheduled_at( *db, head_time + HIVE_BLOCK_INTERVAL );
-    BOOST_REQUIRE( next_witness != head_witness );
-    BOOST_REQUIRE( witness_scheduled_at( *db, head_time ) == head_witness );
+    for( const uint32_t below_reshuffle : { 1u, 2u } )
+      BOOST_TEST_CONTEXT( "fork point " << below_reshuffle << " below a reshuffle" )
+      {
+        while( ( db->head_block_num() + below_reshuffle ) % HIVE_MAX_WITNESSES != 0 )
+          generate_block();
+        const auto fork_point = get_block_reader().head_block();
+        const uint32_t fork_point_num = fork_point->get_block_num();
+        generate_blocks( 3 );
+        BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+        const block_id_type head = db->head_block_id();
 
-    for( const auto& refused : { block_by( fork_parent, next_witness, head_time, init_account_priv_key ),
-                                 block_by( fork_parent, head_witness, head_time + HIVE_BLOCK_INTERVAL, init_account_priv_key ) } )
-    {
-      existing_block_flow_control block_ctrl( refused );
-      BOOST_CHECK_NO_THROW( get_chain_plugin().push_block( block_ctrl ) );
-      BOOST_CHECK( block_ctrl.producer_refused() );
-      BOOST_CHECK( !get_block_reader().is_known_block( refused->get_block_id() ) );
-    }
-    const auto stored = block_by( fork_parent, next_witness, head_time + HIVE_BLOCK_INTERVAL, init_account_priv_key );
-    existing_block_flow_control block_ctrl( stored );
-    BOOST_CHECK_NO_THROW( get_chain_plugin().push_block( block_ctrl ) );
-    BOOST_CHECK( !block_ctrl.refused() );
-    BOOST_CHECK( get_block_reader().is_known_block( stored->get_block_id() ) );
-    BOOST_CHECK( !get_chain_plugin().is_unchecked_block( stored->get_block_id() ) );
-    BOOST_CHECK( db->head_block_id() == head->get_block_id() );
-  } catch (fc::exception& e) {
-    edump((e.to_detail_string()));
-    throw;
+        // a slot later than the chain, so the branch differs from it
+        block_id_type previous = fork_point->get_block_id();
+        fc::time_point_sec timestamp = fork_point->get_block_header().timestamp + HIVE_BLOCK_INTERVAL;
+        for( uint32_t num = fork_point_num + 1; num <= fork_point_num + 2; ++num )
+        {
+          timestamp += HIVE_BLOCK_INTERVAL;
+          const auto block = block_by( previous, witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, num ),
+                                       timestamp, init_account_priv_key );
+          BOOST_CHECK_EQUAL( push_fork_block( *this, block ), fork_block_outcome::checked );
+          previous = block->get_block_id();
+        }
+        BOOST_CHECK( db->head_block_id() == head );
+      }
   }
+  FC_LOG_AND_RETHROW()
 }
 
-/// A key set for a witness on a branch counts from the next block of the branch on. A block on a block carrying a
-/// witness_update_operation of its witness, authorized by the witness account, signed with the new key, is stored;
-/// signed with a key set only in a block above it, or with a key the block carrying the change sets for its own
-/// witness, it is refused for its producer; so is one signed with a key set by a witness_update_operation whose
-/// transaction the witness account didn't sign. A witness_set_properties_operation signed with the witness's signing
-/// key sets its new_signing_key; one signed with another key doesn't.
-BOOST_FIXTURE_TEST_CASE( fork_block_key_set_on_branch_counts_from_the_next_block, clean_database_fixture )
+/// A branch leaving the chain two blocks below a reshuffle, while the chain (where ten witnesses produce) went past two
+/// more, is checked in its first two schedule groups against the schedules where it leaves the chain: the current one
+/// up to the reshuffle, the future one in the next group. In either group a block in the slot of the branch's block
+/// by another witness, the one the head's schedule names for that slot or the one of the next slot, is refused for its
+/// producer, and so is a block built on it; the branch's blocks are stored as checked. Past those groups, a block of a
+/// witness at another position of its schedule group than in a block before is kept unchecked, without a refusal.
+BOOST_FIXTURE_TEST_CASE( fork_blocks_of_first_two_groups_checked_against_fork_point_schedules, clean_database_fixture )
 {
   try {
-    generate_blocks( 66 );
-    const auto fork_point = get_block_reader().get_block_by_number( db->head_block_num() - 4 );
-    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point->get_block_num() );
-    // a slot later than the chain, so the branch differs from it
+    generate_blocks( 63 );
+    while( db->head_block_num() % HIVE_MAX_WITNESSES != HIVE_MAX_WITNESSES - 2 )
+      generate_block();
+    const auto fork_point = get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    const uint32_t first_unscheduled = fork_point_num + 2 + HIVE_MAX_WITNESSES + 1;
+    const std::vector< account_name_type > names = witness_names( *db );
+    split_side chain( *this, std::set< account_name_type >( names.begin(), names.begin() + 10 ), init_account_priv_key );
+    for( uint32_t slot = 1; db->head_block_num() < first_unscheduled + 10; ++slot )
+      chain.produce_at( fork_point->get_block_header().timestamp + slot * HIVE_BLOCK_INTERVAL );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type head = db->head_block_id();
+
+    // a slot later than the chain's first block, so the branch differs from it
+    fc::time_point_sec timestamp = get_block_reader().get_block_by_number( fork_point_num + 1 )->get_block_header().timestamp;
+    std::vector< std::shared_ptr< full_block_type > > branch{ fork_point };
+    for( uint32_t num = fork_point_num + 1; num < first_unscheduled; ++num )
+    {
+      timestamp += HIVE_BLOCK_INTERVAL;
+      const account_name_type scheduled = witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, num );
+      if( num == fork_point_num + 1 || num == fork_point_num + 5 )
+        BOOST_TEST_CONTEXT( "block #" << num )
+        {
+          account_name_type other = witness_scheduled_at( *db, timestamp );
+          if( other == scheduled )
+            other = witness_scheduled_by_fork_point( *db, timestamp + HIVE_BLOCK_INTERVAL, fork_point_num, num );
+          BOOST_REQUIRE( other != scheduled );
+          const auto refused = block_by( branch.back()->get_block_id(), other, timestamp, init_account_priv_key );
+          BOOST_CHECK_EQUAL( push_fork_block( *this, refused ), fork_block_outcome::refused_for_producer );
+          BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( refused->get_block_id(), scheduled, timestamp + HIVE_BLOCK_INTERVAL,
+                                                               init_account_priv_key ) ), fork_block_outcome::refused );
+        }
+      branch.push_back( block_by( branch.back()->get_block_id(), scheduled, timestamp, init_account_priv_key ) );
+      BOOST_CHECK_EQUAL( push_fork_block( *this, branch.back() ), fork_block_outcome::checked );
+    }
+
+    // past the exact groups: a block of a witness, then one of that witness in the next slot
+    timestamp += HIVE_BLOCK_INTERVAL;
+    const account_name_type witness = branch[ 1 ]->get_block_header().witness;
+    const auto first = block_by( branch.back()->get_block_id(), witness, timestamp, init_account_priv_key );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, first ), fork_block_outcome::checked );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( first->get_block_id(), witness, timestamp + HIVE_BLOCK_INTERVAL,
+                                                         init_account_priv_key ) ), fork_block_outcome::unchecked );
+    BOOST_CHECK( db->head_block_id() == head );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// The key a block of another branch must be signed with is the last one set for its witness on the branch below it,
+/// else the one it had where the branch leaves the chain. A witness_update_operation authorized by the witness account
+/// sets it, from the next block on; so does a witness_set_properties_operation whose 'key' is the witness's key then
+/// and signed the transaction. A key the branch rotated away from, the key at the fork point after a change, a key set
+/// by a witness_set_properties_operation whose 'key' the branch rotated away from, by a transaction replayed on the
+/// branch, by an expired transaction, or by a witness_update_operation the witness account didn't sign doesn't count:
+/// a block signed with it is kept unchecked, not refused. The blocks signed with the key in force are stored as checked.
+BOOST_FIXTURE_TEST_CASE( fork_block_key_in_force_is_the_last_set_on_its_branch, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    while( db->head_block_num() % HIVE_MAX_WITNESSES != 1 )
+      generate_block();
+    const auto fork_point = get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    generate_blocks( 8 );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type head = db->head_block_id();
+    // a slot later than the chain, so the branch differs from it; all of it in the fork point's schedule group
     const fc::time_point_sec first_time = fork_point->get_block_header().timestamp + 2 * HIVE_BLOCK_INTERVAL;
     const fc::time_point_sec second_time = first_time + HIVE_BLOCK_INTERVAL;
-    const account_name_type first_witness = witness_scheduled_at( *db, first_time );
-    const account_name_type second_witness = witness_scheduled_at( *db, second_time );
-    BOOST_REQUIRE( first_witness != second_witness );
+    const uint32_t lap = HIVE_MAX_WITNESSES * HIVE_BLOCK_INTERVAL;
+    const account_name_type first_witness = witness_scheduled_by_fork_point( *db, first_time, fork_point_num, fork_point_num + 1 );
+    const account_name_type second = witness_scheduled_by_fork_point( *db, second_time, fork_point_num, fork_point_num + 2 );
+    BOOST_REQUIRE( first_witness != second );
+    BOOST_REQUIRE_EQUAL( uint32_t( fork_point_schedule_of( *db, fork_point_num, fork_point_num + 7 ).num_scheduled_witnesses ),
+                         uint32_t( HIVE_MAX_WITNESSES ) );
+
     const auto pack = serialization_mode_controller::get_current_pack();
-    const auto transaction_of = [&]( const operation& op, const fc::ecc::private_key& signer )
+    const auto transaction_of = [&]( const operation& op, const fc::ecc::private_key& signer,
+                                     fc::time_point_sec expiration = fc::time_point_sec() )
     {
       signed_transaction trx;
       trx.operations.push_back( op );
-      trx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+      trx.set_reference_block( fork_point->get_block_id() );
+      trx.set_expiration( expiration == fc::time_point_sec() ? db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 : expiration );
       full_transaction_ptr full_transaction = full_transaction_type::create_from_signed_transaction( trx, pack, false );
       full_transaction->sign_transaction( std::vector< fc::ecc::private_key >{ signer }, db->get_chain_id(), pack );
       return full_transaction;
     };
-    const auto update_of = [&]( const account_name_type& witness, const fc::ecc::private_key& key, const fc::ecc::private_key& signer )
+    const auto update_of = [&]( const fc::ecc::private_key& key, const fc::ecc::private_key& signer,
+                                fc::time_point_sec expiration = fc::time_point_sec() )
     {
       witness_update_operation update;
-      update.owner = witness;
+      update.owner = second;
       update.url = "url";
       update.block_signing_key = key.get_public_key();
       update.fee = asset( 0, HIVE_SYMBOL );
-      return transaction_of( update, signer );
+      return transaction_of( update, signer, expiration );
     };
-    const auto set_properties_of = [&]( const account_name_type& witness, const fc::ecc::private_key& key, const fc::ecc::private_key& signer )
+    const auto set_properties_of = [&]( const fc::ecc::private_key& key, const fc::ecc::private_key& new_key )
     {
       witness_set_properties_operation set_properties;
-      set_properties.owner = witness;
-      set_properties.props[ "key" ] = fc::raw::pack_to_vector( public_key_type( init_account_priv_key.get_public_key() ) );
-      set_properties.props[ "new_signing_key" ] = fc::raw::pack_to_vector( public_key_type( key.get_public_key() ) );
-      return transaction_of( set_properties, signer );
+      set_properties.owner = second;
+      set_properties.props[ "key" ] = fc::raw::pack_to_vector( public_key_type( key.get_public_key() ) );
+      set_properties.props[ "new_signing_key" ] = fc::raw::pack_to_vector( public_key_type( new_key.get_public_key() ) );
+      return transaction_of( set_properties, key );
     };
-    const fc::ecc::private_key new_key = generate_private_key( "new signing key" );
-    const fc::ecc::private_key other_key = generate_private_key( "other signing key" );
-    // whether the block is stored as checked
-    const auto push = [&]( const std::shared_ptr< full_block_type >& block )
+    std::vector< fc::ecc::private_key > keys;
+    for( uint32_t i = 0; i < 8; ++i )
+      keys.push_back( generate_private_key( "signing key " + std::to_string( i ) ) );
+    const fc::ecc::private_key& init_key = init_account_priv_key;
+
+    // each height: blocks of the second witness signed with keys that are not in force, then the one that is, which
+    // carries @p transactions; the next height builds on that one
+    const full_transaction_ptr first_change = update_of( keys[ 1 ], init_key );
+    std::shared_ptr< full_block_type > tip = block_by( fork_point->get_block_id(), first_witness, first_time, init_key,
+                                                       { first_change } );
+    BOOST_REQUIRE_EQUAL( push_fork_block( *this, tip ), fork_block_outcome::checked );
+    fc::time_point_sec timestamp = second_time;
+    const auto next_height = [&]( const std::vector< fc::ecc::private_key >& not_in_force, const fc::ecc::private_key& in_force,
+                                  const std::vector< full_transaction_ptr >& transactions )
     {
-      existing_block_flow_control block_ctrl( block );
-      BOOST_CHECK_NO_THROW( get_chain_plugin().push_block( block_ctrl ) );
-      return get_block_reader().is_known_block( block->get_block_id() ) && !get_chain_plugin().is_unchecked_block( block->get_block_id() );
+      for( const fc::ecc::private_key& key : not_in_force )
+        BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( tip->get_block_id(), second, timestamp, key ) ),
+                           fork_block_outcome::unchecked );
+      tip = block_by( tip->get_block_id(), second, timestamp, in_force, transactions );
+      BOOST_CHECK_EQUAL( push_fork_block( *this, tip ), fork_block_outcome::checked );
+      timestamp += lap;
     };
-    const block_id_type fork_point_id = fork_point->get_block_id();
-
-    // the key of the second witness changed by its account
-    const auto with_update = block_by( fork_point_id, first_witness, first_time, init_account_priv_key,
-                                       { update_of( second_witness, new_key, init_account_priv_key ) } );
-    BOOST_REQUIRE( push( with_update ) );
-    BOOST_CHECK( push( block_by( with_update->get_block_id(), second_witness, second_time, new_key ) ) );
-    // a key set only above the block
-    const auto with_later_key = block_by( with_update->get_block_id(), second_witness, second_time, other_key );
-    BOOST_CHECK( !push( with_later_key ) );
-    BOOST_CHECK( !push( block_by( with_later_key->get_block_id(), first_witness, second_time + HIVE_BLOCK_INTERVAL,
-                                  init_account_priv_key, { update_of( second_witness, other_key, init_account_priv_key ) } ) ) );
-
-    // the key the block sets for its own witness
-    BOOST_CHECK( !push( block_by( fork_point_id, first_witness, first_time, new_key,
-                                  { update_of( first_witness, new_key, init_account_priv_key ) } ) ) );
-
-    // a key set by a transaction the witness account didn't sign
-    const auto with_foreign_update = block_by( fork_point_id, first_witness, first_time, init_account_priv_key,
-                                               { update_of( second_witness, other_key, other_key ) } );
-    BOOST_REQUIRE( push( with_foreign_update ) );
-    BOOST_CHECK( !push( block_by( with_foreign_update->get_block_id(), second_witness, second_time, other_key ) ) );
-
-    // a key set with the witness's signing key, and one with another key
-    const auto with_set_properties = block_by( fork_point_id, first_witness, first_time, init_account_priv_key,
-                                               { set_properties_of( second_witness, other_key, init_account_priv_key ) } );
-    BOOST_REQUIRE( push( with_set_properties ) );
-    BOOST_CHECK( push( block_by( with_set_properties->get_block_id(), second_witness, second_time, other_key ) ) );
-    const fc::ecc::private_key third_key = generate_private_key( "third signing key" );
-    const auto with_foreign_set_properties = block_by( fork_point_id, first_witness, first_time, init_account_priv_key,
-                                                       { set_properties_of( second_witness, third_key, third_key ) } );
-    BOOST_REQUIRE( push( with_foreign_set_properties ) );
-    BOOST_CHECK( !push( block_by( with_foreign_set_properties->get_block_id(), second_witness, second_time, third_key ) ) );
-  } catch (fc::exception& e) {
-    edump((e.to_detail_string()));
-    throw;
+    // a key set counts from the next block on, so the block carrying a change is signed with the key before it
+    BOOST_TEST_CONTEXT( "after witness_update_operation" )
+      next_height( { init_key, keys[ 2 ] }, keys[ 1 ], { update_of( keys[ 2 ], init_key ) } );
+    BOOST_TEST_CONTEXT( "after a rotation" )
+      next_height( { keys[ 1 ], init_key }, keys[ 2 ], { set_properties_of( keys[ 1 ], keys[ 3 ] ) } );
+    BOOST_TEST_CONTEXT( "after witness_set_properties_operation with a key rotated away from" )
+      next_height( { keys[ 3 ] }, keys[ 2 ], { set_properties_of( keys[ 2 ], keys[ 4 ] ) } );
+    BOOST_TEST_CONTEXT( "after witness_set_properties_operation with the key in force" )
+      next_height( { keys[ 2 ] }, keys[ 4 ], { first_change, update_of( keys[ 5 ], init_key, fork_point->get_block_header().timestamp ),
+                                               update_of( keys[ 6 ], keys[ 6 ] ) } );
+    BOOST_TEST_CONTEXT( "after a replayed, an expired and an unauthorized change" )
+      next_height( { keys[ 1 ], keys[ 5 ], keys[ 6 ] }, keys[ 4 ], {} );
+    BOOST_CHECK( db->head_block_id() == head );
   }
+  FC_LOG_AND_RETHROW()
 }
 
-/// Twelve witnesses registered by their own accounts, with keys of their own and no votes (33 witnesses then, the
-/// last three by name outside the 30 with the most votes). A branch of blocks they sign, from the head's parent, is
-/// refused at its first block, whose slot is not its witness's in the schedule where the branch leaves the chain; the
-/// blocks built on it are refused too. After the branch's first reshuffle, where the order of its schedule is not
-/// known, a block of one witness outside the 30 is stored (it may be the timeshare witness); a second such witness in
-/// the same schedule group is refused, and so is the first one again at another position of the schedule; a block of
-/// a witness among the 30 at another position is stored.
-BOOST_FIXTURE_TEST_CASE( junk_branch_of_self_registered_witnesses_refused, clean_database_fixture )
+/// Nine witnesses registered by their own accounts, with keys of their own and no votes, outside the 20 with the most
+/// votes. A branch leaving the chain two blocks below a reshuffle (the chain going on with ten witnesses) through its
+/// first two schedule groups by the witnesses the schedules there name: a block of a registered witness in the first
+/// group is refused for its producer. Past those groups, the blocks of one registered witness signing its position in
+/// every round of the schedule are kept unchecked, and so are those of the nine signing theirs, in the group past the
+/// exact ones and in the next; none is refused. A group whose blocks alternate between witnesses among the 20 and
+/// registered ones is stored as checked, and so is the next group.
+BOOST_FIXTURE_TEST_CASE( free_witnesses_do_not_carry_a_branch, clean_database_fixture )
 {
   try {
     generate_blocks( 63 );
     std::vector< account_name_type > registered;
     std::map< account_name_type, fc::ecc::private_key > keys;
-    for( uint32_t i = 1; i <= 12; ++i )
+    for( uint32_t i = 1; i <= 9; ++i )
     {
-      const std::string name = ( i < 10 ? "witness0" : "witness" ) + std::to_string( i );
+      const std::string name = "witness0" + std::to_string( i );
       const fc::ecc::private_key key = generate_private_key( name );
       account_create( name, key.get_public_key() );
       witness_create( name, key, "url", key.get_public_key(), HIVE_asset( 0 ) );
       registered.push_back( name );
       keys.emplace( name, key );
     }
-    // the registered witnesses are not scheduled before the second reshuffle from now
-    generate_block();
-    while( db->head_block_num() % HIVE_MAX_WITNESSES != 2 )
-      generate_block();
-    for( const account_name_type& witness : registered )
-      BOOST_REQUIRE( !is_scheduled( *db, witness ) );
-    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), db->head_block_num() - 3 );
-    // whether the block is stored
-    const auto push = [&]( const std::shared_ptr< full_block_type >& block )
+    const auto key_of = [&]( const account_name_type& witness )
     {
-      existing_block_flow_control block_ctrl( block );
-      BOOST_CHECK_NO_THROW( get_chain_plugin().push_block( block_ctrl ) );
-      return get_block_reader().is_known_block( block->get_block_id() );
+      const auto itr = keys.find( witness );
+      return itr == keys.end() ? init_account_priv_key : itr->second;
+    };
+    generate_block();
+    while( db->head_block_num() % HIVE_MAX_WITNESSES != HIVE_MAX_WITNESSES - 2 )
+      generate_block();
+    const auto fork_point = get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    const uint32_t first_unscheduled = fork_point_num + 2 + HIVE_MAX_WITNESSES + 1;
+    // the 20 with the most votes: none has votes, so the first 20 enabled ones by name
+    std::vector< account_name_type > top_voted;
+    for( const witness_object& witness : db->get_index< witness_index, by_vote_name >() )
+      if( top_voted.size() < HIVE_MAX_VOTED_WITNESSES_HF17 && !witness.is_disabled() )
+        top_voted.push_back( witness.owner );
+    for( const account_name_type& witness : registered )
+      BOOST_REQUIRE( std::find( top_voted.begin(), top_voted.end(), witness ) == top_voted.end() );
+    std::vector< account_name_type > chain_witnesses( top_voted.begin(), top_voted.begin() + 10 );
+    split_side chain( *this, std::set< account_name_type >( chain_witnesses.begin(), chain_witnesses.end() ), init_account_priv_key );
+    for( uint32_t slot = 1; db->head_block_num() < first_unscheduled + 2 * HIVE_MAX_WITNESSES + 10; ++slot )
+      chain.produce_at( fork_point->get_block_header().timestamp + slot * HIVE_BLOCK_INTERVAL );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type head = db->head_block_id();
+
+    // the exactly checked groups, a slot later than the chain's first block
+    fc::time_point_sec timestamp = get_block_reader().get_block_by_number( fork_point_num + 1 )->get_block_header().timestamp;
+    std::shared_ptr< full_block_type > exact_tip = fork_point;
+    for( uint32_t num = fork_point_num + 1; num < first_unscheduled; ++num )
+    {
+      timestamp += HIVE_BLOCK_INTERVAL;
+      const account_name_type scheduled = witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, num );
+      if( num == fork_point_num + 1 )
+      {
+        const account_name_type& other = scheduled == registered[ 0 ] ? registered[ 1 ] : registered[ 0 ];
+        BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( exact_tip->get_block_id(), other, timestamp, key_of( other ) ) ),
+                           fork_block_outcome::refused_for_producer );
+      }
+      exact_tip = block_by( exact_tip->get_block_id(), scheduled, timestamp, key_of( scheduled ) );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, exact_tip ), fork_block_outcome::checked );
+    }
+
+    // past them, on the exactly checked groups: blocks in the slots of @p slots, by the witnesses @p witness_of_slot names
+    const fc::time_point_sec exact_tip_time = exact_tip->get_block_header().timestamp;
+    const uint32_t lap = HIVE_MAX_WITNESSES * HIVE_BLOCK_INTERVAL;
+    const auto branch_past_exact_groups = [&]( uint32_t count, const std::function< fc::time_point_sec( uint32_t ) >& time_of,
+                                               const std::function< account_name_type( uint32_t ) >& witness_of,
+                                               fork_block_outcome expected )
+    {
+      std::shared_ptr< full_block_type > tip = exact_tip;
+      for( uint32_t i = 0; i < count; ++i )
+        BOOST_TEST_CONTEXT( "block #" << tip->get_block_num() + 1 )
+        {
+          tip = block_by( tip->get_block_id(), witness_of( i ), time_of( i ), key_of( witness_of( i ) ) );
+          BOOST_CHECK_EQUAL( push_fork_block( *this, tip ), expected );
+        }
+    };
+    // the group past the exact ones and two blocks of the next
+    const uint32_t two_groups = HIVE_MAX_WITNESSES + 2;
+    BOOST_TEST_CONTEXT( "one registered witness, a block every round" )
+      branch_past_exact_groups( two_groups,
+        [&]( uint32_t i ) { return exact_tip_time + HIVE_BLOCK_INTERVAL + i * lap; },
+        [&]( uint32_t ) { return registered[ 0 ]; }, fork_block_outcome::unchecked );
+    BOOST_TEST_CONTEXT( "nine registered witnesses, each a block every round" )
+      branch_past_exact_groups( two_groups,
+        [&]( uint32_t i ) { return exact_tip_time + ( 2 + i % 9 ) * HIVE_BLOCK_INTERVAL + ( i / 9 ) * lap; },
+        [&]( uint32_t i ) { return registered[ i % 9 ]; }, fork_block_outcome::unchecked );
+    // in a slot of each position of the group: odd ones of registered witnesses, the others of the 20, then a round more
+    const auto alternating = [&]( uint32_t i ) -> account_name_type
+    {
+      const uint32_t position = i % HIVE_MAX_WITNESSES;
+      if( position % 2 == 1 && position / 2 < registered.size() )
+        return registered[ position / 2 ];
+      return top_voted[ position < 2 * registered.size() ? position / 2 : position - registered.size() ];
+    };
+    BOOST_TEST_CONTEXT( "witnesses of the 20 and registered ones alternating" )
+      branch_past_exact_groups( two_groups,
+        [&]( uint32_t i ) { return exact_tip_time + ( 1 + i ) * HIVE_BLOCK_INTERVAL; }, alternating, fork_block_outcome::checked );
+    BOOST_CHECK( db->head_block_id() == head );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// At one height, blocks of other branches that pass their check are stored as checked up to
+/// MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT, the block of the chain there not counted; one more is kept unchecked. A second
+/// block of one witness at that height is kept unchecked as well.
+BOOST_FIXTURE_TEST_CASE( checked_fork_blocks_at_one_height_capped, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const auto head = get_block_reader().head_block();
+    const uint32_t fork_point_num = head->get_block_num() - 1;
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    // a block on the head's parent, in a later slot than the head, by the witness scheduled there
+    const auto sibling = [&]( uint32_t slots_later )
+    {
+      const fc::time_point_sec timestamp = head->get_block_header().timestamp + slots_later * HIVE_BLOCK_INTERVAL;
+      return block_by( head->get_block_header().previous,
+                       witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, head->get_block_num() ), timestamp,
+                       init_account_priv_key );
     };
 
-    const auto head = get_block_reader().head_block();
-    std::vector< std::shared_ptr< full_block_type > > junk;
-    for( uint32_t i = 0; i < 4; ++i )
-    {
-      const fc::time_point_sec timestamp = head->get_block_header().timestamp + ( i + 1 ) * HIVE_BLOCK_INTERVAL;
-      const account_name_type& witness = registered[ i ];
-      junk.push_back( block_by( i == 0 ? head->get_block_header().previous : junk.back()->get_block_id(), witness, timestamp,
-                                keys.at( witness ) ) );
-    }
-    for( const auto& block : junk )
-      BOOST_CHECK( !push( block ) );
-
-    // the head is two blocks above a reshuffle; the branch leaves the chain at the block before it, its block at the
-    // reshuffle's number is the last of its first group
-    const uint32_t reshuffle = db->head_block_num() - 2;
-    const auto fork_point = get_block_reader().get_block_by_number( reshuffle - 1 );
-    const fc::time_point_sec last_of_group_time = fork_point->get_block_header().timestamp + 2 * HIVE_BLOCK_INTERVAL;
-    const auto last_of_group = block_by( fork_point->get_block_id(), witness_scheduled_at( *db, last_of_group_time, reshuffle - 1 ),
-                                         last_of_group_time, init_account_priv_key );
-    BOOST_REQUIRE( push( last_of_group ) );
-    const account_name_type outside = registered[ 9 ];
-    const account_name_type second_outside = registered[ 10 ];
-    const fc::time_point_sec outside_time = last_of_group_time + HIVE_BLOCK_INTERVAL;
-    const auto of_outside = block_by( last_of_group->get_block_id(), outside, outside_time, keys.at( outside ) );
-    BOOST_REQUIRE( push( of_outside ) );
-    const fc::time_point_sec next_time = outside_time + HIVE_BLOCK_INTERVAL;
-    BOOST_CHECK( !push( block_by( of_outside->get_block_id(), second_outside, next_time, keys.at( second_outside ) ) ) );
-    BOOST_CHECK( !push( block_by( of_outside->get_block_id(), outside, next_time, keys.at( outside ) ) ) );
-    BOOST_CHECK( push( block_by( of_outside->get_block_id(), registered[ 0 ], next_time, keys.at( registered[ 0 ] ) ) ) );
+    const auto first = sibling( 1 );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, first ), fork_block_outcome::checked );
+    const auto second_of_witness = sibling( 1 + HIVE_MAX_WITNESSES );
+    BOOST_REQUIRE( second_of_witness->get_block_header().witness == first->get_block_header().witness );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, second_of_witness ), fork_block_outcome::unchecked );
+    for( uint32_t i = 2; i <= MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT; ++i )
+      BOOST_CHECK_EQUAL( push_fork_block( *this, sibling( i ) ), fork_block_outcome::checked );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, sibling( MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT + 1 ) ), fork_block_outcome::unchecked );
     BOOST_CHECK( db->head_block_id() == head->get_block_id() );
-  } catch (fc::exception& e) {
-    edump((e.to_detail_string()));
-    throw;
   }
+  FC_LOG_AND_RETHROW()
+}
+
+namespace
+{
+  /// A clean database whose schedules hold four witnesses: the init miner and three more
+  struct four_witnesses_fixture : public hived_fixture
+  {
+    four_witnesses_fixture()
+    {
+      configuration_data.set_initial_asset_supply( HIVE_INITIAL_TEST_SUPPLY, HBD_INITIAL_TEST_SUPPLY, HP_INITIAL_TEST_SUPPLY );
+      configuration_data.set_init_witnesses( { HIVE_INIT_MINER_NAME "1", HIVE_INIT_MINER_NAME "2", HIVE_INIT_MINER_NAME "3" } );
+      postponed_init( { config_line_t( { "shared-file-size", { std::to_string( 1024 * 1024 * shared_file_size_big ) } } ) } );
+      init_account_pub_key = init_account_priv_key.get_public_key();
+      // as clean_database_fixture does
+      generate_block();
+      db->set_hardfork( HIVE_BLOCKCHAIN_VERSION.minor_v() );
+      generate_block();
+    }
+
+    virtual ~four_witnesses_fixture() { configuration_data.set_init_witnesses( {} ); }
+  };
+}
+
+/// With four witnesses, schedules of four: a network splits for ten minutes, one witness on one side and three on the
+/// other. A block on the fork point in the slot of the longer side's first block by another witness is refused for its
+/// producer. A node of the shorter side gets the longer side's chain as sync delivers it: it refuses none and keeps
+/// none unchecked, the positions in its schedule groups past the exact ones taken modulo four, switches to that chain
+/// once it is longer, and ends at its head.
+BOOST_AUTO_TEST_CASE( split_with_schedule_of_four_heals )
+{
+  try
+  {
+    four_witnesses_fixture fixture1;
+    database& db1 = *fixture1.db;
+    auto common_logging_config = fixture1.get_logging_config();
+    const auto init_key = fixture1.init_account_priv_key;
+    fixture1.generate_blocks( 63 );
+    BOOST_REQUIRE_EQUAL( db1.get_witness_schedule_object().num_scheduled_witnesses, 4u );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const uint32_t fork_point = db1.head_block_num();
+
+    split_side shorter( fixture1, std::set< account_name_type >{ account_name_type( HIVE_INIT_MINER_NAME ) }, init_key );
+    split_side longer( fixture2, std::set< account_name_type >{ account_name_type( HIVE_INIT_MINER_NAME "1" ),
+      account_name_type( HIVE_INIT_MINER_NAME "2" ), account_name_type( HIVE_INIT_MINER_NAME "3" ) }, init_key );
+    produce_split( shorter, longer, db1, 10 * 60 / HIVE_BLOCK_INTERVAL, []( uint32_t ) {} );
+    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
+    BOOST_REQUIRE_GT( db2.head_block_num(), db1.head_block_num() );
+    BOOST_REQUIRE_GT( db1.head_block_num(), fork_point + 2 * HIVE_MAX_WITNESSES + 2 );
+
+    const auto first = fixture2.get_block_reader().get_block_by_number( fork_point + 1 );
+    const account_name_type other = first->get_block_header().witness == HIVE_INIT_MINER_NAME "1" ?
+                                    HIVE_INIT_MINER_NAME "2" : HIVE_INIT_MINER_NAME "1";
+    BOOST_CHECK_EQUAL( push_fork_block( fixture1, block_by( first->get_block_header().previous, other,
+                                                            first->get_block_header().timestamp, init_key ) ),
+                       fork_block_outcome::refused_for_producer );
+
+    BOOST_CHECK( deliver_chain_above( fixture2, fixture1.get_chain_plugin(), fork_point ).empty() );
+    BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
+    fixture1.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
 }
 
 /// Any number of blocks may come at one height, so the block number collision and the refused block are logged once

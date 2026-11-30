@@ -33,7 +33,8 @@ namespace hive { namespace chain {
         */
       bool                  invalid = false;
       /**
-        * Its producer was not checked: it doesn't link yet (see fork_database::push_block()), it is no vote of the
+        * Its producer was not checked: it doesn't link yet (see fork_database::push_block()), or a rule that depends on
+        * the state doesn't let it pass (see fork_block_checker::check()); it is no vote of the
         * witness it names, and it is not relayed. Changed only by the fork_database, which indexes it.
         */
       bool                  unchecked = false;
@@ -80,12 +81,19 @@ namespace hive { namespace chain {
   {
     public:
       typedef vector<item_ptr> branch_type;
+      /// What a link check (link_check_type) decides of a block
+      enum class link_check_result
+      {
+        checked,   ///< stored as checked
+        unchecked, ///< stored unchecked, as an unchecked block that links (see push_block())
+        refused    ///< not stored, as refuse_branch() refuses it
+      };
       /**
-        * Checks an unchecked block as it links, its parent link set, before it is stored with the linked blocks: true
-        * stores it as checked, false refuses it as refuse_branch() does. Called under the write lock: it must not call
-        * into the fork_database, and it must not throw
+        * Checks an unchecked block as it links, its parent link set, before it is stored with the linked blocks. Called
+        * under the write lock: it must not call into the fork_database other than through its unlocked reads, and it
+        * must not throw
         */
-      typedef std::function< bool( const item_ptr& item ) > link_check_type;
+      typedef std::function< link_check_result( const item_ptr& item ) > link_check_type;
       /// The maximum number of blocks that may be skipped in an out-of-order push
       const static int MAX_BLOCK_REORDERING = 1024;
       /// Unchecked blocks (see fork_item::unchecked) kept at one height at most, among the linked blocks and among the
@@ -154,7 +162,8 @@ namespace hive { namespace chain {
         *  no stored block builds on is removed to make room (see make_room_for_unchecked_block()); without one, and
         *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
         *  by it that can't be stored either.  With @p link_check, an unchecked block that links (the block itself or
-        *  one stored before that links to it) is stored as checked if @p link_check lets it, and not at all otherwise.
+        *  one stored before that links to it) is stored as @p link_check decides: checked, unchecked (under the bounds
+        *  above, among the linked blocks), or not at all.
         *  @return the new head block ( the longest fork ), or nothing if the block was dropped
         *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
         */

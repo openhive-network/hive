@@ -97,16 +97,18 @@ namespace graphene { namespace net {
     applied,        ///< the block extended our current chain
     switched_forks, ///< the block made us switch to the fork it is on
     ignored,        ///< the block was stored on a shorter fork without being validated
-    /// the block was stored without its producer checked, as it doesn't link yet, or dropped: it is not relayed, and it
-    /// says nothing about the peer
+    /// the block was stored without its producer checked, as it doesn't link yet or a rule of the check of blocks of
+    /// other branches that depends on the state doesn't let it pass, or dropped: it is not relayed, and it says nothing
+    /// about the peer
     kept_unchecked,
     /// the block was not stored, and is not to be fetched again: its producer signature didn't match on our head, it
     /// completed a branch we don't switch to, or its branch can't be switched to.  It is not relayed, and it says
     /// nothing about the peer
     refused,
-    /// as refused, its producer not fitting the branch it is on: a live copy says nothing about the peer, which may
-    /// have relayed it unchecked, while a peer that delivered it for sync listed it as part of its chain and is banned
-    /// (GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC)
+    /// as refused, as it can't be valid on the branch it is on (a signature no key is recovered from, an unknown
+    /// witness, a slot not after its parent's, another witness's slot in the first two schedule groups after the
+    /// fork point): a live copy says nothing about the peer, which may have relayed it unchecked, while a peer that
+    /// delivered it for sync listed it as part of its chain and is banned (GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC)
     refused_producer
   };
 

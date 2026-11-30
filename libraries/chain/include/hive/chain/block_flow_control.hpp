@@ -159,10 +159,11 @@ public:
   // as on_fork_ignore(), when block was not stored: its producer signature didn't match on the head, or it completed
   // a branch that is not switched to
   void on_fork_refuse() const;
-  // as on_fork_refuse(), when its producer doesn't fit the branch it is on (see check_fork_block()): no block built on it
-  // is stored either
+  // as on_fork_refuse(), when it can't be valid on the branch it is on (see fork_block_checker::check()): no block built
+  // on it is stored either
   void on_fork_producer_refuse() const;
-  // as on_fork_ignore(), when block was kept without its producer checked, as it doesn't link yet, or dropped
+  // as on_fork_ignore(), when block was kept without its producer checked, as it doesn't link yet or a rule that depends
+  // on the state doesn't let it pass (see fork_block_checker::check()), or dropped
   void on_fork_unchecked() const;
   // when block was continuation of active fork (only overridden in tests)
   virtual void on_fork_normal() const;
@@ -210,8 +211,8 @@ protected:
   mutable bool was_fork = false; //fork was switched
   mutable bool was_ignored = false; //block was not applied because it was on shorter fork
   mutable bool was_refused = false; //block was not stored (also ignored)
-  mutable bool was_producer_refused = false; //block was not stored, its producer not fitting its branch (also refused)
-  mutable bool was_kept_unchecked = false; //block was kept with its producer unchecked, as it does not link yet, or dropped (also ignored)
+  mutable bool was_producer_refused = false; //block was not stored, as it can't be valid on its branch (also refused)
+  mutable bool was_kept_unchecked = false; //block was kept with its producer unchecked, as it does not link yet or did not pass, or dropped (also ignored)
 
   mutable fc::exception_ptr except; //filled in case of failure
 

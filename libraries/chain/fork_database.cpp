@@ -165,13 +165,15 @@ bool fork_database::_push_block(const item_ptr& item, const link_check_type& lin
   }
   if (item->unchecked && link_check && item->prev.lock())
   {
-    if (!link_check(item))
+    const link_check_result check = link_check(item);
+    if (check == link_check_result::refused)
     {
       remove_branch(item->get_block_id(), true);
       return false;
     }
     // not indexed yet
-    item->unchecked = false;
+    if (check == link_check_result::checked)
+      item->unchecked = false;
   }
   if (item->unchecked && !make_room_for_unchecked_block(_index, item))
     return false;
