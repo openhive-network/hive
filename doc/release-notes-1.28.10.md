@@ -60,14 +60,14 @@ a peer that asks for more in one request. Released nodes stay under the cap with
 connections to 1.28.10 nodes whenever it syncs. Set it to 200 or less, or upgrade it. A 1.28.10 node keeps its own
 requests within the cap whatever the setting says.
 
-## Released nodes that are refused redial every 30 seconds
+## Refused dialers wait before they redial
 
 A 1.28.10 node that refuses a connection (because it is full, the peer's host is at the per-host limit, or the peer is
 incompatible) tells the dialer why. A 1.28.10 dialer counts the refusal as a failed attempt and waits longer before
 each new attempt. For a per-host refusal the wait stops growing at three times `peer_connection_retry_timeout`. Nodes
-of 1.28.8 and 1.28.9-rc2 do not back off. They redial a node that refuses them every `peer_connection_retry_timeout`
-(30 s by default) for as long as the refusal lasts. Each redial costs only a handshake, but expect such attempts in
-the logs until those nodes upgrade.
+of 1.28.8 and 1.28.9-rc2 also count a refusal as a failed attempt and wait (failures + 1) times
+`peer_connection_retry_timeout` (30 s by default) before the next one; only 1.28.9-rc2's "already connected" refusal
+is not counted. Expect such attempts in the logs until those nodes upgrade.
 
 ## The per-host limit behind a proxy
 
