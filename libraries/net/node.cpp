@@ -3202,30 +3202,28 @@ namespace graphene { namespace net {
     // then @p to_close is the held connection to close for it, if one is.  The inbound connections that hold no slot,
     // those handshaking and those closing until their socket is, are bounded per host and node-wide, so one host can't
     // hold them all (nor the memory they take) without making handshake progress; past the node-wide bound one that
-    // sent no hello gives way (select_handshaking_connection_to_close()).  Exempt addresses are neither bounded nor
-    // counted.
+    // sent no hello gives way (select_handshaking_connection_to_close()).  Exempt addresses are outside the per-host
+    // bound and the network group share only: they count toward the node-wide bound and are held to it.
     const char* node_impl::get_inbound_connection_refusal(const fc::ip::address& address, peer_connection_ptr& to_close)
     {
       VERIFY_CORRECT_THREAD();
-      if (is_in_any_subnet(address, _host_limit_exempt_subnets))
-        return nullptr;
+      const bool exempt = is_in_any_subnet(address, _host_limit_exempt_subnets);
       std::vector<peer_connection_ptr> held_peers;
       std::vector<handshaking_inbound_connection> held;
+      std::vector<fc::ip::address> held_addresses; ///< of the held connections not exempt, which the per-host bound counts
       for (const std::unordered_set<peer_connection_ptr>* connections : { &_handshaking_connections, &_closing_connections })
         for (const peer_connection_ptr& peer : *connections)
         {
           const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
-          if (peer->direction != peer_connection_direction::inbound || holds_connection_slot(*peer) || !remote_endpoint ||
-              is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
+          if (peer->direction != peer_connection_direction::inbound || holds_connection_slot(*peer) || !remote_endpoint)
             continue;
           held_peers.push_back(peer);
           held.push_back({remote_endpoint->get_address(), peer->connection_initiation_time, peer->hello_received});
+          if (!is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
+            held_addresses.push_back(remote_endpoint->get_address());
         }
-      if (_node_configuration.maximum_connections_per_host != 0)
+      if (!exempt && _node_configuration.maximum_connections_per_host != 0)
       {
-        std::vector<fc::ip::address> held_addresses;
-        for (const handshaking_inbound_connection& connection : held)
-          held_addresses.push_back(connection.address);
         // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
         // let past it there (accept_hello_over_host_limit()); otherwise an IPv6 /64, not the host's /48, is limited,
         // so nodes of one provider /48 redialing us at once are taken on

@@ -265,8 +265,8 @@
 #define GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC                1
 /**
  * How many inbound connections whose hello we haven't accepted the node holds at once, counting those it is closing
- * until their socket is closed; an address exempt from the per-host limit (node_configuration::
- * host_limit_exempt_subnets) is neither counted nor limited.  Such connections hold no connection slot (they don't
+ * until their socket is closed, those from an address exempt from the per-host limit (node_configuration::
+ * host_limit_exempt_subnets) too.  Such connections hold no connection slot (they don't
  * count toward the desired or maximum number of connections), so peers that never send a hello can't keep the node
  * from dialing or from accepting hellos.  A connection accepted past the limit closes the oldest held one that has
  * sent no hello, from the network group (connection_network_group_of()) most of those come from; one is refused only
