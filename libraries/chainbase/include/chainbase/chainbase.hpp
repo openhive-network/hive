@@ -855,6 +855,25 @@ namespace chainbase {
         return itr == _indices.end() ? nullptr : &*itr;
       }
 
+      /**
+        * An object that existed at @p revision, which reaches_back_to(), was removed since, and @p matches: as the undo
+        * state that removed it keeps it; nullptr if there is none. Walks every object the undo states after @p revision
+        * removed. Valid until the undo states change
+        */
+      template< typename Predicate >
+      const value_type* find_removed_since_revision( int64_t revision, Predicate&& matches )const
+      {
+        for( const auto& state : _stack )
+        {
+          if( state.revision <= revision )
+            continue;
+          for( const auto& [ id, value ] : state.removed_values )
+            if( matches( value ) && find_at_revision( id, revision ) != nullptr )
+              return &value;
+        }
+        return nullptr;
+      }
+
 #ifdef IS_TEST_NET
       // for debug purposes only
       size_t get_undo_depth() const { return _stack.size(); }

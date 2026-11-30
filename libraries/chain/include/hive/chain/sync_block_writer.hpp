@@ -10,6 +10,7 @@
 #include <appbase/application.hpp>
 
 #include <mutex>
+#include <optional>
 
 namespace hive { namespace chain {
 
@@ -54,8 +55,8 @@ namespace hive { namespace chain {
 
     /**
      * Sets what each block kept unchecked (fork_item::unchecked), as it didn't link, is handed to once it is checked,
-     * other than the pushed block: once the push in which it linked and passed check_fork_block() is done, if it is
-     * still stored then.  Each block is handed over once.  Called on the writer thread; it must not block.  Thread safe
+     * other than the pushed block: once the push in which it linked and passed fork_block_checker::check() is done, if
+     * it is still stored then.  Each block is handed over once.  Called on the writer thread; it must not block.  Thread safe
      */
     void set_block_release_callback( block_release_t release );
 
@@ -64,8 +65,9 @@ namespace hive { namespace chain {
      *        block would: called before push_block(), it handles a block that doesn't change the state, so that the
      *        pending transactions needn't be taken out and applied again.  That is a block on the head whose producer
      *        signature doesn't match, refused as push_block() refuses it, a block that doesn't link, kept unchecked,
-     *        and a block on another branch, not above the head and building no stored branch, that push_block() would
-     *        refuse for its producer (check_fork_block()).
+     *        and a block on another branch that push_block() would refuse (fork_block_checker::check()), or would keep
+     *        unchecked when it is not above the head and builds no stored branch.  A block of another branch it checks
+     *        and leaves to push_block() is not checked again there.
      * @return true if the block was handled so, and push_block() is not to be called
      */
     bool push_block_without_state_change( const std::shared_ptr<full_block_type>& full_block,
@@ -78,14 +80,19 @@ namespace hive { namespace chain {
      *        callbacks to apply or pop any block in the process.
      *        A block on the head whose producer signature doesn't match the key its witness has in the state is not
      *        stored: refused (block_flow_control::on_fork_refuse()) when the block control refuses such blocks
-     *        quietly, left to fail when applied otherwise.  A block on another branch is checked before it is stored
-     *        (check_fork_block()): one whose producer doesn't fit is refused (block_flow_control::on_fork_producer_refuse()),
-     *        and so is every block built on it (fork_database::refuse_branch()); one whose branch can't
-     *        be switched to is refused (block_flow_control::on_fork_refuse()).  A block that doesn't link is kept
-     *        unchecked (fork_database::push_block(), block_flow_control::on_fork_unchecked()) until it links, and
-     *        checked then as a block on another branch, stored only if it passes.  A block linked by the pushed one
-     *        that builds on the head once its parent is applied and doesn't match is removed with the blocks built on
-     *        it, without an exception.  Without skip_witness_signature only.
+     *        quietly, left to fail when applied otherwise (without skip_witness_signature only).  A block on another
+     *        branch is checked before it is stored (fork_block_checker::check()), with skip_witness_signature (below
+     *        the last checkpoint) as well: one that passes is stored as any block; one a rule that depends on the
+     *        state doesn't let pass is stored unchecked, under the bounds of the unchecked blocks
+     *        (block_flow_control::on_fork_unchecked() unless a switch applies it); one that can't be valid on its
+     *        branch is refused (block_flow_control::on_fork_producer_refuse()), and so is every block built on it
+     *        (fork_database::refuse_branch()); one whose branch can't be switched to is refused
+     *        (block_flow_control::on_fork_refuse()).  A block that doesn't link is kept unchecked
+     *        (fork_database::push_block(), block_flow_control::on_fork_unchecked()) until it links, and checked then
+     *        as a block on another branch, whoever sent it: stored checked, kept unchecked, or removed with every block
+     *        built on it.  A block linked by the pushed one that builds on the head once its parent is applied and
+     *        doesn't match is removed with the blocks built on it, without an exception (without
+     *        skip_witness_signature only).
      *        A block that builds on a block removed as one that can't be applied (fork_database::is_discarded_block()),
      *        and a block whose branch can't be followed down to the head (a lower block's parent is no longer stored)
      *        is refused (block_flow_control::on_fork_refuse()), without an exception; so is a block completing a
@@ -140,10 +147,13 @@ namespace hive { namespace chain {
     void check_merkle_root( const full_block_type& full_block, uint32_t skip ) const;
     /// Whether @p full_block is signed with the key the witness it names has in the state
     bool is_signed_by_named_witness( const full_block_type& full_block ) const;
-    /// hive::chain::check_fork_block() of @p full_block, whose parent @p parent is stored and is not the state head
+    /// fork_block_checker::check() of @p full_block, whose parent @p parent is stored and is not the state head, against
+    /// the blocks stored at its height; the result of the last call is taken once more for the same block on the same
+    /// head
     fork_block_check_result check_fork_block( const full_block_type& full_block, const item_ptr& parent,
-                                              const block_id_type& state_head_block_id ) const;
-    /// Logs, once per height, that @p full_block of another branch is not stored, for the reason @p check gives
+                                              const block_id_type& state_head_block_id );
+    /// Logs, once per height, that @p full_block of another branch is not stored, or stored unchecked, for the reason
+    /// @p check gives
     void log_refused_fork_block( const full_block_type& full_block, const fork_block_check_result& check );
     /// Refuses @p full_block, which failed @p check: no block is stored on it (fork_database::refuse_branch())
     void refuse_fork_block( const full_block_type& full_block, const fork_block_check_result& check,
@@ -151,8 +161,8 @@ namespace hive { namespace chain {
     /// Logs, once per height, that @p full_block, built on the head, is not applied: its producer signature doesn't match
     void log_refused_block( const full_block_type& full_block );
     /// Stores @p full_block in the fork database (see fork_database::push_block()); nothing if it was dropped. With
-    /// @p linked_blocks, an unchecked block stored before that links now is checked (check_fork_block()) as it links,
-    /// stored if it passes, and added to @p linked_blocks then
+    /// @p linked_blocks, an unchecked block stored before that links now is checked (fork_block_checker::check()) as it
+    /// links, stored as the check decides, and added to @p linked_blocks if it passed
     item_ptr store_in_fork_db( const std::shared_ptr<full_block_type>& full_block, const block_flow_control& block_ctrl,
                                bool unchecked, const block_id_type& state_head_block_id,
                                std::vector< item_ptr >* linked_blocks );
@@ -179,6 +189,15 @@ namespace hive { namespace chain {
     uint32_t              _last_refused_block_num = 0; /// so a refused block is logged once per height
     uint32_t              _last_refused_fork_block_num = 0; /// so a refused block of another branch is logged once per height
     uint32_t              _last_collision_block_num = 0; /// so a block number collision is logged once per height
+    fork_block_checker    _fork_block_checker;
+    /// the last check_fork_block(): of the block, on the state head, its result
+    struct last_fork_block_check
+    {
+      block_id_type           block_id;
+      block_id_type           state_head_block_id;
+      fork_block_check_result result;
+    };
+    std::optional< last_fork_block_check > _last_fork_block_check;
     std::mutex            _block_release_mutex;
     block_release_t       _block_release;
     database&             _db; /// Needed only for notification purposes.

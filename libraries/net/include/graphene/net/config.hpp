@@ -1143,6 +1143,16 @@
 // Basis: reasoned: much longer than a sync round, so the peer doesn't offer the same chain again at once
 #define GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC                 3600
 
+// the live blocks of one peer the client may refuse (blocks of other branches that can't be valid there or can't be
+// switched to, blocks on our head whose producer signature doesn't match) in a window of
+// GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC; past it, until the window ends, a live block of that peer that doesn't
+// build on our head is ignored without being handed to the client, which reads the block's branch to check it.  No
+// strike either way: honest peers relay such blocks.  Blocks kept unchecked don't count
+// Basis: reasoned: a refused block every three slots of the window, far more than an honest peer relays of branches
+// that can't win
+#define GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER              20
+#define GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC                60
+
 // stall rule 1, the breaker override: if the invalid-block disconnect breaker has been keeping peers whose blocks we
 // rejected, but our head hasn't advanced for this long, the breaker's systemic-blip assumption is
 // falsified -- those peers may be all that's occupying our slots while none of them can

@@ -380,6 +380,10 @@ namespace graphene { namespace net
       // breaker was suppressing punitive disconnects.  If the chain later stalls, the
       // inactivity sweep revokes the breaker's deferral and disconnects flagged peers
       bool block_rejected_while_breaker_tripped = false;
+      // the live blocks of this peer the client refused in the current window of
+      // GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, which started at refused_live_blocks_window_start
+      uint32_t refused_live_blocks_in_window = 0;
+      fc::time_point refused_live_blocks_window_start;
       // see is_block_fetching_deprioritized()
       fc::time_point block_fetching_deprioritized_until;
       // the last time we restarted sync with this peer because our head was stalled (while it
