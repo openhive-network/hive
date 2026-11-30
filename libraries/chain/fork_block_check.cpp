@@ -52,6 +52,13 @@ uint32_t group_start_of( uint32_t block_num )
   return ( ( block_num - 1 ) / HIVE_MAX_WITNESSES ) * HIVE_MAX_WITNESSES;
 }
 
+/// The first block after block @p block_num after which the schedule is shuffled (a multiple of HIVE_MAX_WITNESSES):
+/// that block is the last one of the old schedule
+uint32_t first_reshuffle_after( uint32_t block_num )
+{
+  return ( block_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+}
+
 } // namespace
 
 /// What the state at the fork point of a branch tells for its check
@@ -61,6 +68,7 @@ struct fork_block_checker::fork_point
   uint32_t      num = 0;
   /// hardfork_property_object::processed_hardforks at it: the hardforks with a lower number are in force
   uint32_t      hardforks = 0;
+  /// the maximum block size at it, in force up to its first reshuffle, which sets the median of the witnesses' one
   uint32_t      maximum_block_size = 0;
   /// the first block number past the exactly checked schedule groups
   uint32_t      first_unscheduled = 0;
@@ -90,31 +98,44 @@ struct fork_block_checker::branch_block
   uint32_t      block_num = 0; ///< none of the fork point
   /// whether the block is signed with the key its witness has on the branch below it (none of the fork point)
   bool          signed_with_key_in_force = false;
-  /// whether the transactions of the branch up to the block were read; once not, the keys on the branch are not known
-  bool          followed = true;
-  /// the operations that change a signing key or may change an authority read on the branch up to the block
+  /// the operations that change a signing key or may change an authority read with their transactions on the branch up
+  /// to the block (reading::all)
   uint32_t      key_operations = 0;
+  /// the operations that change a signing key read with their transactions on the branch up to the block, of blocks
+  /// whose other operations were not read (reading::key_changes)
+  uint32_t      key_changes = 0;
   /// the blocks of its schedule group up to it, past the exactly checked groups
   block_count   group;
   /// the keys the block set, in its order, of the witnesses whose keys an operation changed or may have changed
   std::vector< std::pair< account_name_type, branch_key > > keys;
+  /// sorted: the witnesses whose keys an operation of the block, not read, may have changed (none if keys has any)
+  std::vector< account_name_type > unknown_keys;
+  /// sorted: the witnesses an operation of the block that changes a signing key names, read or not, applicable or not
+  std::vector< account_name_type > named_witnesses;
   /// the transactions of the block that change a signing key or may change an authority: no later copy is applied
   std::vector< protocol::transaction_id_type > transactions;
-  /// accounts whose owner or active authority an operation of the block may have changed
+  /// sorted: accounts whose owner or active authority an operation of the block may have changed
   std::vector< account_name_type > changed_authorities;
   /// the summary of the highest block below that changed any of these
   std::shared_ptr< const branch_block > changed_below;
 
-  bool changes() const { return !keys.empty() || !transactions.empty() || !changed_authorities.empty(); }
+  bool changes() const
+  {
+    return !keys.empty() || !unknown_keys.empty() || !named_witnesses.empty() || !transactions.empty() ||
+           !changed_authorities.empty();
+  }
   /// Adds the bytes it takes, complete, to the checker's total
   void count_bytes()
   {
     keys.shrink_to_fit();
+    unknown_keys.shrink_to_fit();
+    named_witnesses.shrink_to_fit();
     transactions.shrink_to_fit();
     changed_authorities.shrink_to_fit();
     // with the control block make_shared allocates with it
     const size_t bytes = sizeof( branch_block ) + 2 * sizeof( void* ) +
                          keys.capacity() * sizeof( decltype( keys )::value_type ) +
+                         ( unknown_keys.capacity() + named_witnesses.capacity() ) * sizeof( account_name_type ) +
                          transactions.capacity() * sizeof( protocol::transaction_id_type ) +
                          changed_authorities.capacity() * sizeof( account_name_type );
     *_bytes += bytes - _counted;
@@ -271,8 +292,8 @@ bool is_signed_with( const full_transaction_type& trx, const public_key_type& ke
   }
 }
 
-/// Adds to @p accounts those whose owner or active authority @p op may set
-void add_accounts_given_authorities( const protocol::operation& op, std::vector< account_name_type >& accounts )
+/// The account whose owner or active authority @p op may set, none if it sets none
+std::optional< account_name_type > account_given_authorities( const protocol::operation& op )
 {
   using namespace protocol;
   switch( op.which() )
@@ -280,32 +301,55 @@ void add_accounts_given_authorities( const protocol::operation& op, std::vector<
     case operation::tag< account_update_operation >::value:
     {
       const auto& update = op.get< account_update_operation >();
-      if( update.owner || update.active )
-        accounts.push_back( update.account );
-      break;
+      return update.owner || update.active ? std::optional< account_name_type >( update.account ) : std::nullopt;
     }
     case operation::tag< account_update2_operation >::value:
     {
       const auto& update = op.get< account_update2_operation >();
-      if( update.owner || update.active )
-        accounts.push_back( update.account );
-      break;
+      return update.owner || update.active ? std::optional< account_name_type >( update.account ) : std::nullopt;
     }
     case operation::tag< recover_account_operation >::value:
-      accounts.push_back( op.get< recover_account_operation >().account_to_recover );
-      break;
+      return op.get< recover_account_operation >().account_to_recover;
     case operation::tag< account_create_operation >::value:
-      accounts.push_back( op.get< account_create_operation >().new_account_name );
-      break;
+      return op.get< account_create_operation >().new_account_name;
     case operation::tag< account_create_with_delegation_operation >::value:
-      accounts.push_back( op.get< account_create_with_delegation_operation >().new_account_name );
-      break;
+      return op.get< account_create_with_delegation_operation >().new_account_name;
     case operation::tag< create_claimed_account_operation >::value:
-      accounts.push_back( op.get< create_claimed_account_operation >().new_account_name );
-      break;
+      return op.get< create_claimed_account_operation >().new_account_name;
     default:
-      break;
+      return std::nullopt;
   }
+}
+
+/// The witness whose signing key @p op changes, none if it is no witness_update_operation or
+/// witness_set_properties_operation
+std::optional< account_name_type > witness_keyed_by( const protocol::operation& op )
+{
+  using namespace protocol;
+  switch( op.which() )
+  {
+    case operation::tag< witness_update_operation >::value:
+      return op.get< witness_update_operation >().owner;
+    case operation::tag< witness_set_properties_operation >::value:
+      return op.get< witness_set_properties_operation >().owner;
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Inserts @p name into the sorted @p names, unless it is there
+void insert_sorted( std::vector< account_name_type >& names, const account_name_type& name )
+{
+  const auto itr = std::lower_bound( names.begin(), names.end(), name );
+  if( itr == names.end() || *itr != name )
+    names.insert( itr, name );
+}
+
+/// Sorts @p names and leaves each once
+void sort_unique( std::vector< account_name_type >& names )
+{
+  std::sort( names.begin(), names.end() );
+  names.erase( std::unique( names.begin(), names.end() ), names.end() );
 }
 
 /// Whether @p op changes a signing key or may change an authority
@@ -336,25 +380,61 @@ bool changes_key_or_authority( const protocol::operation& op )
   }
 }
 
-/// The operations of @p block that change a signing key or may change an authority
-uint32_t key_operations_of( const full_block_type& block )
+/// The maximum block size in force for block @p block_num of a branch leaving our chain at @p at, as far as it is known
+/// without the state of the branch: the one at the fork point up to its first reshuffle, then the largest any can be
+uint32_t maximum_block_size_for( uint32_t block_num, const fork_point& at )
 {
-  uint32_t count = 0;
-  for( const auto& trx : block.get_full_transactions() )
-    for( const protocol::operation& op : trx->get_transaction().operations )
-      count += changes_key_or_authority( op ) ? 1 : 0;
-  return count;
+  return block_num <= first_reshuffle_after( at.num ) ? at.maximum_block_size : HIVE_MAX_BLOCK_SIZE;
 }
 
-/// Why the transactions of @p block are not read (see fork_block_checker::check()); empty if they are
-std::string why_not_read( const full_block_type& block, const fork_point& at )
+/// Whether @p block is larger than the maximum block size in force for it, as far as it is known (see
+/// maximum_block_size_for())
+bool is_too_large( const full_block_type& block, const fork_point& at )
 {
-  if( block.get_uncompressed_block_size() > at.maximum_block_size )
-    return "it is larger than the maximum block size at #" + std::to_string( at.num );
-  const uint32_t key_operations = key_operations_of( block );
-  if( key_operations > FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK )
-    return "it has " + std::to_string( key_operations ) + " operations that change signing keys or authorities";
-  return {};
+  return block.get_uncompressed_block_size() > maximum_block_size_for( block.get_block_num(), at );
+}
+
+/// How the transactions of a block of a branch are read (see fork_block_checker::check())
+enum class reading
+{
+  /// those of operations that change a signing key or may change an authority, if they can be applied in the block
+  all,
+  /// those of operations that change a signing key, if they can be applied in the block; the authorities the others
+  /// may set are taken as changed
+  key_changes,
+  /// none: the signing keys the operations name are taken as unknown, the authorities they may set as changed
+  names
+};
+
+/// How the transactions of @p block, of which @p summary, carrying the counts of the branch below, is made, are read:
+/// all if it is not too large and its operations that change a signing key or may change an authority fit the bounds
+/// per block and per branch, else its key changes if those fit them, which bound the key changes read so apart.  Adds
+/// the operations read to the counts
+reading reading_of( const full_block_type& block, const fork_point& at, branch_block& summary )
+{
+  uint32_t key_operations = 0;
+  uint32_t key_changes = 0;
+  for( const auto& trx : block.get_full_transactions() )
+    for( const protocol::operation& op : trx->get_transaction().operations )
+    {
+      key_operations += changes_key_or_authority( op ) ? 1 : 0;
+      key_changes += witness_keyed_by( op ) ? 1 : 0;
+    }
+  const auto fits = [&]( uint32_t count, uint32_t read_below )
+  {
+    return count <= FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK && read_below + count <= FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH;
+  };
+  if( !is_too_large( block, at ) && fits( key_operations, summary.key_operations ) )
+  {
+    summary.key_operations += key_operations;
+    return reading::all;
+  }
+  if( fits( key_changes, summary.key_changes ) )
+  {
+    summary.key_changes += key_changes;
+    return reading::key_changes;
+  }
+  return reading::names;
 }
 
 /// Calls @p visit with the summary @p tip and those below it that changed anything, the highest first, until it
@@ -379,6 +459,8 @@ std::optional< branch_key > key_on_branch( const database& db, const branch_bloc
     const auto itr = std::find_if( block.keys.rbegin(), block.keys.rend(), [&]( const auto& key ) { return key.first == witness; } );
     if( itr != block.keys.rend() )
       set = itr->second;
+    else if( std::binary_search( block.unknown_keys.begin(), block.unknown_keys.end(), witness ) )
+      set = branch_key{ public_key_type(), false };
     return set.has_value();
   } );
   if( set )
@@ -386,6 +468,15 @@ std::optional< branch_key > key_on_branch( const database& db, const branch_bloc
   if( const witness_object* then = witness_at( db, witness, branch.fork_point_num ) )
     return branch_key{ then->signing_key, true };
   return {};
+}
+
+/// Whether an operation of @p branch that changes a signing key named @p witness
+bool is_named_on_branch( const branch_block& branch, const account_name_type& witness )
+{
+  return visit_changes( branch, [&]( const branch_block& block )
+  {
+    return std::binary_search( block.named_witnesses.begin(), block.named_witnesses.end(), witness );
+  } );
 }
 
 /// Whether a block of @p branch carried the transaction @p trx_id, as one that changes a key or an authority
@@ -459,19 +550,48 @@ bool is_authority_changed( const branch_block& branch, const authority_getter_at
         accounts.insert( name );
   return visit_changes( branch, [&]( const branch_block& block )
   {
-    return std::any_of( block.changed_authorities.begin(), block.changed_authorities.end(),
-                        [&]( const account_name_type& name ) { return accounts.count( name ) != 0; } );
+    return std::any_of( accounts.begin(), accounts.end(), [&]( const account_name_type& name )
+    {
+      return std::binary_search( block.changed_authorities.begin(), block.changed_authorities.end(), name );
+    } );
   } );
 }
 
-/// Reads into @p summary, of the block @p item on the branch it tells, what the transactions of the block change
+/// Reads into @p summary, of the block @p item on the branch it tells, what the transactions of the block change, as
+/// @p how tells
 void read_transactions( const database& db, const fork_block_checker::removed_transactions& removed, const item_ptr& item,
-                        branch_block& summary, const fork_point& at, const authority_getter_at_revision& authorities )
+                        branch_block& summary, const fork_point& at, const authority_getter_at_revision& authorities,
+                        reading how )
 {
-  for( const auto& trx : item->full_block->get_full_transactions() )
+  const auto& transactions = item->full_block->get_full_transactions();
+  for( const auto& trx : transactions )
+    for( const protocol::operation& op : trx->get_transaction().operations )
+      if( const std::optional< account_name_type > witness = witness_keyed_by( op ) )
+      {
+        summary.named_witnesses.push_back( *witness );
+        if( how == reading::names )
+          summary.unknown_keys.push_back( *witness );
+      }
+      else if( how != reading::all )
+      {
+        // taken as changed whether their transactions can be applied or not, before the key changes are read
+        if( const std::optional< account_name_type > account = account_given_authorities( op ) )
+          summary.changed_authorities.push_back( *account );
+      }
+  sort_unique( summary.named_witnesses );
+  sort_unique( summary.unknown_keys );
+  sort_unique( summary.changed_authorities );
+  if( how == reading::names )
+    return;
+
+  for( const auto& trx : transactions )
   {
     const auto& operations = trx->get_transaction().operations;
-    if( std::none_of( operations.begin(), operations.end(), changes_key_or_authority ) )
+    const bool read = std::any_of( operations.begin(), operations.end(), [&]( const protocol::operation& op )
+    {
+      return how == reading::all ? changes_key_or_authority( op ) : witness_keyed_by( op ).has_value();
+    } );
+    if( !read )
       continue;
     // the transactions before it in the block count as of the branch below it
     if( !can_be_applied( db, removed, *trx, item, summary, at ) )
@@ -513,8 +633,11 @@ void read_transactions( const database& db, const fork_block_checker::removed_tr
           // a property that doesn't unpack sets nothing
         }
       }
-      else
-        add_accounts_given_authorities( op, summary.changed_authorities );
+      else if( how == reading::all )
+      {
+        if( const std::optional< account_name_type > account = account_given_authorities( op ) )
+          insert_sorted( summary.changed_authorities, *account );
+      }
     }
   }
 }
@@ -529,21 +652,18 @@ std::shared_ptr< const branch_block > summarize_block( const database& db, const
   summary->fork_point_num = below->fork_point_num;
   summary->lowest_block_id = below->lowest_block_id;
   summary->block_num = item->get_block_num();
-  summary->followed = below->followed;
   summary->key_operations = below->key_operations;
+  summary->key_changes = below->key_changes;
   summary->changed_below = below->changes() ? below : below->changed_below;
   const account_name_type& witness = item->get_block_header().witness;
-  if( summary->followed )
+  try
   {
-    try
-    {
-      const std::optional< branch_key > in_force = key_on_branch( db, *below, witness );
-      summary->signed_with_key_in_force = in_force && in_force->followed && in_force->key == item->full_block->get_signing_key();
-    }
-    catch( const fc::exception& )
-    {
-      // no key is recovered from its signature
-    }
+    const std::optional< branch_key > in_force = key_on_branch( db, *below, witness );
+    summary->signed_with_key_in_force = in_force && in_force->followed && in_force->key == item->full_block->get_signing_key();
+  }
+  catch( const fc::exception& )
+  {
+    // no key is recovered from its signature
   }
   if( summary->block_num >= at.first_unscheduled )
   {
@@ -552,18 +672,7 @@ std::shared_ptr< const branch_block > summarize_block( const database& db, const
     summary->group.add( at.top_voted->count( witness ) != 0, summary->signed_with_key_in_force );
   }
 
-  if( summary->followed )
-  {
-    const uint32_t key_operations = key_operations_of( *item->full_block );
-    if( !why_not_read( *item->full_block, at ).empty() ||
-        summary->key_operations + key_operations > FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH )
-      summary->followed = false;
-    else
-    {
-      summary->key_operations += key_operations;
-      read_transactions( db, removed, item, *summary, at, authorities );
-    }
-  }
+  read_transactions( db, removed, item, *summary, at, authorities, reading_of( *item->full_block, at, *summary ) );
   summary->count_bytes();
   return summary;
 }
@@ -594,9 +703,7 @@ fork_point fork_point_at( const database& db, const block_id_type& id, uint32_t 
   const dynamic_global_property_object* properties = db.get_index< dynamic_global_property_index >().find_at_revision(
     db.get_dynamic_global_properties().get_id(), num );
   at.maximum_block_size = properties != nullptr ? properties->get_maximum_block_size() : 0;
-  // the schedule is shuffled after the blocks whose number is a multiple of HIVE_MAX_WITNESSES: that block is the last
-  // one of the old schedule
-  const uint32_t first_reshuffle = ( num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+  const uint32_t first_reshuffle = first_reshuffle_after( num );
   const witness_schedule_object* future = schedule_at_fork_point( db, true, num, at.hardforks );
   at.first_unscheduled = first_reshuffle + 1 + ( future != nullptr ? HIVE_MAX_WITNESSES : 0 );
   // one schedule is in force for the blocks of a group; it has as many witnesses as the last one known at the fork point
@@ -612,8 +719,9 @@ fork_block_check_result check_signing_key( const full_block_type& block, const p
   if( in_force.followed && in_force.key == signing_key )
     return {};
   if( !in_force.followed )
-    return outcome( verdict::unchecked, "the signing key of witness " + std::string( witness_name ) + " was changed on "
-                                        "the branch with an authority that may have changed on the branch" );
+    return outcome( verdict::unchecked, "the signing key of witness " + std::string( witness_name ) + " may have been "
+                                        "changed on the branch by an operation not followed: with an authority that may "
+                                        "have changed on the branch, or in a block whose key changes are not read" );
   return outcome( verdict::unchecked, "it is not signed with the key witness " + std::string( witness_name ) +
                                       " has on the branch" );
 }
@@ -634,7 +742,7 @@ fork_block_check_result check_schedule( const database& db, const full_block_typ
   if( slot < 0 )
     return outcome( verdict::violates, "its time is before the first block" );
 
-  const uint32_t first_reshuffle = ( at.num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES;
+  const uint32_t first_reshuffle = first_reshuffle_after( at.num );
   const witness_schedule_object* exact = nullptr;
   if( block_num <= first_reshuffle )
     exact = current;
@@ -659,6 +767,35 @@ std::string not_carried( const block_count& group, const char* of_top_voted )
          std::to_string( group.of_top_voted ) + " of them" + of_top_voted;
 }
 
+/// The blocks of the schedule group of block @p block_num below it, from @p parent down
+std::vector< item_ptr > group_blocks_below( uint32_t block_num, const item_ptr& parent )
+{
+  const uint32_t group_start = group_start_of( block_num );
+  std::vector< item_ptr > blocks;
+  for( item_ptr item = parent; item && item->get_block_num() > group_start; item = item->prev.lock() )
+    blocks.push_back( item );
+  return blocks;
+}
+
+/// Why @p block and @p other, of one schedule group past the exactly checked groups after the fork point @p at, don't
+/// fit the group's order: one position (the absolute slot modulo the length of the last schedule at the fork point)
+/// of two witnesses, or two positions of one witness; empty if they fit
+std::string group_order_conflict( const database& db, const signed_block_header& block, const item_ptr& other,
+                                  const fork_point& at )
+{
+  const account_name_type& other_name = other->get_block_header().witness;
+  const int64_t slot = absolute_slot( db, block.timestamp );
+  const int64_t other_slot = absolute_slot( db, other->get_block_header().timestamp );
+  const bool same_position = slot >= 0 && other_slot >= 0 && other_slot % at.positions == slot % at.positions;
+  if( same_position == ( other_name == block.witness ) )
+    return {};
+  return same_position ?
+    "its slot is at the position of witness " + std::string( other_name ) + " in the schedule of block #" +
+      std::to_string( other->get_block_num() ) :
+    "witness " + std::string( block.witness ) + " has another position in the schedule of block #" +
+      std::to_string( other->get_block_num() );
+}
+
 /**
  * The order of the schedule group of @p block, on @p parent, past the exactly checked groups after the fork point @p at,
  * and its share of the top voted witnesses, told from the block headers alone, as if every block of a top voted
@@ -667,24 +804,15 @@ std::string not_carried( const block_count& group, const char* of_top_voted )
 fork_block_check_result check_group_order( const database& db, const full_block_type& block, const item_ptr& parent,
                                            const fork_point& at )
 {
-  const account_name_type witness_name = block.get_block_header().witness;
-  const int64_t slot = absolute_slot( db, block.get_block_header().timestamp );
-  const uint32_t group_start = group_start_of( block.get_block_num() );
   block_count group;
-  group.add( at.top_voted->count( witness_name ) != 0, true );
+  group.add( at.top_voted->count( block.get_block_header().witness ) != 0, true );
   // all of the group's blocks are above the fork point
-  for( item_ptr item = parent; item && item->get_block_num() > group_start; item = item->prev.lock() )
+  for( const item_ptr& item : group_blocks_below( block.get_block_num(), parent ) )
   {
-    const account_name_type other_name = item->get_block_header().witness;
-    const int64_t other_slot = absolute_slot( db, item->get_block_header().timestamp );
-    const bool same_position = other_slot >= 0 && other_slot % at.positions == slot % at.positions;
-    if( same_position != ( other_name == witness_name ) )
-      return outcome( verdict::unchecked, same_position ?
-        "its slot is at the position of witness " + std::string( other_name ) + " in the schedule of block #" +
-          std::to_string( item->get_block_num() ) :
-        "witness " + std::string( witness_name ) + " has another position in the schedule of block #" +
-          std::to_string( item->get_block_num() ) );
-    group.add( at.top_voted->count( other_name ) != 0, true );
+    std::string conflict = group_order_conflict( db, block.get_block_header(), item, at );
+    if( !conflict.empty() )
+      return outcome( verdict::unchecked, std::move( conflict ) );
+    group.add( at.top_voted->count( item->get_block_header().witness ) != 0, true );
   }
   if( !group.carried_by_top_voted() )
     return outcome( verdict::unchecked, not_carried( group, "" ) );
@@ -967,20 +1095,24 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
     if( order.result != verdict::passed )
       return order;
   }
-  const std::string not_read = why_not_read( block, at );
-  if( !not_read.empty() )
-    return outcome( verdict::unchecked, "its transactions are not read, as " + not_read +
-                                        ", so the signing keys on its branch are not followed from it on" );
+  if( is_too_large( block, at ) )
+    return outcome( verdict::unchecked, "it is larger than the maximum block size in force for it, " +
+                                        std::to_string( maximum_block_size_for( block.get_block_num(), at ) ) );
 
   branch = summarize_branch( db, parent, &at );
   const account_name_type witness_name = block.get_block_header().witness;
-  if( !branch->followed )
-    return outcome( verdict::unchecked, "the signing keys on its branch are not followed: a block of it has too many "
-                                        "operations that change signing keys or authorities, or is too large" );
   const std::optional< branch_key > in_force = key_on_branch( db, *branch, witness_name );
   if( !in_force )
+  {
+    // an operation of the branch that names it may have made it one with an authority the check doesn't follow
+    if( is_named_on_branch( *branch, witness_name ) )
+      return outcome( verdict::unchecked, "witness " + std::string( witness_name ) + " is no witness at #" +
+                                          std::to_string( fork_point_num ) + ", and an operation of the branch that "
+                                          "names it may have made it one" );
     return outcome( verdict::violates, "witness " + std::string( witness_name ) + " is no witness at #" +
-                                       std::to_string( fork_point_num ) + ", nor made one on the branch" );
+                                       std::to_string( fork_point_num ) + ", nor named by an operation of the branch "
+                                       "that changes a signing key" );
+  }
   const fork_block_check_result key = check_signing_key( block, signing_key, *in_force );
   if( past_exact_groups )
   {
@@ -997,11 +1129,18 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   fork_block_check_result checked = check_blocks_at_height( db, block, stored_at( block.get_block_num() ) );
   if( checked.result != verdict::passed || !past_exact_groups )
     return checked;
-  // the order of all of the group's blocks was checked above, and their keys as the branch was summarized
-  const uint32_t group_start = group_start_of( block.get_block_num() );
-  for( item_ptr item = parent; item && item->get_block_num() > group_start; item = item->prev.lock() )
+  // the order of the group's blocks with this one was checked above, their keys as the branch was summarized; a block
+  // whose order doesn't fit another one's of the group stays unchecked
+  const std::vector< item_ptr > group_blocks = group_blocks_below( block.get_block_num(), parent );
+  for( const item_ptr& item : group_blocks )
   {
     if( !item->unchecked )
+      continue;
+    const bool fits_order = std::all_of( group_blocks.begin(), group_blocks.end(), [&]( const item_ptr& other )
+    {
+      return other == item || group_order_conflict( db, item->get_block_header(), other, at ).empty();
+    } );
+    if( !fits_order )
       continue;
     const std::shared_ptr< const branch_block > summary = find_summary( item->get_block_id() );
     if( summary && is_current( db, *summary ) && summary->signed_with_key_in_force &&

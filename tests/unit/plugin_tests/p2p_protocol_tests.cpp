@@ -7575,7 +7575,7 @@ BOOST_AUTO_TEST_CASE( fork_block_refused_for_its_producer_and_unlinked_block_ser
   } );
 }
 
-/// A peer relays live GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER blocks of another branch at the node's head height,
+/// A peer relays live GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER blocks of another branch at the node's head height,
 /// on the head's parent, by the witness of the head, signed with keys that witness doesn't have: each is kept unchecked
 /// (the newest of them stored, MAX_UNCHECKED_BLOCKS_PER_HEIGHT at one height). Within
 /// GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, one more such block of that peer is ignored, not stored, without a
@@ -7591,10 +7591,10 @@ BOOST_AUTO_TEST_CASE( live_blocks_kept_unchecked_past_peer_rate_ignored_test )
                      fc::ecc::private_key::regenerate( fc::sha256::hash( "key no witness has " + std::to_string( i ) ) ) );
   };
   std::vector< block_ptr > kept;
-  for( uint32_t i = 0; i < GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER; ++i )
+  for( uint32_t i = 0; i < GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER; ++i )
     kept.push_back( unchecked( i ) );
-  const block_ptr ignored = unchecked( GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER );
-  const block_ptr of_another_peer = unchecked( GRAPHENE_NET_MAX_UNCHECKED_LIVE_BLOCKS_PER_PEER + 1 );
+  const block_ptr ignored = unchecked( GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER );
+  const block_ptr of_another_peer = unchecked( GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER + 1 );
   start_node();
   run( [&]()
   {
@@ -7624,6 +7624,80 @@ BOOST_AUTO_TEST_CASE( live_blocks_kept_unchecked_past_peer_rate_ignored_test )
     BOOST_CHECK( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( of_another_peer->get_block_id() ); }, reply_timeout ) );
     require_kept( *sender );
     require_kept( *other );
+  } );
+}
+
+/// A peer serves for sync a branch from block 10 up to the node's head height, signed with a key its witness doesn't
+/// have: the node keeps its blocks unchecked. The peer then relays live blocks at the head height, on the head's parent,
+/// signed with keys that witness doesn't have, up to GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER kept unchecked with the
+/// sync ones: one more is ignored, not stored. Within GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, the peer serves another
+/// such branch and tells the node its head: the node fetches the branch's blocks for sync but stores none. The peer is
+/// kept throughout, and the node stays on its chain. Recent blocks, so the node takes the relayed ones as live blocks.
+BOOST_AUTO_TEST_CASE( sync_blocks_kept_unchecked_count_toward_peer_rate_test )
+{
+  // below block HIVE_START_MINER_VOTING_BLOCK, the last irreversible block is HIVE_MAX_WITNESSES below the head
+  const uint32_t head_num = 29;
+  BOOST_REQUIRE_LT( head_num, uint32_t( HIVE_START_MINER_VOTING_BLOCK ) );
+  set_genesis_time( fc::time_point_sec( ( fc::time_point::now().sec_since_epoch() - head_num * HIVE_BLOCK_INTERVAL - 24 ) /
+                                        HIVE_BLOCK_INTERVAL * HIVE_BLOCK_INTERVAL ) );
+  const std::vector< block_ptr > chain = generate_chain( head_num );
+  const std::vector< block_ptr > fork = generate_chain( head_num, 11 );
+  BOOST_REQUIRE( fork[ 9 ]->get_block_id() == chain[ 9 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 10 ]->get_block_id() != chain[ 10 ]->get_block_id() );
+  const auto key_no_witness_has = []( const std::string& seed )
+  {
+    return fc::ecc::private_key::regenerate( fc::sha256::hash( "key no witness has " + seed ) );
+  };
+  // the chain up to block 10, then the fork's blocks signed with the key of @p seed
+  const auto branch_of = [&]( const std::string& seed )
+  {
+    std::vector< block_ptr > branch( chain.begin(), chain.begin() + 10 );
+    for( size_t i = 10; i < fork.size(); ++i )
+      branch.push_back( block_on( fork[ i ], branch.back()->get_block_id(), key_no_witness_has( seed ) ) );
+    return branch;
+  };
+  const std::vector< block_ptr > synced = branch_of( "synced" );
+  const std::vector< block_ptr > synced_later = branch_of( "synced later" );
+  const uint32_t synced_unchecked = head_num - 10;
+  BOOST_REQUIRE_LT( synced_unchecked, uint32_t( GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER ) );
+  std::vector< block_ptr > relayed;
+  for( uint32_t i = synced_unchecked; i <= GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER; ++i )
+    relayed.push_back( block_on( chain[ head_num - 1 ], chain[ head_num - 2 ]->get_block_id(), key_no_witness_has( std::to_string( i ) ) ) );
+  const block_ptr ignored = relayed.back();
+  relayed.pop_back();
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, head_num );
+    auto peer = make_peer( "peer delivering blocks the node keeps unchecked" );
+    peer->serve_blocks( synced );
+    peer->provide_blocks( relayed );
+    peer->provide_blocks( { ignored } );
+    peer->connect( node_endpoint() );
+    for( size_t i = 10; i < synced.size(); ++i )
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( synced[ i ]->get_block_id() ); }, reply_timeout ),
+                             "the node did not keep sync block #" << i + 1 << " unchecked" );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->in_sync(); }, reply_timeout ) );
+
+    for( const block_ptr& block : relayed )
+    {
+      peer->advertise( block_message_type, { item_hash_t( block->get_block_id() ) } );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return get_chain_plugin().is_unchecked_block( block->get_block_id() ); }, reply_timeout ),
+                             "the node did not keep block " << block->get_block_id().str() << " unchecked" );
+    }
+    peer->advertise( block_message_type, { item_hash_t( ignored->get_block_id() ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( ignored->get_block_id() ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !get_block_reader().is_known_block( ignored->get_block_id() ) );
+
+    peer->serve_blocks( synced_later );
+    peer->tell_head( synced_later.back()->get_block_id() );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( synced_later[ 10 ]->get_block_id() ); }, reply_timeout ) );
+    fc::usleep( quiet_period );
+    for( size_t i = 10; i < synced_later.size(); ++i )
+      BOOST_CHECK_MESSAGE( !get_block_reader().is_known_block( synced_later[ i ]->get_block_id() ), "block #" << i + 1 << " was stored" );
+    require_kept( *peer );
+    BOOST_CHECK( head_block_id() == chain[ head_num - 1 ]->get_block_id() );
   } );
 }
 

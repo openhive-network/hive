@@ -61,13 +61,14 @@ namespace hive { namespace chain {
   /// the summaries used least recently are forgotten first
   constexpr size_t FORK_BLOCK_CHECK_CACHED_BYTES = 64 * 1024 * 1024;
 
-  /// Operations that change a signing key or may change an authority read of one block at most (so transactions of
-  /// them as well); a block with more, or larger than the maximum block size at the fork point, is not read: the keys
-  /// on its branch from it on are not followed
+  /// Operations that change a signing key or may change an authority read with their transactions of one block at most;
+  /// of a block with more, or larger than the maximum block size in force for it as far as it is known, only the
+  /// operations that change a signing key are read (if they are not more), and the authorities the others may set are
+  /// taken as changed (see fork_block_checker::check())
   constexpr uint32_t FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK = 256;
 
-  /// Such operations read of one branch at most; the keys on the branch past the block that would go beyond it are not
-  /// followed
+  /// Such operations read with their transactions of one branch at most; of the block that would go beyond it, only the
+  /// operations that change a signing key are read, and those read so of one branch are bounded by it apart
   constexpr uint32_t FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH = 16384;
 
   /// Fork points whose top voted witnesses (FORK_BLOCK_TOP_VOTED_WITNESSES) fork_block_checker keeps, the one used
@@ -77,7 +78,7 @@ namespace hive { namespace chain {
   /// What fork_block_checker did so far, as far as its cost goes
   struct fork_block_check_stats
   {
-    /// blocks whose summary was made, their transactions read unless their branch was not followed
+    /// blocks whose summary was made, their transactions read as far as the bounds let
     uint64_t summarized_blocks = 0;
     /// times the top voted witnesses at a fork point were computed
     uint64_t top_voted_computations = 0;
@@ -120,13 +121,11 @@ namespace hive { namespace chain {
      *    signed by witnesses other than the FORK_BLOCK_TOP_VOTED_WITNESSES enabled witnesses with the most votes at F
      *    are more than those of these witnesses.  Told from the block headers alone, before the branch's transactions
      *    are read;
-     *  - unchecked: the block is larger than the maximum block size at F, or has more than
-     *    FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK operations that change a signing key or may change an authority: its
-     *    transactions are not read, and the keys on its branch from it on are not followed;
+     *  - unchecked: the block is larger than the maximum block size in force for it as far as it is known: the one at
+     *    F up to R, which may change it, HIVE_MAX_BLOCK_SIZE past it;
      *  - violates: the witness has no witness object at F and no operation of the branch made it one; unchecked
-     *    instead if the keys on the branch are not followed;
-     *  - unchecked: the keys on the branch are not followed (a block of it, or the branch, has too many operations
-     *    that change keys or authorities), or the block is not signed with the key in force: the last key set for the
+     *    instead if an operation of the branch that changes a signing key names it (read or not, applicable or not);
+     *  - unchecked: the block is not signed with the key in force: the last key set for the
      *    witness on the branch below it, else its key at F.  A key is set by a witness_update_operation whose
      *    transaction meets the active authority the witness account had at F, or by a witness_set_properties_operation
      *    whose 'key' is the key in force then and signed the transaction, from the next block on, in the order of the
@@ -135,16 +134,22 @@ namespace hive { namespace chain {
      *    block one of the branch or of our chain at or below F, and neither applied earlier on the branch nor known to
      *    the state at F.  The hardforks are those in force at F.  A change whose authority can't be followed (an
      *    operation of the branch may have set the owner or active authority of the witness account, or of an account
-     *    in them) leaves the witness's key unknown;
+     *    in them) leaves the witness's key unknown.  The operations that change a signing key or may change an
+     *    authority are read with their transactions up to FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK of a block and
+     *    FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH of the branch; of a block past them, or too large, only those that
+     *    change a signing key, if they fit the bounds (those read so counted apart), and the authorities the others
+     *    may set count as changed,
+     *    whatever their transactions; of a block whose key changes don't fit either, the keys its operations name
+     *    are unknown from it on as well;
      *  - unchecked: past the exactly checked groups, the blocks of the group up to this one signed by witnesses other
      *    than the top voted ones are more than those of the top voted ones signed with the key in force.  Only the
      *    group's own blocks count;
      *  - unchecked: MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT checked blocks stored at its height that are not of our chain
      *    are stored, or one of them names the block's witness.
      *  A block that passes past the exactly checked groups names the blocks below it in its group that are stored
-     *  unchecked, signed with the key in force, and that the last rule lets pass at their heights
-     *  (fork_block_check_result::promoted_blocks): the group's own blocks carry them now, as the group's first blocks
-     *  may all be of other witnesses in an honest group.
+     *  unchecked, signed with the key in force, that fit the group's order with each other block of the group, and
+     *  that the last rule lets pass at their heights (fork_block_check_result::promoted_blocks): the group's own
+     *  blocks carry them now, as the group's first blocks may all be of other witnesses in an honest group.
      *  Unswitchable without a state at F: the branch leaves our chain below the last irreversible block or below the
      *  blocks stored, or the undo states don't reach back to F.  The block's transactions are not checked otherwise:
      *  applying the block does that.  Reads @p parent and its ancestors by their parent links only, so it may be
