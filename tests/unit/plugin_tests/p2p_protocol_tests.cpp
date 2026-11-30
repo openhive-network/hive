@@ -8297,6 +8297,68 @@ BOOST_AUTO_TEST_CASE( sync_message_size_limits_test )
   } );
 }
 
+/// A synopsis of more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids is answered at most
+/// GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES times within GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC; later
+/// ones are left unanswered and demote their sender as a block source, while its shorter synopses are still answered,
+/// and one past GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES ends the connection.  A peer asking just as often with the
+/// longest synopsis an honest node sends (34 ids) is answered every time and kept.
+BOOST_AUTO_TEST_CASE( long_synopses_rate_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint32_t blocks = 20;
+    schedule_blocks( blocks );
+    BOOST_REQUIRE_EQUAL( get_block_num(), blocks );
+    const item_hash_t head = block_id( blocks );
+
+    // ids the node doesn't know, then its head, so that it answers with just the head
+    const auto synopsis_of = [&]( size_t size )
+    {
+      std::vector< item_hash_t > synopsis;
+      for( size_t i = 1; i < size; ++i )
+        synopsis.push_back( fake_block_id( static_cast< uint32_t >( i ), "unknown synopsis block" ) );
+      synopsis.push_back( head );
+      return fetch_blockchain_item_ids_message( block_message_type, synopsis );
+    };
+    const auto ask = [&]( test_peer& peer, size_t size )
+    {
+      const blockchain_item_ids_inventory_message reply = request< blockchain_item_ids_inventory_message >( peer, synopsis_of( size ) );
+      BOOST_REQUIRE_EQUAL( reply.item_hashes_available.size(), 1u );
+      BOOST_CHECK( reply.item_hashes_available.front() == head );
+    };
+    const size_t long_synopsis = GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS + 1;
+
+    auto honest = make_peer( "longest honest synopses" );
+    connect_active( *honest );
+    for( uint32_t i = 0; i <= GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES; ++i )
+      ask( *honest, 34 );
+    require_kept( *honest );
+    BOOST_CHECK_EQUAL( honest->count( blockchain_item_ids_inventory_message_type ), size_t( GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES + 1 ) );
+    BOOST_CHECK( !peer_info( *honest )[ "block_fetching_deprioritized" ].as_bool() );
+
+    auto streaming = make_peer( "long synopses" );
+    connect_active( *streaming );
+    for( uint32_t i = 0; i < GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES; ++i )
+      ask( *streaming, long_synopsis );
+    BOOST_CHECK( !peer_info( *streaming )[ "block_fetching_deprioritized" ].as_bool() );
+    // each long synopsis from now on is followed by a short one, which is answered
+    for( uint32_t i = GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES; i < GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES; ++i )
+    {
+      streaming->send( synopsis_of( long_synopsis ) );
+      ask( *streaming, 2 );
+    }
+    require_kept( *streaming );
+    BOOST_CHECK_EQUAL( streaming->count( blockchain_item_ids_inventory_message_type ), size_t( GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES ) );
+    BOOST_CHECK( peer_info( *streaming )[ "block_fetching_deprioritized" ].as_bool() );
+
+    streaming->send( synopsis_of( long_synopsis ) );
+    require_closed_with( *streaming, "blockchain synopses of more than" );
+    BOOST_CHECK_EQUAL( streaming->count( blockchain_item_ids_inventory_message_type ), size_t( GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES ) );
+    require_kept( *honest );
+  } );
+}
+
 /// A reply of just a block the node has, once the ids the peer offered before were all dropped (they don't follow on
 /// from it: the peer switched forks), leaves the node with no ids to fetch from the peer; it asks the peer again and
 /// keeps it

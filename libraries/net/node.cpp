@@ -910,6 +910,7 @@ namespace graphene { namespace net {
 
       bool accept_sync_message( peer_connection* originating_peer, const char* message_name, uint32_t item_type,
                                 size_t id_count, size_t max_ids );
+      bool accept_long_synopsis( peer_connection* originating_peer, size_t synopsis_size );
       void on_fetch_blockchain_item_ids_message( peer_connection* originating_peer,
                                                  const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received );
       bool is_item_id_being_processed(const item_hash_t& block_id);
@@ -4491,12 +4492,43 @@ namespace graphene { namespace net {
       return false;
     }
 
+    // A synopsis of more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids is counted against its sender: past
+    // GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES recent ones it is left unanswered and the sender is demoted as a
+    // block source, past GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES the connection ends.  Returns whether to answer it.
+    bool node_impl::accept_long_synopsis(peer_connection* originating_peer, size_t synopsis_size)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (synopsis_size <= GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS)
+        return true;
+      const uint32_t recent = originating_peer->long_synopses_received.record(fc::time_point::now());
+      if (recent > GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES)
+      {
+        const std::string reason = "You sent me " + std::to_string(recent) + " blockchain synopses of more than " +
+                                   std::to_string(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS) + " ids within " +
+                                   std::to_string(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC) + " s";
+        wlog("Disconnecting from peer ${peer}: ${reason}", ("peer", originating_peer->get_remote_endpoint())(reason));
+        fc::exception error_for_peer(FC_LOG_MESSAGE(error, "${reason}", (reason)));
+        disconnect_from_peer(originating_peer, reason, true, error_for_peer);
+        return false;
+      }
+      if (recent > GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES)
+      {
+        dlog("sync: leaving a synopsis of ${size} ids from peer ${peer} unanswered, ${recent} long ones came recently",
+             ("size", synopsis_size)("peer", originating_peer->get_remote_endpoint())(recent));
+        originating_peer->deprioritize_block_fetching();
+        return false;
+      }
+      return true;
+    }
+
     void node_impl::on_fetch_blockchain_item_ids_message(peer_connection* originating_peer,
                                                          const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received)
     {
       VERIFY_CORRECT_THREAD();
       if (!accept_sync_message(originating_peer, "blockchain synopsis", fetch_blockchain_item_ids_message_received.item_type,
                                fetch_blockchain_item_ids_message_received.blockchain_synopsis.size(), GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS))
+        return;
+      if (!accept_long_synopsis(originating_peer, fetch_blockchain_item_ids_message_received.blockchain_synopsis.size()))
         return;
       item_id peers_last_item_seen = item_id(fetch_blockchain_item_ids_message_received.item_type, item_hash_t());
       if (fetch_blockchain_item_ids_message_received.blockchain_synopsis.empty())
@@ -10397,6 +10429,15 @@ namespace graphene { namespace net {
   {
     _strike_times.clear();
     _last_cleared = now;
+  }
+
+  uint32_t long_synopses::record(fc::time_point now)
+  {
+    const fc::time_point forgotten_before = now - fc::seconds(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC);
+    while (!_times.empty() && _times.front() <= forgotten_before)
+      _times.pop_front();
+    _times.push_back(now);
+    return static_cast<uint32_t>(_times.size());
   }
 
   void unavailable_answers::record(const item_id& item, const node_id_t& peer, fc::time_point now)

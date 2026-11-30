@@ -772,6 +772,23 @@
 #define GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS             1000
 
 /**
+ * A fetch_blockchain_item_ids synopsis of more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids is long; each long one
+ * a peer sends is counted for GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC (see long_synopses).  With more than
+ * GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES counted, this one included, it is left unanswered and its sender
+ * is asked for blocks only when no other peer has them (peer_connection::deprioritize_block_fetching()); with more
+ * than GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES, the connection ends.  Shorter synopses are not counted and always
+ * answered.  The threshold is about twice the longest synopsis an honest node sends (34 ids, see above; released
+ * nodes 1.28.8 and 1.28.9-rc2 included, also when syncing from far behind), so honest nodes send no long synopsis and
+ * reach neither rate.  An unanswered request ends at its sender's request timeout, so a node that does send long ones
+ * at a sync round's pace loses the connection that way, not by our disconnect.
+ * Basis: derived (from the honest synopsis length).
+ */
+#define GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS            64
+#define GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC     60
+#define GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES   2
+#define GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES            10
+
+/**
  * The most block ids a blockchain_item_ids_inventory may hold; a longer one ends the connection before any of its ids
  * is looked up.  It is the page size a node answers fetch_blockchain_item_ids with (DEFAULT_MAX_BLOCK_IDS_TO_FETCH in
  * node.hpp, also in released nodes), and no honest reply is longer.
