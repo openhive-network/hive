@@ -7646,6 +7646,53 @@ BOOST_AUTO_TEST_CASE( switch_failing_at_lower_block_refused_quietly_test )
   } );
 }
 
+/// A live block whose transaction fails when applied, completing a branch the node switches to, makes the node
+/// disconnect its sender with a closing_connection_message a released peer decodes, carrying the error: the error
+/// capturing the transaction is cut to what fits the serializer's recursion limit.
+BOOST_AUTO_TEST_CASE( block_with_failing_transaction_closed_with_decodable_reason_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const std::vector< block_ptr > fork = generate_chain( 8, 6 );
+  BOOST_REQUIRE( fork[ 4 ]->get_block_id() == chain[ 4 ]->get_block_id() );
+  BOOST_REQUIRE( fork[ 5 ]->get_block_id() != chain[ 5 ]->get_block_id() );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 7 );
+    // the last block of the fork with a transfer of more than the init miner has, so it fails when applied
+    signed_transaction overdraft;
+    transfer_operation transfer;
+    transfer.from = HIVE_INIT_MINER_NAME;
+    transfer.to = HIVE_NULL_ACCOUNT;
+    transfer.amount = asset( std::numeric_limits< int64_t >::max() / 2, HIVE_SYMBOL );
+    transfer.memo = "more than the sender has";
+    overdraft.operations.emplace_back( transfer );
+    overdraft.set_reference_block( fork[ 6 ]->get_block_id() );
+    overdraft.set_expiration( fork[ 7 ]->get_block_header().timestamp + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+    std::vector< full_transaction_ptr > transactions = fork[ 7 ]->get_full_transactions();
+    transactions.push_back( build_transaction( overdraft ) );
+    const block_ptr failing_tip = hive::chain::full_block_type::create_from_block_header_and_transactions(
+      fork[ 7 ]->get_block_header(), transactions, &init_account_priv_key );
+    auto sender = connect_live_peer( "peer relaying a branch whose last block has a failing transaction",
+                                     { fork[ 5 ], fork[ 6 ], failing_tip } );
+    for( const block_ptr& block : { fork[ 5 ], fork[ 6 ] } )
+    {
+      sender->advertise( block_message_type, { item_hash_t( block->get_block_id() ) } );
+      BOOST_REQUIRE( wait_until( [&]() { return get_block_reader().is_known_block( block->get_block_id() ); }, reply_timeout ) );
+    }
+    sender->advertise( block_message_type, { item_hash_t( failing_tip->get_block_id() ) } );
+    require_closed_with( *sender, "deemed to be invalid" );
+    const fc::optional< closing_connection_message > closing = sender->closing_message();
+    BOOST_CHECK( closing->closing_due_to_error );
+    BOOST_REQUIRE_MESSAGE( closing->error, "the closing message carries no error" );
+    const std::string error_text = closing->error->to_string();
+    BOOST_CHECK_MESSAGE( error_text.find( "more than the sender has" ) != std::string::npos,
+                         "the error '" << error_text << "' does not name the failing transfer" );
+    BOOST_CHECK( head_block_id() == fork[ 6 ]->get_block_id() );
+    BOOST_CHECK( !get_block_reader().is_known_block( failing_tip->get_block_id() ) );
+  } );
+}
+
 /// A peer that delivers for sync a block whose producer doesn't fit its branch (the first block of a branch longer than
 /// the node's chain, signed with a key its witness doesn't have) listed that block as part of its chain: it is
 /// disconnected and banned, so dialing the node again with its node key it is rejected. A peer that relays another

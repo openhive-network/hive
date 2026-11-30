@@ -102,7 +102,8 @@ namespace graphene { namespace net {
   bool is_due_for_verified_refresh(const potential_peer_record& record, uint32_t interval_sec);
 
   /**
-   * A copy of @p error small enough to keep in a peer record or as a connection's closing reason: the text of its
+   * A copy of @p error small enough to keep in a peer record, as a connection's closing reason or in the
+   * closing_connection_message sent to a peer (its depth is in the serializer's recursion limit): the text of its
    * messages cut to GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH bytes in one message, its name, what() and log context
    * strings to GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH bytes, its code kept and its extensions dropped.  An error
    * already that small (one message, scalar arguments, no extensions) is returned as it is.
