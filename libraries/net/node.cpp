@@ -9784,7 +9784,10 @@ namespace graphene { namespace net {
         peer_to_disconnect->we_have_requested_close = true;
         peer_to_disconnect->connection_closed_time = fc::time_point::now();
 
-        closing_connection_message closing_message( reason_for_disconnect, caused_by_error, error );
+        // a peer unpacks the error with the serializer's recursion limit, which an error capturing a transaction or a
+        // block exceeds, leaving the whole message undecodable: send only its bounded summary
+        const fc::oexception error_for_peer = error ? fc::oexception(bounded_peer_error(*error)) : fc::oexception();
+        closing_connection_message closing_message( reason_for_disconnect, caused_by_error, error_for_peer );
         peer_to_disconnect->send_message( closing_message );
       }
 
