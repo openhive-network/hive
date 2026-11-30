@@ -39,11 +39,16 @@ namespace hive { namespace chain {
       /// Stored unchecked and not handed over to be relayed since (see fork_database::mark_released())
       bool                  release_pending = false;
       /**
-        * Stored unchecked as a block of a sync, on a stored parent: held to the byte budget of such blocks
-        * (fork_database::set_sync_block_budget()) instead of the bounds of the other unchecked blocks. Changed only by
-        * the fork_database, which indexes it.
+        * Stored unchecked as a block of a sync whose peer listed it in a chain longer than ours, on a stored parent:
+        * held to the byte budget of such blocks (fork_database::set_sync_block_budget()) instead of the bounds of the
+        * other unchecked blocks. Changed only by the fork_database, which indexes it.
         */
       bool                  by_sync = false;
+      /**
+        * Of an unchecked block of a sync: the highest block number of the chain a peer listed it in, or listed a block
+        * stored by_sync on it in (see fork_database::push_block()). Not indexed; changed only by the fork_database.
+        */
+      uint32_t              sync_reach = 0;
       /// The order the fork_database stored it in among the blocks it stored, the oldest lowest
       uint64_t              stored_order = 0;
       std::shared_ptr<full_block_type> full_block;
@@ -165,16 +170,23 @@ namespace hive { namespace chain {
         *  no stored block builds on is removed to make room (see make_room_for_unchecked_block()); without one, and
         *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
         *  by it that can't be stored either.
-        *  An unchecked block @p by_sync (received as part of a sync) whose parent is stored and linked is stored by_sync
-        *  (see fork_item::by_sync) instead: of those bounds only MAX_UNCHECKED_BLOCKS_PER_HEIGHT applies to it, counted
-        *  among such blocks, and it is dropped when it would take the blocks stored so over their budget (see
-        *  set_sync_block_budget()); nothing is removed to make room for it, so what a sync stored of a branch is the
-        *  lowest part of it, linked. One whose parent is not stored is dropped.
+        *  An unchecked block of a sync whose peer listed it in a chain reaching @p sync_reach, above the head, is
+        *  stored by_sync (see fork_item::by_sync) instead, on a stored and linked parent: of those bounds only
+        *  MAX_UNCHECKED_BLOCKS_PER_HEIGHT applies to it, counted among such blocks, and it is not stored when it
+        *  would take the blocks stored so over their budget (see set_sync_block_budget()). At a height full of such
+        *  blocks, the oldest one whose sync_reach the head has reached since is removed with the blocks built on it
+        *  and the lower blocks only it builds on, to make room; nothing else is removed for it, so what a sync stored
+        *  of a branch is the lowest part of it, linked. A block of a sync whose chain doesn't reach above the head is
+        *  held to the bounds of the other unchecked blocks.
         *  @return the new head block ( the longest fork ), or nothing if the block was dropped
-        *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet
+        *  @throws unlinkable_block_exception if the block was stored among the blocks that don't link yet, or is of a
+        *          sync, to be stored by_sync, and was not stored: its parent is not stored, or no block at its height
+        *          could make room for it
+        *  @throws sync_block_budget_exception if the block is of a sync, to be stored by_sync, and the budget of
+        *          such blocks has no room for it
         */
       item_ptr            push_block(const std::shared_ptr<full_block_type>& full_block, bool unchecked = false,
-                                     bool by_sync = false);
+                                     uint32_t sync_reach = 0);
       item_ptr            head()const;
       item_ptr            head_unlocked()const;
       uint32_t                         get_oldest_block_num_unlocked()const;
@@ -298,8 +310,15 @@ namespace hive { namespace chain {
       mutable std::atomic<int32_t> _write_lock_count = {0};
 
     private:
-      /** @return false if the item is unchecked and was dropped, being over the bounds of the unchecked blocks */
-      bool _push_block(const item_ptr& b );
+      /// what _push_block() did with a block
+      enum class push_outcome
+      {
+        stored,
+        dropped,                ///< unchecked, over the bounds of the unchecked blocks
+        sync_block_not_stored,  ///< to be stored by_sync: its parent is not stored, or its height has no room
+        over_sync_block_budget  ///< to be stored by_sync: the budget of such blocks has no room for it
+      };
+      push_outcome _push_block(const item_ptr& b );
       void _push_next(const item_ptr& newly_inserted);
       /// whether @p index has room for one more unchecked block @p item, after removing unchecked blocks nobody builds
       /// on if need be (see push_block())
@@ -308,9 +327,14 @@ namespace hive { namespace chain {
       template< typename Iterator >
       bool remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item);
       void remember_discarded_block(const block_id_type& id);
-      /// whether _index has room for the block @p item, stored by_sync: at its height, and in the budget of such blocks
-      /// (logged, rate-limited, if not)
-      bool has_room_for_sync_block(const item_ptr& item);
+      /// whether _index has room for the block @p item, stored by_sync: at its height, after removing a branch there
+      /// if need be (see push_block()), and in the budget of such blocks (logged, rate-limited, if not)
+      push_outcome make_room_for_sync_block(const item_ptr& item);
+      /// removes, for @p item, the oldest branch stored by_sync at its height that its peers listed in a chain the head
+      /// has reached since; false if there is none
+      bool remove_sync_branch_reached_by_head(const item_ptr& item);
+      /// discard_branch() without the lock and without a change of the head
+      void discard_branch_unlocked(const block_id_type& first_block_id, bool lasting);
       /// removes the linked block @p id from _index, keeping _sync_block_bytes in step
       void erase_linked_block(const block_id_type& id);
 

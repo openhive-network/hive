@@ -173,12 +173,7 @@ void sync_block_writer::log_refused_block( const full_block_type& full_block )
 item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_type>& full_block,
   const block_flow_control& block_ctrl, bool unchecked )
 {
-  const bool by_sync = unchecked && block_ctrl.is_sync_block();
-  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, by_sync );
-  // the p2p layer takes a sync block that doesn't link as one not received yet, and asks for it again
-  HIVE_ASSERT( new_head || !by_sync, unlinkable_block_exception,
-    "Unchecked sync block ${block_id} (#${block_num}) not stored: no room for it among the unchecked blocks",
-    ( "block_id", full_block->get_block_id() )( "block_num", full_block->get_block_num() ) );
+  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, block_ctrl.get_sync_reach() );
   if( !new_head )
     return new_head;
   block_ctrl.on_fork_db_insert();
@@ -539,8 +534,12 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
 
       const item_ptr failed_block = *ritr;
       // a block kept unchecked was relayed without being checked, so its failure is no failure of the pushed block,
-      // nor of whoever relayed that
-      const bool refuse_quietly = !is_pushed_block && _fork_db.is_unchecked_block( failed_block->get_block_id() );
+      // nor of whoever relayed that; but the peer that sent the pushed block as a sync block listed every block of the
+      // branch below it as part of its own chain
+      const bool listed_by_sync_peer = pushed_block_ctrl != nullptr && pushed_block_ctrl->is_sync_block() &&
+                                       !pushed_block_applied;
+      const bool refuse_quietly = !is_pushed_block && !listed_by_sync_peer &&
+                                  _fork_db.is_unchecked_block( failed_block->get_block_id() );
       // remove the failed block, and every block built on it (of new_branch or not), from the fork_db: they can't be
       // applied. Its parent was applied last
       _fork_db.discard_branch( failed_block->get_block_id(), _fork_db.fetch_block( failed_block->previous_id(), true ),
