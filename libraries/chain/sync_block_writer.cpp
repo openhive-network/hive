@@ -209,7 +209,7 @@ void sync_block_writer::log_refused_block( const full_block_type& full_block )
 }
 
 item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_type>& full_block,
-  const block_flow_control& block_ctrl, bool unchecked, bool of_other_witness, const block_id_type& state_head_block_id,
+  const block_flow_control& block_ctrl, bool unchecked, bool of_other_witness, bool held, const block_id_type& state_head_block_id,
   std::vector< item_ptr >* linked_blocks )
 {
   // blocks stored before it that don't link yet were not checked; those that link to it now are, as they link
@@ -248,6 +248,8 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
           return link_check_result::checked;
         case fork_block_check_result::verdict::unchecked:
           log_refused_fork_block( *item->full_block, check );
+          // not indexed yet
+          item->held = check.held_at_height;
           return link_check_result::unchecked;
         default:
           log_refused_fork_block( *item->full_block, check );
@@ -255,7 +257,7 @@ item_ptr sync_block_writer::store_in_fork_db( const std::shared_ptr<full_block_t
       }
     };
   }
-  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, link_check, of_other_witness );
+  const item_ptr new_head = _fork_db.push_block( full_block, unchecked, link_check, of_other_witness, held );
   if( linked_blocks != nullptr )
     promote_blocks( promoted, *linked_blocks );
   if( !new_head )
@@ -302,7 +304,7 @@ void sync_block_writer::promote_blocks( const std::vector< fork_block_check_resu
       {
         return place_promoted_fork_block( _db, item, block.of_other_witness,
           _fork_db.fetch_block_by_number_unlocked( item->get_block_num() ),
-          [&]( const item_ptr& stored ) { return _fork_db.is_backed_unlocked( stored->get_block_id() ); } );
+          [&]( const item_ptr& stored ) { return _fork_db.backing_unlocked( stored->get_block_id() ); } );
       }
       catch( const fc::exception& e )
       {
@@ -323,7 +325,9 @@ void sync_block_writer::refresh_fork_block_kinds( uint32_t common_block_num )
   {
     _fork_block_checker.refresh_kinds( _db, common_block_num,
       [&]( uint32_t height ) { return _fork_db.fetch_block_by_number( height ); },
-      [&]( const item_ptr& item, bool of_other_witness ) { _fork_db.set_of_other_witness( item->get_block_id(), of_other_witness ); } );
+      [&]( const item_ptr& item, bool of_other_witness ) { _fork_db.set_of_other_witness( item->get_block_id(), of_other_witness ); },
+      [&]( const item_ptr& item ) { return _fork_db.with_read_lock( [&]() { return _fork_db.backing_unlocked( item->get_block_id() ); } ); },
+      [&]( const item_ptr& item ) { _fork_db.hold( item->get_block_id() ); } );
   }
   catch( const fc::exception& e )
   {
@@ -381,7 +385,7 @@ bool sync_block_writer::push_block_without_state_change( const std::shared_ptr<f
   {
     // kept unchecked until it links
     check_merkle_root( *full_block, skip );
-    store_in_fork_db( full_block, block_ctrl, true, false, state_head_block_id, nullptr );
+    store_in_fork_db( full_block, block_ctrl, true, false, false, state_head_block_id, nullptr );
     block_ctrl.on_fork_unchecked();
     return true;
   }
@@ -404,7 +408,7 @@ bool sync_block_writer::push_block_without_state_change( const std::shared_ptr<f
   if( check.result == fork_block_check_result::verdict::unchecked )
   {
     log_refused_fork_block( *full_block, check );
-    store_in_fork_db( full_block, block_ctrl, true, false, state_head_block_id, nullptr );
+    store_in_fork_db( full_block, block_ctrl, true, false, check.held_at_height, state_head_block_id, nullptr );
     block_ctrl.on_fork_unchecked();
     return true;
   }
@@ -442,6 +446,8 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
   std::vector< fork_block_check_result::promoted_block > promoted;
   // what its check found of its witness, if it passed
   bool of_other_witness = false;
+  // whether its check held it at its height alone, if it did not pass
+  bool held = false;
   // a copy of a block stored already (of our chain, maybe) is not checked again, nor refused
   if( !on_head && !_fork_db.is_known_block( full_block->get_block_id() ) )
   {
@@ -455,6 +461,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
       {
         log_refused_fork_block( *full_block, check );
         unchecked = true;
+        held = check.held_at_height;
       }
       else if( check.result != fork_block_check_result::verdict::passed )
       {
@@ -485,7 +492,7 @@ bool sync_block_writer::push_block(const std::shared_ptr<full_block_type>& full_
 
   if (true) //if fork checking enabled
   {
-    const item_ptr new_head = store_in_fork_db( full_block, block_ctrl, unchecked, of_other_witness, state_head_block_id,
+    const item_ptr new_head = store_in_fork_db( full_block, block_ctrl, unchecked, of_other_witness, held, state_head_block_id,
                                                 &linked_blocks );
     if( !new_head )
     {
