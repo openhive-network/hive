@@ -124,19 +124,20 @@ namespace graphene { namespace net {
       record.last_seen_time = std::min(record.last_seen_time, fc::time_point_sec(fc::time_point::now()));
     }
 
-    /// @p record learned no later than @p now.  A record an older build wrote has no time learned: it counts as
-    /// learned at the earlier of its last_seen_time (a peer's word) and last_connection_attempt_time (our clock), each
-    /// taken only when it is not ahead of @p now, or at @p now with neither.  Called before clamp_last_seen_time()
+    /// @p record learned no later than @p now.  A record an older build wrote has no time learned, and one may hold a
+    /// time ahead: it counts as learned at the earlier of its last_seen_time (a peer's word) and
+    /// last_connection_attempt_time (our clock), each taken only when it is not ahead of @p now, or at the epoch with
+    /// neither, the oldest time, so it sorts after every record learned at a past time and is evicted first of the
+    /// unverified ones.  Called before clamp_last_seen_time()
     void clamp_last_learned_time(potential_peer_record& record, fc::time_point_sec now)
     {
-      if (record.last_learned_time == fc::time_point_sec())
-      {
-        record.last_learned_time = now;
-        for (const fc::time_point_sec time : { record.last_seen_time, record.last_connection_attempt_time })
-          if (time != fc::time_point_sec() && time <= now)
-            record.last_learned_time = std::min(record.last_learned_time, time);
-      }
-      record.last_learned_time = std::min(record.last_learned_time, now);
+      if (record.last_learned_time != fc::time_point_sec() && record.last_learned_time <= now)
+        return;
+      record.last_learned_time = fc::time_point_sec();
+      for (const fc::time_point_sec time : { record.last_seen_time, record.last_connection_attempt_time })
+        if (time != fc::time_point_sec() && time <= now &&
+            (record.last_learned_time == fc::time_point_sec() || time < record.last_learned_time))
+          record.last_learned_time = time;
     }
 
     /// @p record verified no later than @p now, and holding no time verified once it is not verified
@@ -286,6 +287,11 @@ namespace graphene { namespace net {
            fc::time_point_sec(fc::time_point::now()) < record.last_verified_time + GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC;
   }
 
+  void record_completed_hello(potential_peer_record& record)
+  {
+    record.last_verified_time = fc::time_point::now();
+  }
+
   void record_verified_connection(potential_peer_record& record)
   {
     record.last_verified_time = fc::time_point::now();
@@ -298,6 +304,12 @@ namespace graphene { namespace net {
       ++record.number_of_failed_dials_since_verified;
     if (record.number_of_failed_dials_since_verified >= GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS)
       record.last_verified_time = fc::time_point_sec();
+  }
+
+  bool is_due_for_verified_refresh(const potential_peer_record& record)
+  {
+    return !holds_verified_time(record) ||
+           fc::time_point_sec(fc::time_point::now()) >= record.last_verified_time + GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC;
   }
 
   fc::exception bounded_peer_error(const fc::exception& error)
@@ -602,11 +614,11 @@ namespace graphene { namespace net {
       auto iter = endpoint_idx.find(bounded_record.endpoint);
       if (iter != endpoint_idx.end())
       {
-        // a source group giving an endpoint again doesn't keep it the freshest
-        const bool given_by_its_source_group = iter->source && bounded_record.source &&
-                                               source_group_of(*iter->source) == source_group_of(*bounded_record.source);
+        // a source network giving an endpoint again, from any of its groups, doesn't keep it the freshest
+        const bool given_by_its_source_network = iter->source && bounded_record.source &&
+                                                 source_network_of(*iter->source) == source_network_of(*bounded_record.source);
         bounded_record.source = iter->source;
-        bounded_record.last_learned_time = bounded_record.last_seen_time > iter->last_seen_time && !given_by_its_source_group
+        bounded_record.last_learned_time = bounded_record.last_seen_time > iter->last_seen_time && !given_by_its_source_network
                                            ? now : iter->last_learned_time;
         endpoint_idx.modify(iter, [&bounded_record](potential_peer_record& record) { record = std::move(bounded_record); });
       }

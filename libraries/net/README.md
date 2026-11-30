@@ -424,12 +424,17 @@ before.
 `peer_database` holds at most `MAX_PEERDB_SIZE` records (1000), in memory as in `peers.json`; the bound holds as each
 record is stored (`update_entry()`). A record is verified while it holds a `last_verified_time`: a connection we dialed
 to its endpoint completed the hello exchange. A key exchange alone (`number_of_successful_connection_attempts` counts
-those) verifies nothing, nor does a completed handshake on a connection the peer opened. The time is set again when
-such a connection closes after working; after `PEERDB_VERIFIED_MAX_FAILED_DIALS` (10) failed dials in a row
-(`number_of_failed_dials_since_verified`: refused, rejected, or closed before the hello exchange completed) or
-`PEERDB_VERIFIED_LIFETIME_SEC` (14 days) without a success the record is unverified again. Each record keeps
+those) verifies nothing, nor does a completed handshake on a connection the peer opened. While such a connection is
+active the time is set again once it is `PEERDB_VERIFIED_REFRESH_INTERVAL_SEC` old (an hour, checked every
+`FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES`, 15), and at shutdown; when it closes without a failure it is set again,
+and the failed dials are cleared each of these times (a completed hello alone keeps them). After
+`PEERDB_VERIFIED_MAX_FAILED_DIALS` (10) failed dials in a row (`number_of_failed_dials_since_verified`: refused,
+rejected, closed before the hello exchange completed, or closed for a failure after it: invalid blocks, a fork we can't
+switch to, silence, an unexpected drop) or `PEERDB_VERIFIED_LIFETIME_SEC` (14 days) without a success the record is
+unverified again. An `already_connected` or `connected_to_self` rejection is no failed dial. Each record keeps
 `last_learned_time`, when this node last learned of the endpoint by its own clock (when it was first stored, or its
-`last_seen_time` advanced on an address message from a peer outside the group of its source), and its `source`, the
+`last_seen_time` advanced on an address message from a peer outside the network, IPv4 /16 or IPv6 /32, of its source),
+and its `source`, the
 address of the peer that gave it to us in an address message or connected to us from it, as first stored. A new
 endpoint past the bound takes the place of the unverified record learned least recently, then of the verified one
 verified least recently (the `last_seen_time` a peer gives orders nothing; it is never later than now, a time that lies
@@ -445,16 +450,19 @@ IPv6 /48, and at most `MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK` (200) in one netwo
 one past either takes the place of the group's (network's) record learned least recently that the guard doesn't keep,
 or is not stored. Records from a peer exempt from the per-host limit (`host_limit_exempt_subnets`, loopback by default)
 have its address as their source like any other: behind a proxy that rewrites source addresses (docker-proxy,
-rootless Docker) the addresses all inbound peers give share the proxy's group. Only the endpoints the operator
-configured (seeds, add-node) and those we came to know ourselves have no source and no share. The endpoint index is
+rootless Docker) the addresses all inbound peers give share the proxy's group, however the proxy is exempted (publishing
+the port without the proxy keeps the peers' own addresses). Only the endpoints the operator configured (seeds,
+add-node), the addresses a connection we dialed to one of them gives us, and those we came to know ourselves have no
+source and no share, so a node bootstrapping from one seed keeps all the seed gives it. The endpoint index is
 keyed with `p2p_endpoint_hash` (SipHash under the per-process key of `p2p_item_hash`); it is only searched, never
 walked.
 
 A `peers.json` with more records than the bound, as an older build may have written, is loaded down to it: the verified
 records first, then those we dialed (`last_connection_attempt_time`), then those learned most recently, each source
-group and network at most its share. A record with no `last_learned_time`, as 1.28.8 and 1.28.9-rc2 write it, counts as
-learned at the earlier of its `last_seen_time` and `last_connection_attempt_time` that does not lie ahead, or at the
-load with neither; it holds no `last_verified_time` and loads unverified. One larger than
+group and network at most its share. A record with no `last_learned_time`, as 1.28.8 and 1.28.9-rc2 write it, or one
+that lies ahead, counts as learned at the earlier of its `last_seen_time` and `last_connection_attempt_time` that does
+not lie ahead, or at the epoch with neither, so it loads after the records learned at a past time and is the first
+unverified one evicted; it holds no `last_verified_time` and loads unverified. One larger than
 `MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed.
 
 From an address message at most `MAX_ADDRESSES_PER_MESSAGE` addresses are taken (1000, a full peer database: released
@@ -695,6 +703,12 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME` | `30` | s | default peer_connection_retry_timeout | inherited/reasoned |
 | `GRAPHENE_NET_MAX_PEERDB_SIZE` | `1000` | records | peer database size, in memory and in peers.json, held as each record is stored; also bounds the node keys remembered per dialed address | inherited/reasoned |
 | `GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE` | `100` | records | unverified records from one source group (IPv4 /24, IPv6 /48) | reasoned |
+| `GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK` | `200` | records | unverified records from one source network (IPv4 /16, IPv6 /32) | reasoned: a fifth of the database |
+| `GRAPHENE_NET_IPV6_SOURCE_NETWORK_PREFIX_LENGTH` | `32` | bits | IPv6 prefix counted as one source network | reasoned: a provider's block |
+| `GRAPHENE_NET_PEERDB_RESERVED_UNVERIFIED_SLOTS` | `(MAX_PEERDB_SIZE / 4)` | records | places verified records don't take from unverified ones | reasoned: a quarter of the database |
+| `GRAPHENE_NET_PEERDB_VERIFIED_MAX_FAILED_DIALS` | `10` | dials | failed dials in a row (a close for a failure after the hello counting as one) after which a record is unverified | reasoned: longer than a restart |
+| `GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC` | `(14 * 24 * 60 * 60)` | seconds | how long a record stays verified without a success | reasoned: two weeks |
+| `GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC` | `(60 * 60)` | seconds | age of an active outbound connection's time verified at which it is set again, its failed dials cleared | reasoned: well below the lifetime |
 | `GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES` | `15` | min | address request interval | inherited/reasoned |
 | `GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES` | `5` | min | firewall check interval | inherited/reasoned |
 | `GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS` | `4` | dials | test dials for firewall checks at a time, one per peer asking | reasoned |
