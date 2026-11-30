@@ -1057,8 +1057,9 @@ BOOST_AUTO_TEST_CASE( different_chain_test )
 }
 
 /// A7: the node id a hello carries is not signed and names no node: a hello carrying the node's own node id with a key
-/// other than the node's is accepted. A hello carrying the node's key, whatever node id it names, is rejected as
-/// connected_to_self (a dial that reaches the node itself, see the next case, carries both)
+/// other than the node's is accepted. A hello carrying the node's key and a node id of its own comes from a node that
+/// shares the key and is refused (see node_sharing_the_key_refused_not_taken_for_self_test); only a dial that reaches
+/// the node itself, see the next case, carries both and ends in connected_to_self
 BOOST_AUTO_TEST_CASE( own_node_id_with_another_key_test )
 {
   const fc::ecc::private_key node_key = fc::ecc::private_key::generate();
@@ -1078,7 +1079,7 @@ BOOST_AUTO_TEST_CASE( own_node_id_with_another_key_test )
     own_key->hello().key = node_key;
     BOOST_REQUIRE( own_key->node_id() != node_id );
     own_key->connect( node_endpoint() );
-    require_rejected( *own_key, rejection_reason_code::connected_to_self );
+    require_rejected( *own_key, rejection_reason_code::unspecified );
 
     require_kept( *probe );
     require_kept( *mirror );
@@ -1099,6 +1100,70 @@ BOOST_AUTO_TEST_CASE( dial_reaching_self_erases_its_record_test )
     BOOST_CHECK_MESSAGE( wait_until( [&]() { return !record_of( p2p(), self ); }, fc::seconds( 30 ) ), "the node keeps the record" );
     fc::usleep( quiet_period );
     BOOST_CHECK( !record_of( p2p(), self ) );
+    BOOST_CHECK_EQUAL( number_of_connections(), 0u );
+  } );
+}
+
+namespace
+{
+  /// counts the warnings that a peer uses the node's key
+  class shared_node_key_warning_catcher : public fc::appender
+  {
+  public:
+    void log( const fc::log_message& m ) override
+    {
+      if( m.get_format().find( "uses this node's key" ) != std::string::npos )
+        ++_count;
+    }
+
+    uint32_t count() const { return _count; }
+
+  private:
+    std::atomic< uint32_t > _count = 0;
+  };
+}
+
+/// Nodes that share a key are two nodes: hellos with the node's key and node ids of their own, from two peers that dial
+/// the node, are refused with a rejection a dialer counts as a failure (not connected_to_self or already_connected),
+/// whose reason says each node needs its own key, and one warning is logged for both.  A peer the node dials that
+/// carries the node's key and its own node id, and answers the node's hello with connected_to_self, is refused as well,
+/// and the endpoint is not taken for the node's own: its record stays in the peer database
+BOOST_AUTO_TEST_CASE( node_sharing_the_key_refused_not_taken_for_self_test )
+{
+  const fc::ecc::private_key node_key = fc::ecc::private_key::generate();
+  start_node( R"("private_key":)" + fc::json::to_string( fc::variant( node_key ) ) );
+  run( [&]()
+  {
+    const auto catcher = fc::shared_ptr< shared_node_key_warning_catcher >( new shared_node_key_warning_catcher() );
+    fc::logger logger = fc::logger::get( "p2p" );
+    const fc::log_level level = logger.get_log_level();
+    if( !logger.is_enabled( fc::log_level::warn ) )
+      logger.set_log_level( fc::log_level::warn );
+    logger.add_appender( catcher );
+    BOOST_SCOPE_EXIT( &logger, &catcher, level ) { logger.remove_appender( catcher ); logger.set_log_level( level ); } BOOST_SCOPE_EXIT_END
+
+    for( int i = 0; i < 2; ++i )
+    {
+      auto sharing = make_peer( "node " + std::to_string( i ) + " sharing the node's key" );
+      sharing->hello().key = node_key;
+      sharing->connect( node_endpoint() );
+      require_rejected( *sharing, rejection_reason_code::unspecified );
+      BOOST_CHECK( sharing->rejection()->reason_string.find( "each node needs a key of its own" ) != std::string::npos );
+    }
+
+    auto dialed = make_peer( "dialed node sharing the node's key" );
+    dialed->hello().key = node_key;
+    reject_hello_of_node( *dialed, rejection_reason_code::connected_to_self );
+    const fc::ip::endpoint endpoint = dialed->listen();
+    p2p().add_node( endpoint );
+    BOOST_REQUIRE( record_of( p2p(), endpoint ) );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return dialed->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( dialed->wait_closed( reply_timeout ) );
+    BOOST_REQUIRE_MESSAGE( dialed->rejection(), "the node did not reject the hello" );
+    BOOST_CHECK_EQUAL( static_cast< int >( dialed->rejection()->reason_code.value ), static_cast< int >( rejection_reason_code::unspecified ) );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_MESSAGE( record_of( p2p(), endpoint ), "the node took the endpoint for its own" );
+    BOOST_CHECK_EQUAL( catcher->count(), 1u );
     BOOST_CHECK_EQUAL( number_of_connections(), 0u );
   } );
 }
@@ -4347,6 +4412,100 @@ BOOST_AUTO_TEST_CASE( fast_confirms_of_one_sender_served_in_order_past_the_lane_
     BOOST_CHECK_LT( order.position( overflowed ), order.position( queued_later ) );
     for( size_t i = 1; i < lane_count; ++i )
       BOOST_CHECK_LT( order.position( "x" + std::to_string( i - 1 ) ), order.position( "x" + std::to_string( i ) ) );
+  } );
+}
+
+namespace
+{
+  /// records @p label in a write_order when the chain ignores a fast-confirm of @p witness, who is not on the schedule
+  class ignored_fast_confirm_recorder : public fc::appender
+  {
+  public:
+    ignored_fast_confirm_recorder( const std::string& witness, const std::string& label, write_order& order )
+      : _witness( witness ), _label( label ), _order( order ) {}
+
+    void log( const fc::log_message& m ) override
+    {
+      if( m.get_format().find( "who is not on the schedule" ) == std::string::npos )
+        return;
+      const fc::variant_object data = m.get_data();
+      const auto witness = data.find( "witness" );
+      if( witness != data.end() && witness->value().as_string() == _witness )
+        _order.record( _label );
+    }
+
+  private:
+    const std::string _witness;
+    const std::string _label;
+    write_order& _order;
+  };
+}
+
+/// A peer's fast-confirms count against its room in the chain's fast-confirm lane by the key its hello proved, not by
+/// the node id it names.  With the writer held inside a block: a transfer is queued, then a peer with a key of its own
+/// that names another peer's node id delivers as many fast-confirms as the lane holds for one sender, then the other
+/// peer delivers one.  The other peer's is served before the transfer, from the lane.  The fast-confirms are of
+/// witnesses off the schedule, which the chain ignores (and logs) before checking a signature
+BOOST_AUTO_TEST_CASE( fast_confirms_counted_by_the_key_of_their_sender_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto honest = make_peer( "peer" );
+    connect_in_sync( *honest );
+    auto namesake = make_peer( "peer with a key of its own naming the other's node id" );
+    namesake->hello().node_id = honest->node_id();
+    connect_in_sync( *namesake );
+
+    // as many as the lane holds for one sender (two blocks' worth from every witness)
+    const size_t lane_count = 2 * HIVE_MAX_WITNESSES;
+    witness_block_approve_operation approve;
+    approve.block_id = head_block_id();
+    approve.witness = "alice";
+    std::vector< full_transaction_ptr > namesake_approvals;
+    for( size_t i = 0; i < lane_count; ++i )
+      namesake_approvals.push_back( build_transaction( approve, get_default_expiration() - i ) );
+    approve.witness = "bob";
+    const full_transaction_ptr honest_approval = build_transaction( approve, get_default_expiration() );
+    const item_hash_t honest_hash = honest_approval->get_legacy_transaction_message_hash();
+    const std::vector< full_transaction_ptr > transfers_queued = transfers( "queued before the fast-confirms", 1 );
+
+    write_order order;
+    const auto recorder = fc::shared_ptr< ignored_fast_confirm_recorder >( new ignored_fast_confirm_recorder( "bob", "honest", order ) );
+    fc::logger logger = fc::logger::get();
+    const fc::log_level level = logger.get_log_level();
+    if( !logger.is_enabled( fc::log_level::info ) )
+      logger.set_log_level( fc::log_level::info );
+    logger.add_appender( recorder );
+    BOOST_SCOPE_EXIT( &logger, &recorder, level ) { logger.remove_appender( recorder ); logger.set_log_level( level ); } BOOST_SCOPE_EXIT_END
+
+    const uint32_t stall_at = get_block_num() + 1;
+    {
+      chain_stall stall( *db, get_chain_plugin(), stall_at );
+      BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return stall.holding(); }, reply_timeout ), "the chain did not stall" );
+      get_chain_plugin().queue_transaction( std::make_shared< recorded_transaction >( transfers_queued[ 0 ], "", "t0", order ) );
+      namesake->provide( namesake_approvals );
+      namesake->advertise( hashes_of( namesake_approvals ) );
+      BOOST_REQUIRE( wait_until( [&]()
+      {
+        return std::all_of( namesake_approvals.begin(), namesake_approvals.end(),
+                            [&]( const full_transaction_ptr& approval ) { return namesake->was_requested( approval->get_legacy_transaction_message_hash() ); } );
+      }, reply_timeout ) );
+      // the replies are submitted as the node reads them, before the other peer's below
+      fc::usleep( fc::milliseconds( 500 ) );
+      honest->provide( { honest_approval } );
+      honest->advertise( { honest_hash } );
+      BOOST_REQUIRE( wait_until( [&]() { return honest->was_requested( honest_hash ); }, reply_timeout ) );
+      fc::usleep( fc::milliseconds( 500 ) );
+      BOOST_REQUIRE( stall.holding() );
+      BOOST_REQUIRE_EQUAL( order.size(), 0u );
+    }
+    BOOST_REQUIRE( wait_until( [&]() { return order.size() == 2; }, reply_timeout ) );
+    BOOST_CHECK_LT( order.position( "honest" ), order.position( "t0" ) );
+    require_kept( *honest );
   } );
 }
 

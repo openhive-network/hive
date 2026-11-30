@@ -384,12 +384,22 @@ the breaker; the sync restart only asks the peers we keep; peer expansion, on by
 dialed delivers blocks while none we had does. Silent-peer replacement and peer expansion split on the same 60 s head age
 (`HEAD_BEHIND_SEC`), so at most one of them starts at a time.
 
-A node is known by its key (`private_key` in node_config.json), which the hello's signature proves. A hello with our
-own key is rejected as `connected_to_self`, and one with the key of a node we hold a connection to, active or
-handshaking, as `already_connected` (of two connections between the same nodes, the node ids order which end
-rejects, `rejects_duplicate_hello()`). The node id a hello carries in its user_data is drawn at each start and is not
-signed: it names the node in logs and API data, and no connection is refused for it, except a hello naming the zero
-id. Nodes that share a key (a copied node_config.json) are taken for one node, so each node needs a key of its own.
+A node is known by its key (`private_key` in node_config.json or `p2p-parameters`), which the hello's signature
+proves, so each node needs a key of its own. A hello with our own key and our own node id comes from ourselves and is
+rejected as `connected_to_self`; the dialer then remembers the endpoint it dialed as its own and drops it from its
+peer database, but only if the hello it received on that connection also carried its key and node id. A hello with
+our key and another node id comes from another node that shares our key (a copied data directory, or the same
+`private_key` given to both): it is refused with a rejection any dialer counts as a failed attempt, its endpoint is
+not taken for ours, and a warning that each node needs its own key is logged at most once every
+`GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC` (600 s). A node whose node_config.json holds no key generates one at start. A
+hello with the key of a node we hold a connection to, active or handshaking, is rejected as `already_connected` (of
+two connections between the same nodes, the node ids order which end rejects, `rejects_duplicate_hello()`). The node
+id a hello carries in its user_data is drawn at each start and is not signed: it names the node in logs and API data,
+and no connection is refused for it, except a hello naming the zero id. The allowed-peers list, a debugging aid set
+through `network_node_api.set_allowed_peers` and empty unless set, still matches node ids: while it is not empty, a
+hello whose node id it does not list is rejected as `blocked`, and one it lists passes whatever its key. A peer's
+fast-confirms are counted against its share of the chain's fast-confirm lane by its key, not by the node id its hello
+names.
 
 The connect loop doesn't dial an address whose node is connected: the node key that answers our hello at each address
 we dial is remembered (for as many addresses as the peer database holds), and while that node is connected, active or
@@ -700,6 +710,7 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT` | `25` | % of maximum | accepted inbound connections one network group may hold for an inbound hello, more when too few groups exist | reasoned: 50 of the default 200 |
 | `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC` | `60` | s | wait before redialing a peer whose address pair is still in use | reasoned: Linux TIME_WAIT |
 | `GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
+| `GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_HOST_LIMIT_RELAXED_LOG_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_DEFAULT_HOST_LIMIT_RELAX_DELAY_SEC` | `60` | s | default host_limit_relax_delay | unvalidated |
 | `GRAPHENE_NET_MAX_RELAXED_CANDIDATES_PER_PASS` | `64` | candidates | bounds a relaxed connect pass | reasoned |
