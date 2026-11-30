@@ -189,6 +189,43 @@ namespace graphene { namespace net {
              transaction.operations.front().which() == hive::protocol::operation::tag<hive::protocol::witness_block_approve_operation>::value;
     }
 
+    /// The sources of a block, ranked as choose_block_source() ranks them: of the candidates added, which ones it
+    /// would ask (the first of them, in the order they come)
+    class block_source_ranking
+    {
+    public:
+      void add(const block_source_candidate& candidate)
+      {
+        _preferred_source_exists |= !candidate.deprioritized;
+        if (!candidate.can_take_request)
+          return;
+        std::optional<key>& best = _best[candidate.deprioritized];
+        if (!best || key_of(candidate) > *best)
+          best = key_of(candidate);
+      }
+
+      /// whether @p candidate, one of those added, ranks first: no candidate added is to be asked before it
+      bool chooses(const block_source_candidate& candidate) const
+      {
+        const size_t group = _preferred_source_exists ? 0 : 1;
+        return candidate.can_take_request && candidate.deprioritized == (group == 1) && _best[group] &&
+               key_of(candidate) == *_best[group];
+      }
+
+    private:
+      /// proven, then by speed (measured and not slow, unmeasured, slow), then idle, then the lowest delivery time
+      typedef std::tuple<bool, int, bool, int64_t> key;
+      static key key_of(const block_source_candidate& candidate)
+      {
+        const int speed = candidate.slow ? 0 : candidate.delivery_time ? 2 : 1;
+        return key(candidate.delivered, speed, candidate.idle, candidate.delivery_time ? -candidate.delivery_time->count() : 0);
+      }
+
+      bool _preferred_source_exists = false;
+      /// [0] among the peers not deprioritized, [1] among the deprioritized ones
+      std::optional<key> _best[2];
+    };
+
     // node_config.json as this build writes it holds this key, its node key and the fields the operator set; without the
     // key it was written by a build that saved its whole configuration
     const char* const operator_set_values_only_key = "operator_set_values_only";
@@ -757,12 +794,23 @@ namespace graphene { namespace net {
         /// where the transactions taken newest first (fetch_candidate_order::newest_first) begin in item_ids, if any
         std::optional<size_t> newest_first_from;
       };
+      /// a connection's standing as a block source in a pass of fetch_items_loop()
+      struct block_source_rating
+      {
+        std::optional<fc::microseconds> delivery_time; ///< block_delivery_average::average(), decayed
+        bool slow = false;
+      };
       /// the peers listed in a pass of fetch_items_loop()
       struct fetch_pass
       {
         std::vector<peer_and_items_to_fetch> peers;
         /// each listed peer, and whether it ranks as an idle block source (see judge_fetch_candidate())
         std::unordered_map<const peer_connection*, bool> idle_block_sources;
+        /// each connection's delivery average and whether it is a slow source, as of the pass's start
+        std::unordered_map<const peer_connection*, block_source_rating> block_sources;
+        /// the sources of each block judged in the pass, ranked when the block is first judged: neither the
+        /// advertisements nor the peers that can take it change within a pass
+        std::unordered_map<item_id, block_source_ranking, p2p_item_hash> ranked_blocks;
         /// how many more transactions the pass may request below maximum_transactions_in_flight (the maximum for no cap)
         size_t in_flight_room = std::numeric_limits<size_t>::max();
       };
@@ -775,11 +823,13 @@ namespace graphene { namespace net {
       fc::time_point oldest_item_timestamp_to_fetch() const;
       /// drops the items to fetch we heard about too long ago, returning how many
       size_t remove_expired_items_to_fetch();
-      /// @p pass_peers: the peers listed in the fetch pass, each with whether it had nothing outstanding when the pass began;
-      /// lowers @p next_check to when a block kept waiting for a proven source is judged again
-      fetch_candidate_verdict judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item,
-                                                    const std::unordered_map<const peer_connection*, bool>& pass_peers,
+      /// lowers @p next_check to when a block kept waiting for a better source is judged again
+      fetch_candidate_verdict judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item, fetch_pass& pass,
                                                     fc::time_point& next_check);
+      /// the median of the delivery averages of the connected proven peers, which the averages decay towards
+      std::optional<fc::microseconds> neutral_block_delivery_time() const;
+      /// each connection's delivery average at @p now and whether it is a slow source (is_slow_block_source())
+      std::unordered_map<const peer_connection*, block_source_rating> rate_block_sources(fc::time_point now) const;
       /// whether @p peer would be asked for transaction @p item: the transaction verdict of judge_fetch_candidate(),
       /// without taking the item
       bool is_transaction_candidate_wanted(const peer_connection* peer, const item_id& item) const;
@@ -1033,7 +1083,8 @@ namespace graphene { namespace net {
       void trigger_process_backlog_of_sync_blocks();
       void process_block_during_sync(peer_connection* originating_peer, const std::shared_ptr<full_block_type>& full_block);
       /// @p late: the peer's copy completed after its request's deadline, and another peer advertised the block too; it
-      /// counts only if another copy came first (see record_late_block_copy()).  @p delivery_time: how long after the
+      /// deprioritizes the peer only if another copy came first (see record_late_block_copy()), and a first copy that is
+      /// late restores no priority.  @p delivery_time: how long after the
       /// request was written the copy completed, when another peer advertised the block too
       void process_block_during_normal_operation(peer_connection* originating_peer, const std::shared_ptr<full_block_type>& full_block,
                                                  bool late, std::optional<fc::microseconds> delivery_time);
@@ -1902,8 +1953,7 @@ namespace graphene { namespace net {
     }
 
     // expired items are removed from _items_to_fetch before the candidates are judged, so they are dropped here
-    fetch_candidate_verdict node_impl::judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item,
-                                                             const std::unordered_map<const peer_connection*, bool>& pass_peers,
+    fetch_candidate_verdict node_impl::judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item, fetch_pass& pass,
                                                              fc::time_point& next_check)
     {
       auto& items_by_id = _items_to_fetch.get<item_id_index>();
@@ -1912,48 +1962,46 @@ namespace graphene { namespace net {
         return fetch_candidate_verdict::drop; // we got it, requested it from another peer, or it expired
       if (!peer_advertised_item(peer.get(), item))
         return fetch_candidate_verdict::drop; // the peer said it doesn't have it, sent us a bad copy, or advertised it too long ago
-      const auto listed = pass_peers.find(peer.get());
-      const bool idle = listed != pass_peers.end() && listed->second;
       if (item.item_type == graphene::net::block_message_type)
       {
         // a peer kept despite sending us a block whose body didn't match its header, or that kept us waiting
         // for a block or said it didn't have one it advertised, is asked only if no other peer advertised the
         // block, so it doesn't delay the genuine one.  A peer that never delivered us a block is asked only if no
-        // peer that did can be: it may advertise blocks only to be asked for them.  A peer with transactions
-        // outstanding would send the block only after their replies, so it is asked only if no idle peer (idle
-        // when the pass began, and advertising transactions to us, see peer_connection::idle_block_source()) as
-        // proven as it can be.  Of those ranked the same, the one that delivers blocks fastest is asked
-        // (block_delivery_time).  Other peers ask for it from their own candidates when
-        // they can take a request: one listed in this pass that has it among them takes it in its turn, the
-        // others only count as sources
-        const fc::time_point now = fc::time_point::now();
-        std::vector<block_source_candidate> candidates{{peer->is_block_fetching_deprioritized(), true, idle, peer->delivered_block,
-                                                        peer->block_delivery_time.average(now)}};
-        for (const peer_connection_ptr& other_peer : _active_connections)
-          if (other_peer != peer && peer_advertised_item(other_peer.get(), item))
-          {
-            const auto other_listed = pass_peers.find(other_peer.get());
-            const bool taker = other_listed != pass_peers.end() && other_peer->fetch_candidates.has_block(item);
-            candidates.push_back({other_peer->is_block_fetching_deprioritized(), taker, taker && other_listed->second,
-                                  other_peer->delivered_block, other_peer->block_delivery_time.average(now)});
-          }
-        if (choose_block_source(candidates) != std::optional<size_t>(0))
-          return fetch_candidate_verdict::keep; // in case the other sources disconnect without delivering it
-        // a block nobody was asked for yet goes to a peer that never delivered one, one deprioritized, or a slow
-        // source while a peer that is none of these is connected, only once a proven peer had
-        // GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS to advertise it too: the first advertiser of a block is the one
-        // asked unless another can be preferred to it.  When every peer is slow (our own link is), none waits for that
-        const auto faster_source_connected = [&]() {
-          return std::any_of(_active_connections.begin(), _active_connections.end(), [&](const peer_connection_ptr& other_peer) {
-            return other_peer != peer && other_peer->delivered_block && !other_peer->is_block_fetching_deprioritized() &&
-                   !other_peer->block_delivery_time.slow(now);
-          });
+        // peer that did can be: it may advertise blocks only to be asked for them.  Then the one that delivers
+        // blocks fastest (block_delivery_time) is asked, an unmeasured one after a measured one that is not slow; and
+        // of those alike, an idle one (idle when the pass began, and advertising transactions to us, see
+        // peer_connection::idle_block_source()) before one with transactions outstanding, which would send the block
+        // only after their replies.  Other peers ask for it from their own candidates when they can take a request:
+        // one listed in this pass that has it among them takes it in its turn, the others only count as sources
+        const auto candidate = [&](const peer_connection* source, bool taker) {
+          const auto listed = pass.idle_block_sources.find(source);
+          const auto rated = pass.block_sources.find(source);
+          const block_source_rating rating = rated != pass.block_sources.end() ? rated->second : block_source_rating();
+          return block_source_candidate{source->is_block_fetching_deprioritized(), taker,
+                                        taker && listed != pass.idle_block_sources.end() && listed->second,
+                                        source->delivered_block, rating.delivery_time, rating.slow};
         };
-        if ((peer->is_block_fetching_deprioritized() || !peer->delivered_block ||
-             (peer->block_delivery_time.slow(now) && faster_source_connected())) &&
-            !is_block_requested_from_another_peer(peer.get(), item))
+        const block_source_candidate own = candidate(peer.get(), true);
+        const auto [ranked, first_judged] = pass.ranked_blocks.try_emplace(item);
+        if (first_judged)
+          for (const peer_connection_ptr& source : _active_connections)
+            if (source == peer)
+              ranked->second.add(own);
+            else if (peer_advertised_item(source.get(), item))
+              ranked->second.add(candidate(source.get(), pass.idle_block_sources.count(source.get()) != 0 &&
+                                                         source->fetch_candidates.has_block(item)));
+        if (!ranked->second.chooses(own))
+          return fetch_candidate_verdict::keep; // in case the other sources disconnect without delivering it
+        // a block nobody was asked for yet goes to a peer that never delivered one, or one deprioritized, only once a
+        // proven peer had GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS to advertise it too, and to a slow source (one is
+        // slow only next to a proven peer that is not) only once that one had GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS:
+        // the first advertiser of a block is the one asked unless another can be preferred to it
+        const fc::microseconds wait = own.deprioritized || !own.delivered ? fc::milliseconds(GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS)
+                                    : own.slow                            ? fc::milliseconds(GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS)
+                                                                          : fc::microseconds();
+        if (wait > fc::microseconds() && !is_block_requested_from_another_peer(peer.get(), item))
         {
-          const fc::time_point wait_ends = iter->queued + fc::milliseconds(GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS);
+          const fc::time_point wait_ends = iter->queued + wait;
           if (fc::time_point::now() < wait_ends)
           {
             next_check = std::min(next_check, wait_ends);
@@ -1963,6 +2011,35 @@ namespace graphene { namespace net {
       }
       items_by_id.erase(iter);
       return fetch_candidate_verdict::take;
+    }
+
+    std::optional<fc::microseconds> node_impl::neutral_block_delivery_time() const
+    {
+      std::vector<fc::microseconds> averages;
+      for (const peer_connection_ptr& peer : _active_connections)
+        if (peer->delivered_block)
+          if (const std::optional<fc::microseconds> recorded = peer->block_delivery_time.recorded())
+            averages.push_back(*recorded);
+      return median_block_delivery_time(std::move(averages));
+    }
+
+    // the fastest connected proven peer that is not deprioritized sets the measure a slow source is judged by
+    std::unordered_map<const peer_connection*, node_impl::block_source_rating> node_impl::rate_block_sources(fc::time_point now) const
+    {
+      const std::optional<fc::microseconds> neutral = neutral_block_delivery_time();
+      std::unordered_map<const peer_connection*, block_source_rating> ratings;
+      std::optional<fc::microseconds> fastest;
+      for (const peer_connection_ptr& peer : _active_connections)
+      {
+        const std::optional<fc::microseconds> average = peer->block_delivery_time.average(now, neutral);
+        ratings[peer.get()].delivery_time = average;
+        if (average && peer->delivered_block && !peer->is_block_fetching_deprioritized() && (!fastest || *average < *fastest))
+          fastest = average;
+      }
+      if (fastest)
+        for (auto& [peer, rating] : ratings)
+          rating.slow = rating.delivery_time && is_slow_block_source(*rating.delivery_time, *fastest);
+      return ratings;
     }
 
     // A pass of the fetch items loop:
@@ -2061,6 +2138,8 @@ namespace graphene { namespace net {
         if (max_transactions == 0 && !peer->fetch_candidates.has_blocks())
           continue;
         peer->fetch_candidates.begin_pass();
+        if (pass.block_sources.empty() && peer->fetch_candidates.has_blocks())
+          pass.block_sources = rate_block_sources(pass_start);
         pass.idle_block_sources.emplace(peer.get(), peer->idle_block_source(pass_start));
         pass.peers.push_back({peer, max_transactions > 0, max_transactions,
                               peer->received_transaction_size.max_transactions_per_request()});
@@ -2114,7 +2193,7 @@ namespace graphene { namespace net {
         const std::optional<item_id> item_id_to_fetch =
           peer->fetch_candidates.take_next(include_transactions, order,
                                            [&](const item_id& candidate) {
-                                             return judge_fetch_candidate(peer, candidate, pass.idle_block_sources, next_peer_unblocked_time);
+                                             return judge_fetch_candidate(peer, candidate, pass, next_peer_unblocked_time);
                                            },
                                            _statistics.fetch.candidates_examined);
         if (!item_id_to_fetch)
@@ -7264,11 +7343,12 @@ namespace graphene { namespace net {
             record_requested_delivery(originating_peer);
             record_item_shown_available(item_id(block_message_type, block_id), originating_peer->node_public_key);
             record_item_shown_available(item_id(block_message_type, legacy_block_message_hash), originating_peer->node_public_key);
-            // the first copy to arrive came from no slower a source than the others asked, however late it is: it
-            // restores the peer's priority, and its time only enters the peer's average
+            // the first copy to arrive is no strike however late it is, but one past its deadline restores nothing:
+            // the peer was deprioritized when the block was asked of another advertiser for it, and stays so
             if (delivery_time)
-              originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now());
-            originating_peer->restore_block_fetching_priority();
+              originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now(), neutral_block_delivery_time());
+            if (!late)
+              originating_peer->restore_block_fetching_priority();
           }
           ilog("Successfully pushed block ${block_num} (id:${block_id})", (block_num)(block_id));
           // a block only stored on a shorter fork was not validated, so it isn't recorded as accepted
@@ -7297,7 +7377,7 @@ namespace graphene { namespace net {
           dlog("Already received and accepted this block (presumably through sync mechanism), treating it as accepted");
           // a copy we have already gives us nothing, so it clears no strikes; it still says how fast the peer delivers
           if (delivery_time)
-            originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now());
+            originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now(), neutral_block_delivery_time());
           if (late)
             record_late_block_copy(originating_peer, item_id(block_message_type, block_id));
           if (!block_has_been_accepted) //if we haven't finished processing this block yet, don't talk to peers about it
@@ -9737,6 +9817,7 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       std::vector<peer_status> statuses;
+      const std::optional<fc::microseconds> neutral_delivery_time = neutral_block_delivery_time();
       for (const peer_connection_ptr& peer : _active_connections)
       {
         ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
@@ -9805,7 +9886,8 @@ namespace graphene { namespace net {
         peer_details["last_item_exchange_time"] = peer->last_item_exchange_time;
         peer_details["withholding_strikes"] = peer->unavailable_item_strikes.count(fc::time_point::now());
         peer_details["block_fetching_deprioritized"] = peer->is_block_fetching_deprioritized();
-        peer_details["block_delivery_ms"] = peer->block_delivery_time.average(fc::time_point::now()).count() / 1000;
+        if (const std::optional<fc::microseconds> delivery_time = peer->block_delivery_time.average(fc::time_point::now(), neutral_delivery_time))
+          peer_details["block_delivery_ms"] = delivery_time->count() / 1000;
         peer_details["transaction_replies_backlogged"] = peer->transaction_replies_backlogged;
         peer_details["transaction_replies_refused"] = peer->transaction_replies_refused;
         peer_details["transaction_fetching_demoted"] = peer->transaction_fetching_inhibited_until > fc::time_point::now();
@@ -11383,25 +11465,14 @@ namespace graphene { namespace net {
 
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates)
   {
-    // [0] among the peers not deprioritized, [1] among the deprioritized ones
-    std::optional<size_t> best_available[2];
-    int best_rank[2] = {-1, -1};
-    bool preferred_source_exists = false;
-    for (size_t i = 0; i < candidates.size(); ++i)
-    {
-      const size_t group = candidates[i].deprioritized;
-      preferred_source_exists |= !candidates[i].deprioritized;
-      const bool slow = candidates[i].delivery_time > fc::milliseconds(GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS);
-      const int rank = 4 * candidates[i].delivered + 2 * candidates[i].idle + !slow;
-      if (candidates[i].can_take_request &&
-          (rank > best_rank[group] ||
-           (rank == best_rank[group] && candidates[i].delivery_time < candidates[*best_available[group]].delivery_time)))
-      {
-        best_available[group] = i;
-        best_rank[group] = rank;
-      }
-    }
-    return best_available[preferred_source_exists ? 0 : 1];
+    detail::block_source_ranking ranking;
+    for (const block_source_candidate& candidate : candidates)
+      ranking.add(candidate);
+    const auto chosen = std::find_if(candidates.begin(), candidates.end(),
+                                     [&](const block_source_candidate& candidate) { return ranking.chooses(candidate); });
+    if (chosen == candidates.end())
+      return std::nullopt;
+    return size_t(chosen - candidates.begin());
   }
 
   fc::microseconds block_request_deadline(uint32_t earlier_requests, fc::microseconds request_timeout)
@@ -11412,26 +11483,48 @@ namespace graphene { namespace net {
                     request_timeout);
   }
 
-  void block_delivery_average::record(fc::microseconds delivery_time, fc::time_point now)
+  void block_delivery_average::record(fc::microseconds delivery_time, fc::time_point now, std::optional<fc::microseconds> neutral)
   {
-    const fc::microseconds decayed = average(now);
-    _average = _updated == fc::time_point()
-               ? delivery_time
-               : decayed + fc::microseconds((delivery_time - decayed).count() / GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT);
+    const std::optional<fc::microseconds> decayed = average(now, neutral);
+    _average = decayed ? *decayed + fc::microseconds((delivery_time - *decayed).count() / GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT)
+                       : delivery_time;
     _updated = now;
   }
 
-  fc::microseconds block_delivery_average::average(fc::time_point now) const
+  std::optional<fc::microseconds> block_delivery_average::average(fc::time_point now, std::optional<fc::microseconds> neutral) const
   {
-    if (_updated == fc::time_point() || now <= _updated)
+    if (_updated == fc::time_point())
+      return std::nullopt;
+    if (!neutral || now <= _updated)
       return _average;
     const double half_lives = double((now - _updated).count()) / double(fc::seconds(GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC).count());
-    return fc::microseconds(int64_t(double(_average.count()) * std::exp2(-half_lives)));
+    return *neutral + fc::microseconds(int64_t(double((_average - *neutral).count()) * std::exp2(-half_lives)));
   }
 
-  bool block_delivery_average::slow(fc::time_point now) const
+  std::optional<fc::microseconds> block_delivery_average::recorded() const
   {
-    return average(now) > fc::milliseconds(GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS);
+    if (_updated == fc::time_point())
+      return std::nullopt;
+    return _average;
+  }
+
+  std::optional<fc::microseconds> median_block_delivery_time(std::vector<fc::microseconds> averages)
+  {
+    if (averages.empty())
+      return std::nullopt;
+    const size_t middle = averages.size() / 2;
+    std::nth_element(averages.begin(), averages.begin() + middle, averages.end());
+    if (averages.size() % 2 != 0)
+      return averages[middle];
+    const fc::microseconds upper = averages[middle];
+    const fc::microseconds lower = *std::max_element(averages.begin(), averages.begin() + middle);
+    return fc::microseconds((lower.count() + upper.count()) / 2);
+  }
+
+  bool is_slow_block_source(fc::microseconds delivery_time, fc::microseconds fastest)
+  {
+    return delivery_time > fc::microseconds(fastest.count() * GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR) +
+                           fc::milliseconds(GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS);
   }
 
   bool accepts_inbound_hello_over_host_limit(const fc::ip::address& address, const std::vector<fc::ip::address>& accepted_addresses,

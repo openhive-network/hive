@@ -728,24 +728,35 @@ namespace graphene { namespace net {
   /**
    * A running average of how long a peer took to deliver the blocks we asked it for during normal operation, from when
    * the request was written to when the copy completed.  Each copy counts one part in
-   * GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT, the first one all of it, and the average halves for every
-   * GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a new copy, so a slow peer is a slow source only for a while.
-   * All calls in time order
+   * GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT, the first one all of it.  For every
+   * GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a new copy it moves halfway towards a neutral value the caller
+   * gives (the median of the connected proven peers' averages, see median_block_delivery_time()), so a peer measured
+   * once is taken for a typical one in time, not for a fast one.  All calls in time order
    */
   class block_delivery_average
   {
   public:
-    /// a copy completed @p delivery_time after its request, at @p now
-    void record(fc::microseconds delivery_time, fc::time_point now);
-    /// the average at @p now; zero while no copy was recorded
-    fc::microseconds average(fc::time_point now) const;
-    /// whether the average at @p now is above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS
-    bool slow(fc::time_point now) const;
+    /// a copy completed @p delivery_time after its request, at @p now; it counts against the average at @p now
+    void record(fc::microseconds delivery_time, fc::time_point now, std::optional<fc::microseconds> neutral);
+    /// the average at @p now, decayed towards @p neutral (not at all without one); none while no copy was recorded
+    std::optional<fc::microseconds> average(fc::time_point now, std::optional<fc::microseconds> neutral) const;
+    /// the average as of the last copy, none while no copy was recorded
+    std::optional<fc::microseconds> recorded() const;
 
   private:
     fc::microseconds _average;
     fc::time_point _updated;
   };
+
+  /// The median of @p averages (the mean of the middle two for an even count), none for none
+  std::optional<fc::microseconds> median_block_delivery_time(std::vector<fc::microseconds> averages);
+
+  /**
+   * Whether a peer whose block delivery average is @p delivery_time is a slow block source next to the fastest connected
+   * proven peer that is not deprioritized, whose average is @p fastest: more than GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR
+   * times it plus GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS
+   */
+  bool is_slow_block_source(fc::microseconds delivery_time, fc::microseconds fastest);
 
   /**
    * The item_not_available answers peers gave for items they advertised, waiting to be judged: one is a strike only
@@ -1506,8 +1517,9 @@ namespace graphene { namespace net {
     bool can_take_request = false; ///< we may send the peer another request now
     bool idle = false;             ///< peer_connection::idle_block_source()
     bool delivered = false;        ///< peer_connection::delivered_block
-    /// the peer's running average block delivery time (peer_connection::block_delivery_time), zero while unmeasured
-    fc::microseconds delivery_time;
+    /// the peer's running average block delivery time (peer_connection::block_delivery_time), none while unmeasured
+    std::optional<fc::microseconds> delivery_time;
+    bool slow = false;             ///< is_slow_block_source() for delivery_time
   };
 
   /**
@@ -1517,11 +1529,11 @@ namespace graphene { namespace net {
    * block waits for it.  Among the others that can take a request, a peer that delivered us a block before is asked
    * first: one that never did may advertise blocks only to be asked for them and withhold them.  Then an idle one is
    * asked before a busy one, whose replies to our transaction requests the peer would send ahead of the block; a peer
-   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  Of those
-   * ranked the same, one that is not a slow source (a delivery_time above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS)
-   * is asked first, then the one with the lowest delivery_time; the first one ranked so wins.  When every candidate is
-   * deprioritized, they are ranked the same way among themselves.  The returned index is always that of a candidate
-   * that can take a request.
+   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  Speed ranks
+   * before idleness: of the peers alike in having delivered a block, a measured one that is not slow is asked first,
+   * then an unmeasured one, then a slow one; of those alike in that, an idle one first, then the one with the lowest
+   * delivery_time; the first one ranked so wins.  When every candidate is deprioritized, they are ranked the same way
+   * among themselves.  The returned index is always that of a candidate that can take a request.
    */
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates);
 

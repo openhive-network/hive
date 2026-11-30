@@ -496,13 +496,13 @@ struct chain_plugin_impl::write_request_visitor
       ++count_tx_pushed;
       const bool relay = cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() );
       tx_ctrl->set_relay( relay );
-      // a fast-confirm is relayed exactly when it was recorded.  One submitted here (the API) that was ignored is
+      // a fast-confirm is relayed exactly when it was recorded.  One submitted through the API that was ignored is
       // still checked as a recorded one is, so a bad signature is reported as such (accept_transaction() refuses it
-      // in any case); a peer's isn't, a key recovery being what ignoring it saves
+      // in any case); a peer's isn't, whatever its sender, a key recovery being what ignoring it saves
       if( !relay && cp.db.is_fast_confirm_transaction( tx_ctrl->get_full_transaction() ) )
       {
         tx_ctrl->set_ignored();
-        if( tx_ctrl->get_sender().empty() )
+        if( tx_ctrl->was_submitted_by_api() )
           cp.db.validate_ignored_fast_confirm( tx_ctrl->get_full_transaction() );
       }
       cp.cumulative_time_processing_transactions += fc::time_point::now() - time_before_pushing_transaction;
@@ -2467,6 +2467,7 @@ bool chain_plugin::accept_block( const std::shared_ptr< p2p_block_flow_control >
 void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, const lock_type lock /* = lock_type::boost */  )
 {
   auto tx_ctrl = std::make_shared<transaction_flow_control>( full_transaction );
+  tx_ctrl->set_submitted_by_api();
   auto cxt = std::make_shared< write_context >();
   cxt->req_ptr = tx_ctrl;
   static std::atomic_int call_count = 0;

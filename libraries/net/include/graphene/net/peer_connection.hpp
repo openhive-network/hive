@@ -399,8 +399,9 @@ namespace graphene { namespace net
       // whether this peer delivered a block that we pushed on this connection: a proven block source, asked for a
       // block before peers that never delivered one (see choose_block_source())
       bool delivered_block = false;
-      // how long this peer took to deliver the blocks we asked it for that another peer advertised too: its blocks'
-      // sources are ranked by it (see choose_block_source())
+      // how long this peer took to deliver the blocks we asked it for that another peer advertised too: a block's
+      // sources are ranked by it, and it says whether the peer is a slow source (see choose_block_source(),
+      // is_slow_block_source())
       block_delivery_average block_delivery_time;
       // the highest number of a block this peer advertised to us that we had already; such advertisements are not
       // recorded in block_inventory_peer_advertised_to_us, but say the peer had the block (see end_peer_expansion())
@@ -610,7 +611,7 @@ namespace graphene { namespace net
       /// it sent us a block copy whose body did not match its header and the block-body-mismatch circuit
       /// breaker kept it connected, or it answered item_not_available for a block it advertised, or kept us
       /// waiting for one past its request's deadline (see block_request_deadline()), or its copy completed past it.
-      /// Lasts until restore_block_fetching_priority() (a block we pushed, or a copy of one we accepted already that
+      /// Lasts until restore_block_fetching_priority() (a block we pushed, or a copy of one we accepted already, that
       /// arrived within its deadline) or, if the peer delivers neither, for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC,
       /// so a peer demoted once is not held back forever
       bool is_block_fetching_deprioritized() const;

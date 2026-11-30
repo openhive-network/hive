@@ -56,16 +56,19 @@ delegate.
                                             validated: cache, advertise to our peers (the path repeats)
 ```
 
-Blocks are also advertised by id and fetched the same way; a block is asked of an idle, proven advertiser first, and
-of those the one with the lowest running average delivery time (`block_delivery_average`: request written to copy
-complete, one part in `BLOCK_DELIVERY_AVERAGE_WEIGHT`, halving every `BLOCK_FETCHING_DEMOTION_SEC`, counted only for
-blocks another peer advertised too). A block nobody was asked for yet goes to a peer that never delivered one, a
-deprioritized one, or a slow source (an average above `SECOND_BLOCK_SOURCE_DEADLINE_MS`, while a faster proven peer is
-connected), only after
-`PROVEN_BLOCK_SOURCE_WAIT_MS`, so a better peer that advertises it meanwhile is asked instead. A block is re-asked of
-another advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`: 0.4 s for the first
-(`SECOND_BLOCK_SOURCE_DEADLINE_MS`), 1 s for the second, doubling after; asked at 0.4, 1.4 and 3.4 s, at most
-`MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding). Deadlines run from when a request was written; one still in our
+Blocks are also advertised by id and fetched the same way; a block is asked of a proven advertiser first, and of
+those by speed, then idleness: a measured one that is not a slow source, then an unmeasured one, then a slow source,
+the lowest running average delivery time first (`block_delivery_average`: request written to copy complete, one part in
+`BLOCK_DELIVERY_AVERAGE_WEIGHT`, counted only for blocks another peer advertised too, moving halfway towards the median
+of the connected proven peers' averages every `BLOCK_FETCHING_DEMOTION_SEC` without a copy). A slow source is one whose
+average is more than `SLOW_BLOCK_SOURCE_FACTOR` times that of the fastest connected proven peer plus
+`SLOW_BLOCK_SOURCE_MARGIN_MS`. A block nobody was asked for yet goes to a peer that never delivered one, or a
+deprioritized one, only after `PROVEN_BLOCK_SOURCE_WAIT_MS`, and to a slow source only after
+`FASTER_BLOCK_SOURCE_WAIT_MS` while a proven peer that is not slow is connected, so a better peer that advertises it
+meanwhile is asked instead. A block is re-asked of another advertiser when its requests pass their deadlines
+(`rerequest_overdue_blocks()`: 0.4 s for the first (`SECOND_BLOCK_SOURCE_DEADLINE_MS`), 1 s for the second, doubling
+after; asked at 0.4 and 1.4 s, and with `MAX_OUTSTANDING_REQUESTS_PER_BLOCK` (3) outstanding the next only once the
+first request is past the request timeout, at 6 s by default). Deadlines run from when a request was written; one still in our
 send queue (a peer that doesn't read) is overdue `BLOCK_REREQUEST_TIMEOUT_MS` after it was made. None is longer than
 the request timeout; only requests younger than the request timeout count, towards the outstanding ones and towards the
 next request's deadline. While a copy is arriving at a rate that completes it within the request timeout of the block's
@@ -75,7 +78,8 @@ is taken for the copy of the first of its written block requests (`requested_ite
 so it holds no block requested after that one. A peer that kept us waiting while another peer advertised the block,
 and a copy that completes past its request's deadline after another peer's copy came, is late: it is no strike and no
 disconnect, it only leaves the peer deprioritized for blocks for
-`BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time. A slow peer is asked later, not punished. Strikes
+`BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time; a first copy past its deadline is pushed, but lifts
+no such demotion. A slow peer is asked later, not punished. Strikes
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
 replies), and only once another peer delivered that item and it passed validation within
 `UNAVAILABLE_ANSWER_LIFETIME_SEC` of the answer (`record_item_shown_available()`); until then, and for an item nobody
@@ -817,10 +821,13 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS` | `20` | blocks | advertised ids past our head | inherited/reasoned |
 | `GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED` | `64` | blocks | refused blocks remembered (by id and legacy hash) so they are not fetched again | reasoned |
 | `GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS` | `1000` | ms | second block request deadline (doubles after); a stalled copy, or a request a peer doesn't read, is re-asked after this | reasoned |
-| `GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS` | `400` | ms | first block request deadline: another advertiser is asked then; also the delivery average above which a peer is a slow source | reasoned |
+| `GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS` | `400` | ms | first block request deadline: another advertiser is asked then | reasoned |
 | `GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT` | `4` | parts | weight of the latest copy in a peer's running average delivery time (one part in this many), which ranks a block's sources | reasoned |
+| `GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR` | `2` | times | a peer whose delivery average is more than this times the fastest connected proven peer's, plus the margin, is a slow source | reasoned |
+| `GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS` | `50` | ms | added to the slow-source bound so peers that differ by jitter are not slow next to each other | reasoned |
+| `GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS` | `100` | ms | first request for a block advertised only by slow sources waits this long for a proven peer that is not slow | reasoned |
 | `GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK` | `3` | requests | concurrent requests for one block | reasoned |
-| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block waits this long for a proven advertiser that is neither deprioritized nor slow | reasoned |
+| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block advertised only by unproven or deprioritized peers waits this long for a proven advertiser | reasoned |
 
 #### Withholding
 
