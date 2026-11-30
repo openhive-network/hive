@@ -37,6 +37,11 @@ public:
   // and released later (database::relay_or_hold()); one broadcast anyway is counted as relayed instead
   virtual bool can_be_held() const { return false; }
 
+  // set by the writer thread for a fast-confirm it ignored rather than recorded (database::process_fast_confirm_transaction()):
+  // it changes nothing, and is neither relayed nor counted as accepted
+  void set_ignored() { ignored = true; }
+  bool was_ignored() const { return ignored; }
+
   // who handed the transaction over: the peer that delivered it, or empty for one submitted locally (API, plugins).
   // The chain plugin bounds each sender's fast-confirms in the writer's fast-confirm lane
   void set_sender( std::string _sender ) { sender = std::move( _sender ); }
@@ -53,6 +58,7 @@ private:
   fc::exception_ptr                      except;
   std::string                            sender;
   bool                                   relay = true;
+  bool                                   ignored = false;
 };
 
 } } // hive::chain

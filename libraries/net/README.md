@@ -56,16 +56,25 @@ delegate.
                                             validated: cache, advertise to our peers (the path repeats)
 ```
 
-Blocks are also advertised by id and fetched the same way; a block is asked of an idle, proven advertiser first (a
-block nobody was asked for yet goes to a peer that never delivered one, or a deprioritized one, only after
-`PROVEN_BLOCK_SOURCE_WAIT_MS`, so a proven peer that advertises it meanwhile is asked instead) and re-asked of another
-advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`: at 1, 3 and 7 s, at most
-`MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding). Deadlines run from when a request was written, so one still in our
-send queue is not overdue, and none is longer than the request timeout; only requests younger than the request timeout
-count, towards the outstanding ones and towards the next request's deadline. While a copy is arriving at a rate that
-completes it within the request timeout of the block's first request, the block is not re-asked before then; a copy
-arriving slower holds nothing. A block message arriving from a peer is taken for the copy of the first of its written
-block requests (`requested_items::oldest_written_block_request()`), so it holds no block requested after that one. A copy that completes past its request's deadline is late: it is no strike, it only leaves the peer deprioritized for blocks for
+Blocks are also advertised by id and fetched the same way; a block is asked of an idle, proven advertiser first, and
+of those the one with the lowest running average delivery time (`block_delivery_average`: request written to copy
+complete, one part in `BLOCK_DELIVERY_AVERAGE_WEIGHT`, halving every `BLOCK_FETCHING_DEMOTION_SEC`, counted only for
+blocks another peer advertised too). A block nobody was asked for yet goes to a peer that never delivered one, a
+deprioritized one, or a slow source (an average above `SECOND_BLOCK_SOURCE_DEADLINE_MS`, while a faster proven peer is
+connected), only after
+`PROVEN_BLOCK_SOURCE_WAIT_MS`, so a better peer that advertises it meanwhile is asked instead. A block is re-asked of
+another advertiser when its requests pass their deadlines (`rerequest_overdue_blocks()`: 0.4 s for the first
+(`SECOND_BLOCK_SOURCE_DEADLINE_MS`), 1 s for the second, doubling after; asked at 0.4, 1.4 and 3.4 s, at most
+`MAX_OUTSTANDING_REQUESTS_PER_BLOCK` outstanding). Deadlines run from when a request was written; one still in our
+send queue (a peer that doesn't read) is overdue `BLOCK_REREQUEST_TIMEOUT_MS` after it was made. None is longer than
+the request timeout; only requests younger than the request timeout count, towards the outstanding ones and towards the
+next request's deadline. While a copy is arriving at a rate that completes it within the request timeout of the block's
+first request, the block is not re-asked before then; a copy arriving slower holds nothing, nor does one of which no
+bytes came for `BLOCK_REREQUEST_TIMEOUT_MS` (a stalled transfer is re-asked then). A block message arriving from a peer
+is taken for the copy of the first of its written block requests (`requested_items::oldest_written_block_request()`),
+so it holds no block requested after that one. A peer that kept us waiting while another peer advertised the block,
+and a copy that completes past its request's deadline after another peer's copy came, is late: it is no strike and no
+disconnect, it only leaves the peer deprioritized for blocks for
 `BLOCK_FETCHING_DEMOTION_SEC`, so others are asked first next time. A slow peer is asked later, not punished. Strikes
 come only from item_not_available for an item the peer advertised (and item_busy from a peer that doesn't defer its
 replies), and only once another peer delivered that item and it passed validation within
@@ -79,7 +88,7 @@ request window of transactions per `UNAVAILABLE_ITEM_DEMOTION_SEC`, and blocks o
 advertisements stay within `MAX_TRANSACTION_INVENTORY_PER_PEER`, a request it never answers ends its connection at the
 request timeout, and while our head is behind the peer expansion replaces peers that deliver no block. Strikes are
 cleared only by a delivery that passed validation (a transaction the chain accepted, or a block pushed onto the chain
-we follow). Past `WITHHOLDING_DISCONNECT_BREAKER_COUNT` strike disconnects within its window, a peer at
+we follow); a fast-confirm the chain ignored is no such delivery, and shows no other peer withheld it. Past `WITHHOLDING_DISCONNECT_BREAKER_COUNT` strike disconnects within its window, a peer at
 `MAX_UNAVAILABLE_ITEM_STRIKES` is kept, demoted, and the first one kept so is logged. A late block copy and a strike
 stay separate: the first is never the second. During sync,
 `fetch_sync_items_loop` requests ranges of blocks by id from peers ahead of us instead.
@@ -196,9 +205,11 @@ of older ones would make their blocks irreversible, and those would then be igno
 ## Relaying and the fetch gate
 
 The client tells the node with each transaction it validated whether to relay it (`transaction_validated_callback`).
-It says no for a fast-confirm it ignored (its witness is not on the schedule, its block is already irreversible, or
-one at least as new is recorded), which it decides before checking the signature,
-and for a transaction that is not privileged (`resource_credits::is_privileged_transaction()`) and has more relayed
+It says a fast-confirm was ignored (its witness is not on the schedule, its block is already irreversible, or one at
+least as new is recorded), which it decides before checking the signature: the node drops it quietly, as unpatched
+peers relay such approvals, and doesn't fetch it again; the broadcast API refuses such an approval with an error
+(`chain_plugin::accept_transaction()`), so it is never advertised. The client says not to relay
+a transaction that is not privileged (`resource_credits::is_privileged_transaction()`) and has more relayed
 pending ahead of it than the relay limit (`database::relay_limit()`): `rc-flood-relay-percent` (default 75) of the
 pool at which the RC flood surcharge engages, `rc-flood-level` + 1 full blocks. The node still counts such a
 transaction as received, so it doesn't fetch it again; it only doesn't advertise it yet (`handoff.not_relayed` in the
@@ -769,9 +780,11 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_FUTURE_SYNC_BLOCKS_GRACE_PERIOD_SEC` | `(60 * 60)` | s | clock skew allowed in sync | inherited/reasoned |
 | `GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS` | `20` | blocks | advertised ids past our head | inherited/reasoned |
 | `GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED` | `64` | blocks | refused blocks remembered (by id and legacy hash) so they are not fetched again | reasoned |
-| `GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS` | `1000` | ms | first block request deadline (doubles) | reasoned |
+| `GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS` | `1000` | ms | second block request deadline (doubles after); a stalled copy, or a request a peer doesn't read, is re-asked after this | reasoned |
+| `GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS` | `400` | ms | first block request deadline: another advertiser is asked then; also the delivery average above which a peer is a slow source | reasoned |
+| `GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT` | `4` | parts | weight of the latest copy in a peer's running average delivery time (one part in this many), which ranks a block's sources | reasoned |
 | `GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK` | `3` | requests | concurrent requests for one block | reasoned |
-| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block waits this long for a proven advertiser | reasoned |
+| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block waits this long for a proven advertiser that is neither deprioritized nor slow | reasoned |
 
 #### Withholding
 

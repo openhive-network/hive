@@ -52,7 +52,7 @@ public:
   virtual void on_worker_done( appbase::application& app ) const override
   {
     transaction_flow_control::on_worker_done( app );
-    on_validated( get_exception(), should_relay() );
+    on_validated( get_exception(), should_relay(), was_ignored() );
   }
 
   virtual bool can_be_held() const override { return true; }

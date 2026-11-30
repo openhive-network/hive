@@ -109,11 +109,13 @@ namespace graphene { namespace net {
    * Called exactly once, from the thread that validated it, when a transaction handed over by
    * node_delegate::submit_transaction() has been validated.  @p error is null if the transaction was accepted.
    * @p relay says whether an accepted transaction is to be advertised to the other peers: the client accepts some
-   * it would rather not spread, such as a fast-confirm it ignored or one its pending pool is about to drop.  Either
-   * way the node counts an accepted transaction as received, so it doesn't fetch it again.
+   * it would rather not spread, such as one its pending pool is about to drop.  Either way the node counts an
+   * accepted transaction as received, so it doesn't fetch it again.  @p ignored says the client neither accepted nor
+   * refused it (a fast-confirm that changes nothing): the node doesn't relay it or fetch it again, and doesn't count
+   * it as a delivery of the peer that sent it.
    * It must not block.
    */
-  typedef std::function<void(const fc::exception_ptr& error, bool relay)> transaction_validated_callback;
+  typedef std::function<void(const fc::exception_ptr& error, bool relay, bool ignored)> transaction_validated_callback;
 
   /**
    * Called by the client with a transaction it accepted earlier without relaying it (transaction_validated_callback),
@@ -715,6 +717,28 @@ namespace graphene { namespace net {
   private:
     /// when each one not yet forgotten came, oldest first
     std::deque<fc::time_point> _times;
+  };
+
+  /**
+   * A running average of how long a peer took to deliver the blocks we asked it for during normal operation, from when
+   * the request was written to when the copy completed.  Each copy counts one part in
+   * GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT, the first one all of it, and the average halves for every
+   * GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a new copy, so a slow peer is a slow source only for a while.
+   * All calls in time order
+   */
+  class block_delivery_average
+  {
+  public:
+    /// a copy completed @p delivery_time after its request, at @p now
+    void record(fc::microseconds delivery_time, fc::time_point now);
+    /// the average at @p now; zero while no copy was recorded
+    fc::microseconds average(fc::time_point now) const;
+    /// whether the average at @p now is above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS
+    bool slow(fc::time_point now) const;
+
+  private:
+    fc::microseconds _average;
+    fc::time_point _updated;
   };
 
   /**
@@ -1476,6 +1500,8 @@ namespace graphene { namespace net {
     bool can_take_request = false; ///< we may send the peer another request now
     bool idle = false;             ///< peer_connection::idle_block_source()
     bool delivered = false;        ///< peer_connection::delivered_block
+    /// the peer's running average block delivery time (peer_connection::block_delivery_time), zero while unmeasured
+    fc::microseconds delivery_time;
   };
 
   /**
@@ -1485,16 +1511,19 @@ namespace graphene { namespace net {
    * block waits for it.  Among the others that can take a request, a peer that delivered us a block before is asked
    * first: one that never did may advertise blocks only to be asked for them and withhold them.  Then an idle one is
    * asked before a busy one, whose replies to our transaction requests the peer would send ahead of the block; a peer
-   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  The first
-   * one ranked so wins.  When every candidate is deprioritized, they are ranked the same way among themselves.  The
-   * returned index is always that of a candidate that can take a request.
+   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  Of those
+   * ranked the same, one that is not a slow source (a delivery_time above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS)
+   * is asked first, then the one with the lowest delivery_time; the first one ranked so wins.  When every candidate is
+   * deprioritized, they are ranked the same way among themselves.  The returned index is always that of a candidate
+   * that can take a request.
    */
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates);
 
   /**
    * The deadline of a request for a block during normal operation when @p earlier_requests requests for it, younger
-   * than the request timeout, are outstanding with other peers: GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the
-   * first, doubled for each later one, but no longer than @p request_timeout (active_ignored_request_timeout).
+   * than the request timeout, are outstanding with other peers: GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS for the
+   * first, GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the second, doubled for each later one, but no longer than
+   * @p request_timeout (active_ignored_request_timeout).
    * Once every such request is past its deadline, measured from when it was written, the block is asked of another
    * advertiser (up to GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests)
    */

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -220,16 +221,19 @@ BOOST_AUTO_TEST_CASE( idle_block_source_needs_recent_transaction_advertisements 
   BOOST_CHECK( !peer->idle_block_source( now ) );
 }
 
-/// A block's first request has 1 s to deliver, each later one twice the one before: three withholders in a row cost
-/// 1 + 2 + 4 s
+/// A block's first request has GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS to deliver before a second source is
+/// asked, the second one GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS, each later one twice the one before: three withholders
+/// in a row cost 0.4 + 1 + 2 s
 BOOST_AUTO_TEST_CASE( block_request_deadlines_double )
 {
+  static_assert( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS == 400 );
   static_assert( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS == 1000 );
   static_assert( GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK == 3 );
   const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
-  BOOST_CHECK( block_request_deadline( 0, timeout ) == fc::seconds( 1 ) );
-  BOOST_CHECK( block_request_deadline( 1, timeout ) == fc::seconds( 2 ) );
-  BOOST_CHECK( block_request_deadline( 2, timeout ) == fc::seconds( 4 ) );
+  BOOST_CHECK( block_request_deadline( 0, timeout ) == fc::milliseconds( 400 ) );
+  BOOST_CHECK( block_request_deadline( 1, timeout ) == fc::seconds( 1 ) );
+  BOOST_CHECK( block_request_deadline( 2, timeout ) == fc::seconds( 2 ) );
+  BOOST_CHECK( block_request_deadline( 3, timeout ) == fc::seconds( 4 ) );
 }
 
 /// No deadline is longer than the request timeout: a request past it no longer counts, so a deadline beyond it would
@@ -238,9 +242,63 @@ BOOST_AUTO_TEST_CASE( block_request_deadlines_end_at_the_request_timeout )
 {
   static_assert( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS == 6 );
   const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
-  BOOST_CHECK( block_request_deadline( 3, timeout ) == timeout );
+  BOOST_CHECK( block_request_deadline( 4, timeout ) == timeout );
   BOOST_CHECK( block_request_deadline( 40, timeout ) == timeout );
-  BOOST_CHECK( block_request_deadline( 1, fc::milliseconds( 1500 ) ) == fc::milliseconds( 1500 ) );
+  BOOST_CHECK( block_request_deadline( 2, fc::milliseconds( 1500 ) ) == fc::milliseconds( 1500 ) );
+  BOOST_CHECK( block_request_deadline( 0, fc::milliseconds( 300 ) ) == fc::milliseconds( 300 ) );
+}
+
+/// Of a block's sources ranked the same, the one with the lowest running average delivery time is asked, and one
+/// whose average is above GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS (a slow source) only after one that is not,
+/// even an unmeasured one; being proven or idle still comes first
+BOOST_AUTO_TEST_CASE( block_sources_ranked_by_delivery_time )
+{
+  const fc::microseconds fast = fc::milliseconds( 20 );
+  const fc::microseconds slower = fc::milliseconds( 150 );
+  const fc::microseconds slow = fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + 475 );
+  const block_source_candidate proven_slow{ false, true, true, true, slow };
+  const block_source_candidate proven_slower{ false, true, true, true, slower };
+  const block_source_candidate proven_fast{ false, true, true, true, fast };
+  const block_source_candidate proven_unmeasured{ false, true, true, true, fc::microseconds() };
+  BOOST_CHECK( choose_block_source( { proven_slow, proven_fast } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_slower, proven_fast, proven_slow } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_fast, proven_slower } ) == std::optional<size_t>( 0 ) );
+  BOOST_CHECK( choose_block_source( { proven_slow, proven_unmeasured } ) == std::optional<size_t>( 1 ) );
+  // a faster source that can't take a request now doesn't hold the block
+  const block_source_candidate proven_fast_blocked{ false, false, false, true, fast };
+  BOOST_CHECK( choose_block_source( { proven_slower, proven_fast_blocked } ) == std::optional<size_t>( 0 ) );
+  // a slow proven idle source still goes before a fast one that never delivered a block or is busy
+  const block_source_candidate unproven_fast{ false, true, true, false, fast };
+  const block_source_candidate proven_busy_fast{ false, true, false, true, fast };
+  BOOST_CHECK( choose_block_source( { unproven_fast, proven_slow } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_busy_fast, proven_slow } ) == std::optional<size_t>( 1 ) );
+}
+
+/// The running average delivery time: the first copy counts in full, each later one one part in
+/// GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT, and it halves for every GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a
+/// copy, so a source slow once is a slow source only for a while
+BOOST_AUTO_TEST_CASE( block_delivery_average_decays )
+{
+  static_assert( GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT == 4 );
+  graphene::net::block_delivery_average average;
+  BOOST_CHECK( average.average( start ) == fc::microseconds() );
+  BOOST_CHECK( !average.slow( start ) );
+
+  average.record( fc::milliseconds( 875 ), start );
+  BOOST_CHECK( average.average( start ) == fc::milliseconds( 875 ) );
+  BOOST_CHECK( average.slow( start ) );
+  average.record( fc::milliseconds( 75 ), start );
+  BOOST_CHECK( average.average( start ) == fc::milliseconds( 675 ) );
+
+  const fc::microseconds half_life = fc::seconds( GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC );
+  BOOST_CHECK( average.slow( start + fc::microseconds( half_life.count() / 2 ) ) );
+  const int64_t halved = average.average( start + half_life ).count();
+  BOOST_CHECK_LE( std::abs( halved - fc::microseconds( fc::milliseconds( 675 ).count() / 2 ).count() ), 1 );
+  BOOST_CHECK( !average.slow( start + half_life ) );
+
+  // a new copy counts against what is left of the average
+  average.record( fc::milliseconds( 75 ), start + half_life );
+  BOOST_CHECK_LE( std::abs( average.average( start + half_life ).count() - ( halved + ( fc::milliseconds( 75 ).count() - halved ) / 4 ) ), 1 );
 }
 
 /// Not-available strikes decay: three answers spread over 30 minutes leave the peer short of the limit, three

@@ -3242,6 +3242,11 @@ bool database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
   return true;
 } FC_CAPTURE_AND_RETHROW() }
 
+void database::validate_ignored_fast_confirm(const std::shared_ptr<full_transaction_type>& full_transaction)
+{
+  validate_transaction(full_transaction, skip_tapos_check);
+}
+
 uint32_t database::update_last_irreversible_block( std::optional<switch_forks_t> sf )
 { try {
   uint32_t old_last_irreversible = get_last_irreversible_block_num();

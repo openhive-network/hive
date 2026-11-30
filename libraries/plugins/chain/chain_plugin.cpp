@@ -494,7 +494,17 @@ struct chain_plugin_impl::write_request_visitor
       STATSD_START_TIMER( "chain", "write_time", "push_transaction", 1.0f, cp.theApp)
       fc::time_point time_before_pushing_transaction = fc::time_point::now();
       ++count_tx_pushed;
-      tx_ctrl->set_relay( cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() ) );
+      const bool relay = cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() );
+      tx_ctrl->set_relay( relay );
+      // a fast-confirm is relayed exactly when it was recorded.  One submitted here (the API) that was ignored is
+      // still checked as a recorded one is, so a bad signature is reported as such (accept_transaction() refuses it
+      // in any case); a peer's isn't, a key recovery being what ignoring it saves
+      if( !relay && cp.db.is_fast_confirm_transaction( tx_ctrl->get_full_transaction() ) )
+      {
+        tx_ctrl->set_ignored();
+        if( tx_ctrl->get_sender().empty() )
+          cp.db.validate_ignored_fast_confirm( tx_ctrl->get_full_transaction() );
+      }
       cp.cumulative_time_processing_transactions += fc::time_point::now() - time_before_pushing_transaction;
       STATSD_STOP_TIMER( "chain", "write_time", "push_transaction" )
 
@@ -2488,6 +2498,15 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
   }
 
   tx_ctrl->rethrow_if_exception();
+  // a caller that broadcasts what it submitted would otherwise spread an approval that changes nothing; a peer's is
+  // dropped quietly instead (p2p_plugin)
+  if( tx_ctrl->was_ignored() )
+  {
+    const auto& approval = full_transaction->get_transaction().operations.front().get< hive::protocol::witness_block_approve_operation >();
+    FC_THROW_EXCEPTION( fc::assert_exception, "Fast-confirm from witness ${witness} for block #${block_num} was not recorded: the witness is not "
+                        "on the schedule, the block is already irreversible, or an approval at least as new is recorded for the witness",
+                        ("witness", approval.witness)("block_num", hive::protocol::block_header::num_from_id( approval.block_id )) );
+  }
 }
 
 void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_control>& trx_ctrl, const lock_type lock /* = lock_type::boost */ )

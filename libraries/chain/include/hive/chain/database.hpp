@@ -376,6 +376,10 @@ namespace chain {
       /// Returns whether the fast-confirm was recorded; false when it was ignored (its witness is not on the schedule,
       /// or the witness's last recorded one is for a block at least as new), so it is not to be relayed either
       bool process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction, switch_forks_t sf);
+      /// Checks @p full_transaction, a fast-confirm process_fast_confirm_transaction() ignored, as it checks one it
+      /// records (its signature included, not its tapos); throws what that check throws.  For a submitter that is told
+      /// why its approval is refused
+      void validate_ignored_fast_confirm(const std::shared_ptr<full_transaction_type>& full_transaction);
       void process_non_fast_confirm_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip = skip_nothing );
 
       /**

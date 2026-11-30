@@ -2159,7 +2159,7 @@ BOOST_AUTO_TEST_CASE( refused_hello_closed_promptly_test )
 
 /// B5d: sync blocks the node asked of a peer whose connection it starts closing are asked of another peer at once, not
 /// when that connection is gone (up to GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT later); so is a block it asked for in live
-/// mode, closed well within its 1 s request deadline. Copies of them the peer still sends are dropped without another
+/// mode, closed well within its 0.4 s request deadline. Copies of them the peer still sends are dropped without another
 /// disconnect. Each peer is closed for a second hello and keeps its socket.
 BOOST_AUTO_TEST_CASE( requests_of_closing_peer_handed_back_test )
 {
@@ -4225,6 +4225,72 @@ BOOST_AUTO_TEST_CASE( malformed_fast_confirm_refused_at_the_api_test )
   } );
 }
 
+/// The broadcast API refuses a fast-confirm the chain does not record, as a peer's would be ignored: one from a witness
+/// off the schedule and one with a signature that isn't the witness's, as 1.28.9 did, and one correctly signed that is
+/// not newer than the one recorded for its witness. None is advertised. A valid one is accepted and advertised to the
+/// peers in sync
+BOOST_AUTO_TEST_CASE( unrecorded_fast_confirm_refused_at_the_api_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    auto observer = make_peer( "observer" );
+    connect_in_sync( *observer );
+
+    // as network_broadcast_api's broadcast_transaction does
+    const auto broadcast = [&]( const full_transaction_ptr& transaction )
+    {
+      const signed_transaction tx = transaction->get_transaction();
+      full_transaction_ptr result;
+      get_chain_plugin().determine_encoding_and_accept_transaction( result, tx, []( bool ) {},
+                                                                    hive::plugins::chain::chain_plugin::lock_type::fc );
+      p2p().broadcast_transaction( result );
+    };
+    uint32_t built = 0; // each one expires a second before the one built before it, so they differ
+    const auto signed_by = [&]( const witness_block_approve_operation& approve, const fc::ecc::private_key& key )
+    {
+      signed_transaction unsigned_tx;
+      db->with_read_lock( [&]()
+      {
+        unsigned_tx.set_expiration( db->head_block_time() + get_default_expiration() - built++ );
+        unsigned_tx.set_reference_block( db->head_block_id() );
+      } );
+      unsigned_tx.operations.emplace_back( approve );
+      const full_transaction_ptr transaction =
+        hive::chain::full_transaction_type::create_from_signed_transaction( unsigned_tx, hive::protocol::pack_type::hf26, false );
+      transaction->sign_transaction( { key }, db->get_chain_id(), hive::protocol::pack_type::hf26 );
+      return transaction;
+    };
+
+    witness_block_approve_operation unscheduled;
+    unscheduled.witness = "nobody";
+    unscheduled.block_id = head_block_id();
+    const full_transaction_ptr off_schedule = signed_by( unscheduled, init_account_priv_key );
+    BOOST_CHECK_THROW( broadcast( off_schedule ), fc::exception );
+
+    witness_block_approve_operation ahead;
+    ahead.witness = HIVE_INIT_MINER_NAME;
+    ahead.block_id = fake_block_id( get_block_num() + 2, "approved through the api" );
+    const fc::ecc::private_key other_key = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "not the witness" ) ) );
+    const full_transaction_ptr wrong_signature = signed_by( ahead, other_key );
+    BOOST_CHECK_THROW( broadcast( wrong_signature ), fc::exception );
+
+    const full_transaction_ptr valid = signed_by( ahead, init_account_priv_key );
+    broadcast( valid );
+    BOOST_CHECK( wait_until( [&]() { return observer->was_advertised( valid->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+
+    const full_transaction_ptr not_newer = signed_by( ahead, init_account_priv_key );
+    BOOST_CHECK_THROW( broadcast( not_newer ), fc::exception );
+    fc::usleep( quiet_period );
+    BOOST_CHECK( !observer->was_advertised( off_schedule->get_legacy_transaction_message_hash() ) );
+    BOOST_CHECK( !observer->was_advertised( wrong_signature->get_legacy_transaction_message_hash() ) );
+    BOOST_CHECK( !observer->was_advertised( not_newer->get_legacy_transaction_message_hash() ) );
+    require_kept( *observer );
+  } );
+}
+
 /// The chain's writer serves the blocks first, then the fast-confirms, then the other transactions, each in the order
 /// they were queued.  With the writer held inside a block: transfers, then a block, then more fast-confirms from one sender
 /// than its lane takes, then one from another sender.  The block is served first, the second sender's fast-confirm before
@@ -5387,7 +5453,7 @@ BOOST_AUTO_TEST_CASE( transactions_in_flight_cap_test )
 }
 
 /// Category 2 (fallback): peers that advertise blocks and withhold them delay a block about
-/// GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS (1 s) in all. A withholding peer that advertises a block first is asked
+/// GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS (0.4 s) in all. A withholding peer that advertises a block first is asked
 /// for it; once it has kept the node waiting that long, the node asks another advertiser, and of the several idle ones
 /// it asks the one that delivered it a block before, not another withholding peer that never did. The default
 /// active_ignored_request_timeout (6 s) ends the first one's connection only later, when its request times out
@@ -5417,8 +5483,8 @@ BOOST_AUTO_TEST_CASE( withholding_block_advertisers_test )
     proven->advertise( block_message_type, { id( 7 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
     const fc::microseconds asked_after = first_request_time( *proven, id( 7 ) ) - first_request_time( *withholding.front(), id( 7 ) );
-    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 100 ).count() );
-    BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1000 ),
+    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS - 100 ).count() );
+    BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + 1000 ),
                          "the peer that delivered before was asked " << asked_after.count() / 1000 << " ms after the first one" );
     for( size_t i = 1; i < withholding.size(); ++i )
       BOOST_CHECK_EQUAL( times_requested( *withholding[ i ], id( 7 ) ), 0u );
@@ -5470,9 +5536,9 @@ BOOST_AUTO_TEST_CASE( first_block_advertiser_waits_for_a_proven_one_test )
 }
 
 /// A block that takes a slow peer about 3 s to deliver (a large block on a slow link) costs at most two more copies:
-/// it is asked of another advertiser at the first request's deadline, 1 s, and of a third at the second request's,
-/// 2 s later, if the slow copy hasn't come by then. With those not delivering either, the node waits for a copy. The
-/// last advertiser is never asked
+/// it is asked of another advertiser at the first request's deadline, 0.4 s, and of a third at the second request's,
+/// 1 s later, if the slow copy hasn't come by then. With those not delivering either, three requests are outstanding
+/// and the node waits for a copy. The last advertiser is never asked
 BOOST_AUTO_TEST_CASE( slow_block_rerequested_at_most_twice_test )
 {
   const std::vector< block_ptr > chain = generate_chain( 7 );
@@ -5516,8 +5582,8 @@ BOOST_AUTO_TEST_CASE( slow_block_rerequested_at_most_twice_test )
 }
 
 /// Two peers that withhold a block and deliver it 4.5 s after their requests, before they would time out
-/// (active_ignored_request_timeout, 6 s), asked for it first and second, hold it only for their deadlines, 1 s and 2 s:
-/// the advertiser asked third, 3 s after the first one, delivers it. Their copies come past their deadlines, so they
+/// (active_ignored_request_timeout, 6 s), asked for it first and second, hold it only for their deadlines, 0.4 s and
+/// 1 s: the advertiser asked third, 1.4 s after the first one, delivers it. Their copies come past their deadlines, so they
 /// restore nothing: both stay deprioritized, but a late copy is no strike, as it can't be told from a slow one
 BOOST_AUTO_TEST_CASE( late_withholders_rerequested_not_struck_test )
 {
@@ -5547,11 +5613,11 @@ BOOST_AUTO_TEST_CASE( late_withholders_rerequested_not_struck_test )
 
     const fc::time_point first_asked = first_request_time( *first, id( 8 ) );
     const fc::microseconds second_asked_after = first_request_time( *second, id( 8 ) ) - first_asked;
-    BOOST_CHECK_GE( second_asked_after.count(), fc::milliseconds( 900 ).count() );
-    BOOST_CHECK_LT( second_asked_after.count(), fc::milliseconds( 1900 ).count() );
+    BOOST_CHECK_GE( second_asked_after.count(), fc::milliseconds( 300 ).count() );
+    BOOST_CHECK_LT( second_asked_after.count(), fc::milliseconds( 1300 ).count() );
     const fc::microseconds honest_asked_after = first_request_time( *honest, id( 8 ) ) - first_asked;
-    BOOST_CHECK_GE( honest_asked_after.count(), fc::milliseconds( 2900 ).count() );
-    BOOST_CHECK_MESSAGE( honest_asked_after < fc::milliseconds( 4000 ),
+    BOOST_CHECK_GE( honest_asked_after.count(), fc::milliseconds( 1300 ).count() );
+    BOOST_CHECK_MESSAGE( honest_asked_after < fc::milliseconds( 2400 ),
                          "the honest peer was asked " << honest_asked_after.count() / 1000 << " ms after the first withholder" );
     BOOST_CHECK_EQUAL( times_requested( *honest, id( 8 ) ), 1u );
 
@@ -5571,7 +5637,7 @@ BOOST_AUTO_TEST_CASE( late_withholders_rerequested_not_struck_test )
 }
 
 /// An honest peer on the node's own slow download link (its bytes coming steadily for about 8 s, as a large block's do
-/// on a slow link) asked for a block first: the node asks another advertiser at the first request's deadline, 1 s,
+/// on a slow link) asked for a block first: the node asks another advertiser at the first request's deadline, 0.4 s,
 /// as for any late peer, and has the block from it then, well before the slow copy. The slow copy keeps coming past
 /// the request timeout (active_ignored_request_timeout, 6 s), which a download still arriving extends up to the ceiling
 /// (GRAPHENE_NET_MAX_BLOCK_REQUEST_TIMEOUTS_WHILE_DOWNLOADING, 12 s): when it completes the slow peer is only
@@ -5601,7 +5667,7 @@ BOOST_AUTO_TEST_CASE( slow_link_peer_rerequested_not_struck_test )
 
     const fc::time_point asked = first_request_time( *slow, id( 7 ) );
     const fc::microseconds took = fc::time_point::now() - asked;
-    BOOST_CHECK_MESSAGE( took < fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1500 ),
+    BOOST_CHECK_MESSAGE( took < fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + 1500 ),
                          "the block arrived " << took.count() / 1000 << " ms after the first request" );
     BOOST_CHECK_EQUAL( times_requested( *others[ 0 ], id( 7 ) ) + times_requested( *others[ 1 ], id( 7 ) ), 1u );
 
@@ -5619,10 +5685,10 @@ BOOST_AUTO_TEST_CASE( slow_link_peer_rerequested_not_struck_test )
   } );
 }
 
-/// Three peers that withhold a block silently, asked for it first, hold it for their deadlines in a row, 1 + 2 + 4 s:
-/// then three requests are outstanding, the most a block gets. The honest advertiser is asked once the third one's
-/// deadline passes, 7 s after the first request; the first one's request times out (6 s) before that and frees its
-/// place. Without the cap's bound each would hold the block until its own request timed out
+/// Three peers that withhold a block silently, asked for it first, hold it for their deadlines in a row, 0.4 + 1 + 2 s:
+/// then three requests are outstanding, the most a block gets. The honest advertiser is asked once the first one's
+/// request times out (6 s after it) and frees its place, the third one's deadline having passed before that. Without
+/// the cap's bound each would hold the block until its own request timed out
 BOOST_AUTO_TEST_CASE( silent_withholders_rerequested_within_cap_test )
 {
   const std::vector< block_ptr > chain = generate_chain( 9 );
@@ -5649,7 +5715,8 @@ BOOST_AUTO_TEST_CASE( silent_withholders_rerequested_within_cap_test )
     honest->advertise( block_message_type, { id( 9 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
 
-    const fc::microseconds cap_total = fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * ( 1 + 2 + 4 ) );
+    const fc::microseconds cap_total = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
+    BOOST_REQUIRE_LT( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * ( 1 + 2 ), cap_total.count() / 1000 );
     const fc::microseconds honest_asked_after = first_request_time( *honest, id( 9 ) ) - first_request_time( *withholding.front(), id( 9 ) );
     BOOST_CHECK_GE( honest_asked_after.count(), ( cap_total - fc::milliseconds( 100 ) ).count() );
     BOOST_CHECK_MESSAGE( honest_asked_after < cap_total + fc::milliseconds( 1500 ),
@@ -5980,8 +6047,8 @@ BOOST_AUTO_TEST_CASE( dripping_block_peer_times_out_at_the_ceiling_test )
 }
 
 /// Three peers that stream a block to finish within the 12 s ceiling, about 10 s after their requests, asked for it first, hold it only for their
-/// deadlines in a row, 1 + 2 + 4 s, as silent withholders do: the honest advertiser is asked 7 s after the first
-/// request, as the first one's request, 6 s old by then, no longer takes one of the three places a block's requests
+/// deadlines in a row, 0.4 + 1 + 2 s, as silent withholders do: the honest advertiser is asked 6 s after the first
+/// request, once the first one's request, 6 s old by then, no longer takes one of the three places a block's requests
 /// may hold. Their copies come past their deadlines: each is deprioritized, with no strike
 BOOST_AUTO_TEST_CASE( colluding_block_streamers_rerequested_within_cap_test )
 {
@@ -6012,7 +6079,7 @@ BOOST_AUTO_TEST_CASE( colluding_block_streamers_rerequested_within_cap_test )
     BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
 
     const fc::time_point first_asked = first_request_time( *streamers.front(), id( 9 ) );
-    const fc::microseconds cap_total = fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * ( 1 + 2 + 4 ) );
+    const fc::microseconds cap_total = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
     const fc::microseconds honest_asked_after = first_request_time( *honest, id( 9 ) ) - first_asked;
     BOOST_CHECK_GE( honest_asked_after.count(), ( cap_total - fc::milliseconds( 100 ) ).count() );
     BOOST_CHECK_MESSAGE( honest_asked_after < cap_total + fc::milliseconds( 1500 ),
@@ -6037,11 +6104,11 @@ BOOST_AUTO_TEST_CASE( colluding_block_streamers_rerequested_within_cap_test )
 
 /// (T) Four peers asked for a block before the honest advertiser each send it a few bytes at a time, so slowly that
 /// their requests stay alive up to the ceiling (GRAPHENE_NET_MAX_BLOCK_REQUEST_TIMEOUTS_WHILE_DOWNLOADING timeouts, 20 s
-/// with a 10 s request timeout) without completing. The first three are asked 0, 1 and 3 s after the first request
-/// (deadlines 1, 2 and 4 s), then the block waits at the cap of three requests until the first one is 10 s old, and the
-/// fourth is asked with the deadline that the two requests younger than the timeout give it, 4 s: the honest advertiser
-/// is asked 14 s after the first request. A request older than the timeout counts towards no deadline, so the fourth
-/// one's is not 8 s, which would have the honest peer asked at 18 s
+/// with a 10 s request timeout) without completing. The first three are asked 0, 0.4 and 1.4 s after the first request
+/// (deadlines 0.4, 1 and 2 s), then the block waits at the cap of three requests until the first one is 10 s old, and
+/// the fourth is asked with the deadline that the two requests younger than the timeout give it, 2 s: the honest
+/// advertiser is asked 12 s after the first request. A request older than the timeout counts towards no deadline, so
+/// the fourth one's is not 4 s, which would have the honest peer asked at 14 s
 BOOST_AUTO_TEST_CASE( block_rerequest_deadlines_count_young_requests_test )
 {
   const std::vector< block_ptr > chain = generate_chain( 10 );
@@ -6075,7 +6142,7 @@ BOOST_AUTO_TEST_CASE( block_rerequest_deadlines_count_young_requests_test )
     BOOST_REQUIRE_MESSAGE( head_reaches( 10, fc::seconds( 30 ) ), "head is " << get_block_num() );
 
     const fc::time_point first_asked = first_request_time( *drippers.front(), id( 10 ) );
-    const fc::microseconds expected = timeout + fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * 4 );
+    const fc::microseconds expected = timeout + fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * 2 );
     const fc::microseconds honest_asked_after = first_request_time( *honest, id( 10 ) ) - first_asked;
     BOOST_CHECK_GE( honest_asked_after.count(), ( expected - fc::milliseconds( 100 ) ).count() );
     BOOST_CHECK_MESSAGE( honest_asked_after < expected + fc::milliseconds( 2000 ),
@@ -6086,11 +6153,12 @@ BOOST_AUTO_TEST_CASE( block_rerequest_deadlines_count_young_requests_test )
   } );
 }
 
-/// A block request that waits in the node's own send queue, behind replies to a peer that stopped reading, is not
-/// overdue: its deadline runs from when it is written. Another advertiser is not asked for the block while it waits,
-/// and once the peer reads again it gets the request and delivers the block. Block requests are not timed out here
-/// (a long active_ignored_request_timeout)
-BOOST_AUTO_TEST_CASE( block_request_in_our_send_queue_not_overdue_test )
+/// A block request that waits in the node's own send queue, behind replies to a peer that stopped reading, is overdue
+/// GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS after it was made, not at the first request's shorter deadline, which runs
+/// from when a request is written: the other advertiser is asked then, and delivers the block, while the peer that
+/// doesn't read is deprioritized for blocks but kept. Once it reads again it gets the request and sends the block. Block
+/// requests are not timed out here (a long active_ignored_request_timeout)
+BOOST_AUTO_TEST_CASE( block_request_to_peer_not_reading_asked_elsewhere_test )
 {
   const uint32_t synced = 300;
   const std::vector< block_ptr > chain = generate_chain( synced + 1 );
@@ -6129,26 +6197,30 @@ BOOST_AUTO_TEST_CASE( block_request_in_our_send_queue_not_overdue_test )
     }
     BOOST_REQUIRE_MESSAGE( unchanged >= 5, "the node kept writing to a peer that doesn't read" );
 
+    const fc::time_point advertised = fc::time_point::now();
     stalled->advertise( block_message_type, { id } );
     // asked after GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS, its request waits behind the replies
-    fc::usleep( fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + 500 ) );
+    fc::usleep( fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + 300 ) );
     other->advertise( block_message_type, { id } );
-    fc::usleep( fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS * 3 ) );
-    BOOST_CHECK_EQUAL( times_requested( *other, id ), 0u );
-    BOOST_CHECK_EQUAL( get_block_num(), synced );
+    BOOST_REQUIRE_MESSAGE( head_reaches( synced + 1 ), "head is " << get_block_num() );
+    BOOST_CHECK_EQUAL( times_requested( *other, id ), 1u );
+    const fc::microseconds asked_after = first_request_time( *other, id ) - advertised;
+    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 100 ).count() );
+    BOOST_CHECK_MESSAGE( asked_after < fc::milliseconds( GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS + GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1500 ),
+                         "the other advertiser was asked " << asked_after.count() / 1000 << " ms after the block was advertised" );
     BOOST_REQUIRE( !stalled->closed() );
+    BOOST_CHECK( peer_info( *stalled )[ "block_fetching_deprioritized" ].as_bool() );
 
     reads = true;
-    BOOST_REQUIRE_MESSAGE( head_reaches( synced + 1 ), "head is " << get_block_num() );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *stalled, id ) != 0; }, reply_timeout ) );
     BOOST_CHECK_EQUAL( times_requested( *stalled, id ), 1u );
-    BOOST_CHECK_EQUAL( times_requested( *other, id ), 0u );
     require_kept( *stalled );
     require_kept( *other );
   } );
 }
 
 /// An honest peer on the node's own slow download link (its bytes coming steadily for 2 s, as a 2 MiB block's do over
-/// 10 Mbit/s) asked for a block first: its copy is still arriving at the first request's deadline, 1 s, at a rate that
+/// 10 Mbit/s) asked for a block first: its copy is still arriving at the first request's deadline, 0.4 s, at a rate that
 /// completes it well within the request timeout, so the node waits for it rather than asking the other advertiser,
 /// which is never asked
 BOOST_AUTO_TEST_CASE( slow_copy_still_arriving_fetched_once_test )
@@ -6181,7 +6253,7 @@ BOOST_AUTO_TEST_CASE( slow_copy_still_arriving_fetched_once_test )
 }
 
 /// A peer on the node's slow link asked for two blocks in one request sends the first slowly (its bytes coming over 4 s):
-/// that copy holds the first block only, so the second is asked of the other advertiser at its first deadline, 1 s,
+/// that copy holds the first block only, so the second is asked of the other advertiser at its first deadline, 0.4 s,
 /// while the first is still arriving, not once the copy of the first is complete
 BOOST_AUTO_TEST_CASE( block_arriving_holds_only_the_first_written_request_test )
 {
@@ -6210,6 +6282,96 @@ BOOST_AUTO_TEST_CASE( block_arriving_holds_only_the_first_written_request_test )
       BOOST_CHECK_LT( ( first_request_time( *other, id( 8 ) ) - asked ).count(), download_time.count() / 2 );
     BOOST_CHECK_EQUAL( get_block_num(), 6u );
     BOOST_CHECK_EQUAL( times_requested( *other, id( 7 ) ), 0u );
+  } );
+}
+
+/// A proven peer that advertises every block first and holds each one it is asked for 0.875 s delays a block only to
+/// the first request's deadline (GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS): the proven peer that advertised it next
+/// and answers at once is asked then. The held copy comes late while the other peer had the block, so the holding peer
+/// is deprioritized and a slow source (its block_delivery_ms above the deadline): it is no longer asked first, and the
+/// later blocks come from the other peer at once. Neither is struck or disconnected
+BOOST_AUTO_TEST_CASE( holding_first_block_source_replaced_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 11 );
+  const fc::microseconds held_for = fc::milliseconds( 875 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    // each delivers a block, so both are proven sources
+    auto holding = connect_live_peer( "first advertiser holding every block", chain );
+    holding->advertise( block_message_type, { id( 6 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 6 ), "head is " << get_block_num() );
+    auto prompt = connect_live_peer( "second advertiser answering at once", chain );
+    prompt->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+    holding->answer_after( fetch_items_message_type, held_for );
+
+    for( uint32_t num = 8; num <= 11; ++num )
+    {
+      BOOST_TEST_CONTEXT( "block " << num )
+      {
+        const fc::time_point advertised = fc::time_point::now();
+        holding->advertise( block_message_type, { id( num ) } );
+        fc::usleep( fc::milliseconds( 50 ) );
+        prompt->advertise( block_message_type, { id( num ) } );
+        BOOST_REQUIRE_MESSAGE( head_reaches( num ), "head is " << get_block_num() );
+        const fc::microseconds took = fc::time_point::now() - advertised;
+        BOOST_CHECK_MESSAGE( took < fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS + 350 ),
+                             "the block arrived " << took.count() / 1000 << " ms after it was first advertised" );
+        BOOST_CHECK_EQUAL( times_requested( *prompt, id( num ) ), 1u );
+        if( num > 8 )
+          BOOST_CHECK_EQUAL( times_requested( *holding, id( num ) ), 0u );
+        // a held copy has come
+        fc::usleep( held_for + fc::milliseconds( 300 ) );
+      }
+    }
+    const fc::variant_object info = peer_info( *holding );
+    BOOST_CHECK( info[ "block_fetching_deprioritized" ].as_bool() );
+    BOOST_CHECK_GT( info[ "block_delivery_ms" ].as_int64(), int64_t( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS ) );
+    BOOST_CHECK_EQUAL( info[ "withholding_strikes" ].as_uint64(), 0u );
+    const fc::variant_object prompt_info = peer_info( *prompt );
+    BOOST_CHECK_LT( prompt_info[ "block_delivery_ms" ].as_int64(), int64_t( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS ) );
+    BOOST_CHECK( !prompt_info[ "block_fetching_deprioritized" ].as_bool() );
+    require_kept( *holding );
+    require_kept( *prompt );
+  } );
+}
+
+/// A proven peer on the node's slow link whose copy of a block stops arriving three quarters of the way: the copy
+/// holds the block past the first request's deadline while its bytes come, and once none came for
+/// GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS the other advertiser is asked and delivers it, well before the stalled
+/// copy's mean rate would release the block (about 5 s after the request)
+BOOST_AUTO_TEST_CASE( stalled_block_transfer_rerequested_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 7 );
+  const fc::microseconds download_time = fc::seconds( 2 );
+  const fc::microseconds stalls_after = fc::milliseconds( 1500 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, 5 );
+    const auto id = [&]( uint32_t num ) { return item_hash_t( chain[ num - 1 ]->get_block_id() ); };
+    throttling_relay link( peer_thread, node_endpoint() );
+    auto slow = connect_proven_peer_through( link, "peer whose transfer stalls", chain, 6 );
+    auto other = connect_live_peer( "other advertiser", chain );
+
+    stream_through( link, chain[ 6 ], download_time );
+    slow->advertise( block_message_type, { id( 7 ) } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *slow, id( 7 ) ) != 0; }, reply_timeout ) );
+    other->advertise( block_message_type, { id( 7 ) } );
+    const fc::time_point asked = first_request_time( *slow, id( 7 ) );
+    fc::usleep( asked + stalls_after - fc::time_point::now() );
+    BOOST_REQUIRE_EQUAL( times_requested( *other, id( 7 ) ), 0u );
+    link.throttle( 16, fc::seconds( 60 ) );
+    BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
+
+    BOOST_CHECK_EQUAL( times_requested( *other, id( 7 ) ), 1u );
+    const fc::microseconds other_asked_after = first_request_time( *other, id( 7 ) ) - asked;
+    BOOST_CHECK_GE( other_asked_after.count(), ( stalls_after + fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 200 ) ).count() );
+    BOOST_CHECK_MESSAGE( other_asked_after < stalls_after + fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS + 1000 ),
+                         "the other advertiser was asked " << other_asked_after.count() / 1000 << " ms after the stalled peer" );
   } );
 }
 
@@ -6365,6 +6527,55 @@ BOOST_AUTO_TEST_CASE( rejected_transaction_does_not_clear_strikes_test )
     peer->provide( { valid } );
     peer->advertise( { valid->get_legacy_transaction_message_hash() } );
     BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( valid->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+    BOOST_CHECK( wait_until( [&]() { return peer_info( *peer )[ "withholding_strikes" ].as_uint64() == 0; }, reply_timeout ) );
+    require_kept( *peer );
+  } );
+}
+
+/// A fast-confirm the chain ignores (from a witness off the schedule), delivered under the id the peer advertised, is
+/// no delivery: it doesn't clear the strike the peer took for answering item_not_available, and the peer is kept. One
+/// the chain records does
+BOOST_AUTO_TEST_CASE( ignored_fast_confirm_does_not_clear_strikes_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+
+    auto peer = make_peer( "peer with a strike" );
+    peer->hello().keeps_transactions_by_time = true;
+    peer->stop_withholding();
+    connect_active( *peer );
+    auto holder = make_peer( "peer delivering what the first one withheld" );
+    connect_active( *holder );
+    const full_transaction_ptr missed = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ), "missed",
+                                                       get_default_expiration() );
+    peer->advertise( { missed->get_legacy_transaction_message_hash() } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( missed->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+    holder->provide( { missed } );
+    holder->advertise( { missed->get_legacy_transaction_message_hash() } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer_info( *peer )[ "withholding_strikes" ].as_uint64() == 1; }, reply_timeout ) );
+    // demoted for transactions meanwhile
+    fc::usleep( fc::seconds( GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC + 1 ) );
+
+    witness_block_approve_operation unscheduled;
+    unscheduled.witness = "nobody";
+    unscheduled.block_id = head_block_id();
+    const full_transaction_ptr ignored = build_transaction( unscheduled, get_default_expiration() );
+    peer->provide( { ignored } );
+    peer->advertise( { ignored->get_legacy_transaction_message_hash() } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( ignored->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
+    fc::usleep( fc::seconds( 1 ) );
+    BOOST_CHECK_EQUAL( peer_info( *peer )[ "withholding_strikes" ].as_uint64(), 1u );
+
+    witness_block_approve_operation ahead;
+    ahead.witness = HIVE_INIT_MINER_NAME;
+    ahead.block_id = fake_block_id( get_block_num() + 2, "recorded approval" );
+    const full_transaction_ptr recorded = build_transaction( ahead, get_default_expiration() );
+    peer->provide( { recorded } );
+    peer->advertise( { recorded->get_legacy_transaction_message_hash() } );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->was_requested( recorded->get_legacy_transaction_message_hash() ); }, reply_timeout ) );
     BOOST_CHECK( wait_until( [&]() { return peer_info( *peer )[ "withholding_strikes" ].as_uint64() == 0; }, reply_timeout ) );
     require_kept( *peer );
   } );
@@ -7339,7 +7550,7 @@ BOOST_AUTO_TEST_CASE( relaxed_connection_gives_way_at_maximum_connections_test )
 
 /// Category 2 (fallback), D9, D12: a block the node asked one peer for is fetched from another peer that
 /// advertised it too when the first one doesn't deliver it: when it ignores the request (the other peer is asked
-/// once GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS, 1 s, passes, before active_ignored_request_timeout, 2 s here, ends
+/// once GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS, 0.4 s, passes, before active_ignored_request_timeout, 2 s here, ends
 /// the silent peer's connection), when it answers item_not_available (it is kept), and when it sends a copy whose
 /// body doesn't match the header (it is disconnected, #999, and the block is fetched again from the other peer, #1001)
 BOOST_AUTO_TEST_CASE( block_fallback_test )
@@ -7363,7 +7574,7 @@ BOOST_AUTO_TEST_CASE( block_fallback_test )
     BOOST_CHECK( silent->wait_closed( reply_timeout ) );
     BOOST_CHECK_EQUAL( times_requested( *backup, id( 6 ) ), 1u );
     const fc::microseconds asked_after = first_request_time( *backup, id( 6 ) ) - first_request_time( *silent, id( 6 ) );
-    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS - 100 ).count() );
+    BOOST_CHECK_GE( asked_after.count(), fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS - 100 ).count() );
     BOOST_CHECK_LT( asked_after.count(), timeout.count() );
 
     auto empty_handed = make_peer( "empty-handed advertiser" );
@@ -7377,8 +7588,8 @@ BOOST_AUTO_TEST_CASE( block_fallback_test )
 
     auto corrupting = make_peer( "corrupting advertiser" );
     corrupting->provide_blocks( { with_corrupted_body( chain[ 7 ] ) } );
-    // the backup advertises the block while the corrupted copy is on its way
-    corrupting->answer_after( fetch_items_message_type, fc::milliseconds( 500 ) );
+    // the backup advertises the block while the corrupted copy is on its way, which comes before the backup is asked
+    corrupting->answer_after( fetch_items_message_type, fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS / 2 ) );
     connect_active( *corrupting );
     corrupting->advertise( block_message_type, { id( 8 ) } );
     BOOST_REQUIRE( wait_until( [&]() { return times_requested( *corrupting, id( 8 ) ) != 0; }, reply_timeout ) );
@@ -7409,8 +7620,8 @@ BOOST_AUTO_TEST_CASE( body_mismatch_at_head_height_demotes_test )
 
     auto corrupting = make_peer( "relay of a corrupted side-branch block" );
     corrupting->provide_blocks( { with_corrupted_body( fork[ 5 ] ) } );
-    // the backup advertises the block while the corrupted copy is on its way
-    corrupting->answer_after( fetch_items_message_type, fc::milliseconds( 500 ) );
+    // the backup advertises the block while the corrupted copy is on its way, which comes before the backup is asked
+    corrupting->answer_after( fetch_items_message_type, fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS / 2 ) );
     connect_active( *corrupting );
     corrupting->advertise( block_message_type, { side_block } );
     BOOST_REQUIRE( wait_until( [&]() { return times_requested( *corrupting, side_block ) != 0; }, reply_timeout ) );
