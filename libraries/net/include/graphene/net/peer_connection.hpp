@@ -371,8 +371,14 @@ namespace graphene { namespace net
       fc::time_point_sec last_block_time_delegate_has_seen;
       bool inhibit_fetching_sync_blocks = false;
       // until then no block ids and no sync blocks are asked of this peer: the client did not store one of its sync
-      // blocks for the budget of unchecked sync blocks (see node_configuration::sync_block_budget_pause_seconds)
+      // blocks (see node_configuration::sync_block_budget_pause_seconds)
       fc::time_point sync_paused_until;
+      // the token the client holds this peer's unchecked sync blocks by (node_impl::sync_token_of()); 0 until it has one
+      uint64_t sync_token = 0;
+      // whether the client may hold unchecked sync blocks of this peer, and when it last kept one, or sync with the
+      // peer last resumed (see node_configuration::sync_blocks_stall_seconds)
+      bool holds_sync_blocks = false;
+      fc::time_point last_sync_block_kept_time;
       // the long synopses this peer sent us recently (see GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS)
       graphene::net::long_synopses long_synopses_received;
       // a sync block of this peer's was on a fork older than our undo history allows us to switch to: sync blocks are

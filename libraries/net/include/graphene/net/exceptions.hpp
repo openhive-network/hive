@@ -38,7 +38,8 @@ namespace graphene { namespace net {
    FC_DECLARE_DERIVED_EXCEPTION( peer_needs_pruned_blocks,              graphene::net::net_exception, 90008, "peer needs blocks that we have pruned" )
    FC_DECLARE_DERIVED_EXCEPTION( synopsis_reference_point_pruned,       graphene::net::net_exception, 90009, "block our synopsis would start from has been pruned" )
    FC_DECLARE_DERIVED_EXCEPTION( block_body_mismatch_exception,         graphene::net::net_exception, 90010, "block body does not match its header" )
-   // a sync block was not stored: the unchecked sync blocks the client holds are at their budget
-   FC_DECLARE_DERIVED_EXCEPTION( sync_block_budget_exception,           graphene::net::unlinkable_block_exception, 90011, "unchecked sync blocks at their budget" )
+   // a sync block was not stored: the client holds as many unchecked sync blocks of the connection that delivered it as
+   // it may, or its parent is not stored
+   FC_DECLARE_DERIVED_EXCEPTION( sync_block_refused_exception,          graphene::net::unlinkable_block_exception, 90011, "unchecked sync block not stored" )
 
 } }

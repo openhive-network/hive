@@ -87,8 +87,10 @@ struct node_configuration
    uint32_t maximum_number_of_sync_blocks_to_prefetch = GRAPHENE_NET_MAX_NUMBER_OF_BLOCKS_TO_PREFETCH;
    uint32_t maximum_blocks_per_peer_during_syncing = GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING;
    int64_t active_ignored_request_timeout_microseconds = 6000000;
-   /** seconds sync with a peer pauses when its sync block was not stored for the client's budget of unchecked sync blocks */
+   /** seconds sync with a peer pauses when the client did not store its sync block (unchecked sync blocks at a bound) */
    uint32_t sync_block_budget_pause_seconds = GRAPHENE_NET_DEFAULT_SYNC_BLOCK_BUDGET_PAUSE_SEC;
+   /** seconds the client keeps a peer's unchecked sync blocks while it keeps none more of them and sync is not paused */
+   uint32_t sync_blocks_stall_seconds = GRAPHENE_NET_DEFAULT_SYNC_BLOCKS_STALL_SEC;
    /** how long, at most, transaction traffic queued for a peer waits for more to share its socket write; 0 = no wait */
    int64_t transaction_flush_delay_microseconds = 1000;
    /** how long, at least, between two runs of the fetch items loop that only transactions trigger; 0 = no minimum */
@@ -121,6 +123,7 @@ FC_REFLECT(graphene::net::node_configuration,
    (maximum_blocks_per_peer_during_syncing)
    (active_ignored_request_timeout_microseconds)
    (sync_block_budget_pause_seconds)
+   (sync_blocks_stall_seconds)
    (transaction_flush_delay_microseconds)
    (fetch_items_minimum_interval_microseconds)
    (maximum_transactions_in_flight)

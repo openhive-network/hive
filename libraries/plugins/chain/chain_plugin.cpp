@@ -72,10 +72,17 @@ using summary_type = hive::utilities::benchmark_dumper::summary_type;
 
 #define NUM_THREADS 1
 
+/// a request to remove the unchecked sync blocks a connection holds (see chain_plugin::queue_sync_blocks_discard())
+struct sync_blocks_discard_request
+{
+  uint64_t sync_peer = 0;
+};
+
 typedef fc::static_variant<
   std::shared_ptr< p2p_block_flow_control >,
   std::shared_ptr< transaction_flow_control >,
-  std::shared_ptr< generate_block_flow_control >
+  std::shared_ptr< generate_block_flow_control >,
+  std::shared_ptr< sync_blocks_discard_request >
 > write_request_ptr;
 
 struct write_context
@@ -561,6 +568,12 @@ struct chain_plugin_impl::write_request_visitor
         "Unexpected exception while generating block."), std::current_exception() ) );
     }
     generate_block_ctrl->on_worker_done( cp.theApp );
+    return last_block_number;
+  }
+
+  uint32_t operator()( std::shared_ptr< sync_blocks_discard_request > discard_request )
+  {
+    cp.default_block_writer->discard_sync_blocks( discard_request->sync_peer );
     return last_block_number;
   }
 };
@@ -1888,7 +1901,7 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("rc-stats-report-type", bpo::value<string>()->default_value( "REGULAR" ), "Level of detail of daily RC stat reports: NONE, MINIMAL, REGULAR, FULL. Default REGULAR." )
       ("rc-stats-report-output", bpo::value<string>()->default_value( "ILOG" ), "Where to put daily RC stat reports: DLOG, ILOG, NOTIFY, LOG_NOTIFY, JSONL. Default ILOG. JSONL puts output to rc_stats.jsonl" )
       ("block-log-split", bpo::value<int>()->default_value( 9999 ), "Whether the block log should be single file (-1), not used at all & keeping only head block in memory (0), or split into files each containing 1M blocks & keeping N full million latest blocks (N). Default 9999." )
-      ("sync-unchecked-blocks-budget", bpo::value<string>()->default_value( "256M" ), "Memory, by serialized block size, the blocks received while syncing from a peer may take in all while they wait, on a branch other than ours that the peer showed to be longer than ours, for the node to switch to that branch and check their producer signatures against it. Such blocks are kept at most 4 at one height among themselves, but are not held to the other bounds of unchecked blocks (their total count, and their height above the head). The node switches to the branch as soon as what is stored of it is longer than ours, and only that frees the budget, so a split whose blocks from the fork point to one block above our head take more than the budget can't be switched to until the budget is raised; past the budget a sync block is not stored, sync with the peer pauses and is tried again later, and a warning is logged. At least the largest block size (2M). Default 256M." )
+      ("sync-unchecked-blocks-budget", bpo::value<string>()->default_value( "256M" ), "Memory, by serialized block size, the blocks received while syncing from peers may take in all while they wait, on a branch other than ours, for the node to switch to that branch and check their producer signatures against it. Each peer holds the blocks it delivered: at most 4 at one height, and at most its share of the budget (the budget divided by the number of peers holding such blocks, but at least 8M), and not held to the other bounds of unchecked blocks (their total count, and their height above the head). A peer's blocks go when it disconnects, stops adding to them or lists a chain no longer than ours. The node switches to the branch as soon as what is stored of it is longer than ours, so a split whose blocks from the fork point to one block above our head take more than one peer's share can't be switched to until the budget is raised or fewer peers sync; past it a sync block is not stored, sync with that peer pauses and is tried again later, and a warning is logged. At least the largest block size (2M). Default 256M." )
       ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
       ("rc-flood-relay-percent", bpo::value<uint16_t>()->default_value( 75 ), "Percentage of the RC flood level (rc-flood-level + 1 full blocks of pending) beyond which the pending this node relayed "
@@ -2589,6 +2602,14 @@ void chain_plugin::set_block_release_callback( std::function< void( const std::s
 bool chain_plugin::is_unchecked_block( const block_id_type& id ) const
 {
   return my->default_block_writer->is_unchecked_block( id );
+}
+
+void chain_plugin::queue_sync_blocks_discard( uint64_t sync_peer )
+{
+  auto cxt = std::make_shared< write_context >();
+  cxt->req_ptr = std::make_shared< sync_blocks_discard_request >( sync_blocks_discard_request{ sync_peer } );
+  // the sync blocks a connection delivered are queued there too, so it comes after them
+  my->add_to_priority_write_queue( cxt );
 }
 
 bool chain_plugin::push_block( const block_flow_control& block_ctrl, uint32_t skip )
