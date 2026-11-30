@@ -403,6 +403,10 @@ namespace graphene { namespace net
       // sources are ranked by it, and it says whether the peer is a slow source (see choose_block_source(),
       // is_slow_block_source())
       block_delivery_average block_delivery_time;
+      // how many times in a row a block was asked of a slow source once GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS had
+      // passed without this peer, which set the measure of slow sources, advertising it (see
+      // GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES); back to 0 when it advertises a block within that wait
+      uint32_t faster_block_source_waits_missed = 0;
       // the highest number of a block this peer advertised to us that we had already; such advertisements are not
       // recorded in block_inventory_peer_advertised_to_us, but say the peer had the block (see end_peer_expansion())
       uint32_t highest_known_block_advertised = 0;

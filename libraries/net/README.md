@@ -62,10 +62,11 @@ the lowest running average delivery time first (`block_delivery_average`: reques
 `BLOCK_DELIVERY_AVERAGE_WEIGHT`, counted only for blocks another peer advertised too, moving halfway towards the median
 of the connected proven peers' averages every `BLOCK_FETCHING_DEMOTION_SEC` without a copy). A slow source is one whose
 average is more than `SLOW_BLOCK_SOURCE_FACTOR` times that of the fastest connected proven peer plus
-`SLOW_BLOCK_SOURCE_MARGIN_MS`. A block nobody was asked for yet goes to a peer that never delivered one, or a
-deprioritized one, only after `PROVEN_BLOCK_SOURCE_WAIT_MS`, and to a slow source only after
-`FASTER_BLOCK_SOURCE_WAIT_MS` while a proven peer that is not slow is connected, so a better peer that advertises it
-meanwhile is asked instead. A block is re-asked of another advertiser when its requests pass their deadlines
+`SLOW_BLOCK_SOURCE_MARGIN_MS`; a peer that let `FASTER_BLOCK_SOURCE_WAIT_MS` pass without advertising the block waited
+for `FASTER_BLOCK_SOURCE_MISSES` (3) blocks in a row sets that measure no more until it advertises a block within that
+wait. A block nobody was asked for yet goes to a peer that never delivered one, or a deprioritized one, only after
+`PROVEN_BLOCK_SOURCE_WAIT_MS` (at once while no proven peer that is not deprioritized is connected), and to a slow
+source only after `FASTER_BLOCK_SOURCE_WAIT_MS`, so a better peer that advertises it meanwhile is asked instead. A block is re-asked of another advertiser when its requests pass their deadlines
 (`rerequest_overdue_blocks()`: 0.4 s for the first (`SECOND_BLOCK_SOURCE_DEADLINE_MS`), 1 s for the second, doubling
 after; asked at 0.4 and 1.4 s, and with `MAX_OUTSTANDING_REQUESTS_PER_BLOCK` (3) outstanding the next only once the
 first request is past the request timeout, at 6 s by default). Deadlines run from when a request was written; one still in our
@@ -840,8 +841,9 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR` | `2` | times | a peer whose delivery average is more than this times the fastest connected proven peer's, plus the margin, is a slow source | reasoned |
 | `GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS` | `50` | ms | added to the slow-source bound so peers that differ by jitter are not slow next to each other | reasoned |
 | `GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS` | `100` | ms | first request for a block advertised only by slow sources waits this long for a proven peer that is not slow | reasoned |
+| `GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES` | `3` | blocks | a peer that let the faster-source wait pass without advertising the block this many times in a row no longer sets the slow-source measure, until it advertises a block within the wait | reasoned |
 | `GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK` | `3` | requests | concurrent requests for one block | reasoned |
-| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block advertised only by unproven or deprioritized peers waits this long for a proven advertiser | reasoned |
+| `GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS` | `250` | ms | first request for a block advertised only by unproven or deprioritized peers waits this long for a proven advertiser; no wait while no proven peer that is not deprioritized is connected | reasoned |
 
 #### Withholding
 

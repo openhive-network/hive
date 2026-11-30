@@ -954,10 +954,21 @@
 // Basis: reasoned.
 #define GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS                   100
 
+// a peer that set the measure of slow sources (GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR) and let
+// GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS pass without advertising the block waited for, this many blocks in a row, sets
+// it no more, until it advertises a block within that wait of when the block was first advertised to us (when it was
+// queued to be fetched, or first requested); the next fastest proven peer sets it meanwhile, if any.  A peer that
+// delivers fast but advertises blocks late (one on our LAN that relays them only after a remote peer did) so costs
+// this many waits, not one on every block
+// Basis: reasoned.
+#define GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES                    3
+
 // a block nobody was asked for yet is asked of a peer that never delivered us a block on its connection, or that is
 // deprioritized for block fetching, only this long after the block was queued to be fetched (when a peer first
 // advertised it), so a proven peer that advertises it within that time is asked instead (see judge_fetch_candidate()).
 // Advertisements of a new block reach us from our peers within about one hop's latency of each other, well inside it.
+// There is no wait while no connected peer that delivered us a block is out of deprioritization: there is no one to
+// wait for (on a slow link every peer may be deprioritized by its late copies).
 // Basis: reasoned.
 #define GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS                   250
 
