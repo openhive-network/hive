@@ -422,26 +422,40 @@ before.
 ## The peer database
 
 `peer_database` holds at most `MAX_PEERDB_SIZE` records (1000), in memory as in `peers.json`; the bound holds as each
-record is stored (`update_entry()`). A record is verified once we dialed its endpoint and it answered
-(`number_of_successful_connection_attempts`); a completed handshake on a connection the peer opened verifies nothing.
-Each record keeps `last_learned_time`, when this node last learned of the endpoint by its own clock (when it was first
-stored, or its `last_seen_time` advanced), and its `source`, the address of the peer that gave it to us in an address
-message or connected to us from it, as first stored. A new endpoint past the bound takes the place of the record
-learned least recently, an unverified one first (the `last_seen_time` a peer gives orders nothing; it is never later
-than now, a time that lies ahead being stored, and loaded from the file, as now), but never that of an endpoint we hold
-a connection to (active, handshaking or closing) or one the operator configured (seed, add-node), and that of a verified
-endpoint only for another verified one; with no such place the new endpoint is not stored, kept by the guard or not.
+record is stored (`update_entry()`). A record is verified while it holds a `last_verified_time`: a connection we dialed
+to its endpoint completed the hello exchange. A key exchange alone (`number_of_successful_connection_attempts` counts
+those) verifies nothing, nor does a completed handshake on a connection the peer opened. The time is set again when
+such a connection closes after working; after `PEERDB_VERIFIED_MAX_FAILED_DIALS` (10) failed dials in a row
+(`number_of_failed_dials_since_verified`: refused, rejected, or closed before the hello exchange completed) or
+`PEERDB_VERIFIED_LIFETIME_SEC` (14 days) without a success the record is unverified again. Each record keeps
+`last_learned_time`, when this node last learned of the endpoint by its own clock (when it was first stored, or its
+`last_seen_time` advanced on an address message from a peer outside the group of its source), and its `source`, the
+address of the peer that gave it to us in an address message or connected to us from it, as first stored. A new
+endpoint past the bound takes the place of the unverified record learned least recently, then of the verified one
+verified least recently (the `last_seen_time` a peer gives orders nothing; it is never later than now, a time that lies
+ahead being stored, and loaded from the file, as now). `PEERDB_RESERVED_UNVERIFIED_SLOTS` (250) places are kept for
+unverified records: a new unverified endpoint takes a verified place while fewer unverified ones are held, else an
+unverified place only, and a new verified one takes an unverified place only while more are held. No endpoint we hold a
+connection to (active, handshaking or closing) or the operator configured (seed, add-node) is evicted, and such an
+endpoint, new, takes the place of any record the guard doesn't keep, so a seed that is down at start is kept and
+redialed; with no place the new endpoint is not stored.
 
 Of the unverified records, at most `MAX_PEERDB_RECORDS_PER_SOURCE` (100) have a source in one group, an IPv4 /24 or an
-IPv6 /48; a new one past that takes the place of the group's record learned least recently that the guard doesn't
-keep, or is not stored. Records from a peer exempt from the per-host limit (`host_limit_exempt_subnets`, loopback by
-default, seeds, add-node) have no source and no share, and neither do those we came to know ourselves. The endpoint
-index is keyed with `p2p_endpoint_hash` (SipHash under the per-process key of `p2p_item_hash`); it is only searched,
-never walked.
+IPv6 /48, and at most `MAX_PEERDB_RECORDS_PER_SOURCE_NETWORK` (200) in one network, an IPv4 /16 or an IPv6 /32; a new
+one past either takes the place of the group's (network's) record learned least recently that the guard doesn't keep,
+or is not stored. Records from a peer exempt from the per-host limit (`host_limit_exempt_subnets`, loopback by default)
+have its address as their source like any other: behind a proxy that rewrites source addresses (docker-proxy,
+rootless Docker) the addresses all inbound peers give share the proxy's group. Only the endpoints the operator
+configured (seeds, add-node) and those we came to know ourselves have no source and no share. The endpoint index is
+keyed with `p2p_endpoint_hash` (SipHash under the per-process key of `p2p_item_hash`); it is only searched, never
+walked.
 
 A `peers.json` with more records than the bound, as an older build may have written, is loaded down to it: the verified
-records first, then those learned most recently (a record with no `last_learned_time` counts as learned when last
-seen), each source group at most its share. One larger than `MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed.
+records first, then those we dialed (`last_connection_attempt_time`), then those learned most recently, each source
+group and network at most its share. A record with no `last_learned_time`, as 1.28.8 and 1.28.9-rc2 write it, counts as
+learned at the earlier of its `last_seen_time` and `last_connection_attempt_time` that does not lie ahead, or at the
+load with neither; it holds no `last_verified_time` and loads unverified. One larger than
+`MAXIMUM_PEERDB_FILE_READ_SIZE` is not parsed.
 
 From an address message at most `MAX_ADDRESSES_PER_MESSAGE` addresses are taken (1000, a full peer database: released
 nodes answer an address request with their active connections, at most `maximum_number_of_connections`, 200 by

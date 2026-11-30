@@ -1329,6 +1329,8 @@ namespace graphene { namespace net {
           if (updated_peer_record)
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
+            if (active_peer->direction == peer_connection_direction::outbound)
+              record_verified_connection(*updated_peer_record);
             _potential_peer_db.update_entry(*updated_peer_record);
           }
         }
@@ -3281,11 +3283,12 @@ namespace graphene { namespace net {
     }
 
     // The source a record learned from @p peer is stored with (potential_peer_record::source): its remote address,
-    // none for a peer exempt from the per-host limit, whose records count against no share
+    // exempt from the per-host limit or not.  Behind a proxy that rewrites source addresses every inbound peer has the
+    // proxy's, and their records share its group's share; only the endpoints the operator configured have no source
     fc::optional<fc::ip::address> node_impl::get_peer_database_source(const peer_connection* peer)
     {
       const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
-      if (!remote_endpoint || is_exempt_from_host_limit(peer))
+      if (!remote_endpoint)
         return fc::optional<fc::ip::address>();
       return remote_endpoint->get_address();
     }
@@ -4526,6 +4529,13 @@ namespace graphene { namespace net {
               // failures or rejections
               updated_peer_record->number_of_failed_connection_attempts = 0;
               updated_peer_record->last_failed_time.reset();
+              // only a dial of ours completing the hello exchange verifies the endpoint: the one a peer that dialed us
+              // is recorded under is its word
+              if (originating_peer->direction == peer_connection_direction::outbound)
+              {
+                record_verified_connection(*updated_peer_record);
+                originating_peer->dial_outcome_recorded = true;
+              }
               _potential_peer_db.update_entry(*updated_peer_record);
             }
           }
@@ -5780,6 +5790,12 @@ namespace graphene { namespace net {
         if (updated_peer_record)
         {
           originating_peer->record_connection_closed_in(*updated_peer_record);
+          // a dial of ours closed before its hello exchange completed (after the key exchange, say) failed
+          if (originating_peer->direction == peer_connection_direction::outbound && !originating_peer->dial_outcome_recorded)
+          {
+            record_failed_dial(*updated_peer_record);
+            originating_peer->dial_outcome_recorded = true;
+          }
           _potential_peer_db.update_entry(*updated_peer_record);
         }
       }
@@ -5800,6 +5816,9 @@ namespace graphene { namespace net {
           if (updated_peer_record)
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
+            // an active connection of ours worked until now
+            if (originating_peer->direction == peer_connection_direction::outbound)
+              record_verified_connection(*updated_peer_record);
             _potential_peer_db.update_entry(*updated_peer_record);
           }
         }
@@ -6519,6 +6538,11 @@ namespace graphene { namespace net {
       updated_peer_record->last_failed_time = updated_peer_record->last_connection_attempt_time;
       if (updated_peer_record->number_of_failed_connection_attempts < counted_at_most)
         updated_peer_record->number_of_failed_connection_attempts++;
+      if (peer->direction == peer_connection_direction::outbound && !peer->dial_outcome_recorded)
+      {
+        record_failed_dial(*updated_peer_record);
+        peer->dial_outcome_recorded = true;
+      }
       _potential_peer_db.update_entry(*updated_peer_record);
     }
 
@@ -8809,6 +8833,11 @@ namespace graphene { namespace net {
         potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
         updated_peer_record.last_connection_disposition = last_connection_failed;
         updated_peer_record.number_of_failed_connection_attempts++;
+        if (!new_peer->dial_outcome_recorded)
+        {
+          record_failed_dial(updated_peer_record);
+          new_peer->dial_outcome_recorded = true;
+        }
         updated_peer_record.last_failed_time = fc::time_point::now();
         if (new_peer->connection_closed_error)
           updated_peer_record.last_error = *new_peer->connection_closed_error;

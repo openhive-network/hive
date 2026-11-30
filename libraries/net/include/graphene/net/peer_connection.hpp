@@ -311,6 +311,9 @@ namespace graphene { namespace net
       /** whether the close described by connection_closed_error is a failure; an unrecorded reason
           means the connection dropped unexpectedly, which is one */
       bool connection_closed_by_failure = true;
+      /// on a connection we dialed: its outcome is in the peer database record of the endpoint, its hello exchange
+      /// completed (record_verified_connection()) or a failure counted (record_failed_dial()), once for the dial
+      bool dial_outcome_recorded = false;
 
       fc::time_point get_connection_time()const { return _message_connection.get_connection_time(); }
       fc::time_point get_connection_terminated_time()const { return connection_terminated_time; }

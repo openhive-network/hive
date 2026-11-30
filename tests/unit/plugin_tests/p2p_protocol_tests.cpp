@@ -1202,6 +1202,43 @@ BOOST_AUTO_TEST_CASE( completed_handshake_clears_failure_time_test )
   } );
 }
 
+/// A dial that completes the key exchange and is then rejected leaves the record unverified, the key exchange counted;
+/// a dial completing the hello exchange verifies it
+BOOST_AUTO_TEST_CASE( key_exchange_alone_verifies_no_record_test )
+{
+  const uint32_t retry = 2;
+  start_node( R"("peer_connection_retry_timeout":)" + std::to_string( retry ) );
+  run( [&]()
+  {
+    auto rejecting = make_peer( "peer rejecting the node's hello" );
+    reject_hello_of_node( *rejecting, rejection_reason_code::not_accepting_connections );
+    const fc::ip::endpoint endpoint = rejecting->listen();
+    p2p().add_node( endpoint );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return rejecting->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( rejecting->wait_closed( reply_timeout ) );
+    BOOST_REQUIRE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && record->number_of_failed_connection_attempts != 0;
+    }, reply_timeout ) );
+    const potential_peer_record rejected = *record_of( p2p(), endpoint );
+    BOOST_CHECK_GE( rejected.number_of_successful_connection_attempts, 1u );
+    BOOST_CHECK( !is_verified( rejected ) );
+    BOOST_CHECK_GE( rejected.number_of_failed_dials_since_verified, 1u );
+    rejecting.reset();
+
+    auto again = make_peer( "peer listening again" );
+    again->listen( endpoint.port() );
+    BOOST_REQUIRE_MESSAGE( again->wait_for( fetch_blockchain_item_ids_message_type, fc::seconds( 2 * retry + GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC + 10 ) ),
+                           "the node did not dial the peer again" );
+    BOOST_CHECK( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+      return record && is_verified( *record ) && record->number_of_failed_dials_since_verified == 0;
+    }, reply_timeout ) );
+  } );
+}
+
 /// A8: a second connection from a node id that is already connected, with that node's key, is rejected as
 /// already_connected, and the first connection survives. Of two connections between the same ids, the node with the
 /// lower id keeps the choice: the peer's id here orders after the node's, so the node rejects (#932).
@@ -7967,8 +8004,9 @@ BOOST_AUTO_TEST_CASE( address_exchange_test )
 }
 
 /// Of an address message the node takes GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE addresses, and from one peer at most
-/// GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE in a minute; the rest it ignores, and keeps the connection. Its peer
-/// database stays at GRAPHENE_NET_MAX_PEERDB_SIZE records, keeping those of a connected peer and of an add-node target
+/// GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE in a minute; the rest it ignores, and keeps the connection. Of those
+/// taken its peer database holds the share of the peer's group (the peer exempt from the per-host limit as it is on
+/// loopback), the newest, keeping the records of the connected peer and of an add-node target
 BOOST_AUTO_TEST_CASE( address_messages_over_the_caps_test )
 {
   start_node();
@@ -8024,7 +8062,11 @@ BOOST_AUTO_TEST_CASE( address_messages_over_the_caps_test )
     BOOST_REQUIRE( wait_until( [&]() { return known().count( second[ cap - 1 ] ) != 0; }, reply_timeout ) );
 
     const std::set< fc::ip::endpoint > stored = known();
-    BOOST_CHECK_EQUAL( stored.size(), size_t( GRAPHENE_NET_MAX_PEERDB_SIZE ) );
+    size_t from_relay = 0;
+    for( const potential_peer_record& record : p2p().get_potential_peers() )
+      from_relay += record.source && *record.source == fc::ip::address( "127.0.0.1" ) && !is_verified( record ) ? 1 : 0;
+    BOOST_CHECK_EQUAL( from_relay, size_t( GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE ) );
+    BOOST_CHECK( stored.count( second[ cap - 1 ] ) );
     BOOST_CHECK( stored.count( configured ) );
     BOOST_CHECK( stored.count( relay_endpoint ) );
     for( uint32_t i = cap; i < cap + over; ++i )
@@ -8101,6 +8143,100 @@ BOOST_AUTO_TEST_CASE( addresses_from_one_source_keep_to_its_share_test )
     require_kept( *second_relay );
     BOOST_CHECK( node_lists( *first_relay ) );
     BOOST_CHECK( node_lists( *second_relay ) );
+  } );
+}
+
+/// The addresses a peer exempt from the per-host limit gives (loopback is by default) take at most
+/// GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE places in the peer database, the share of its address's group, as any
+/// other peer's; the connection is kept
+BOOST_AUTO_TEST_CASE( addresses_from_an_exempt_peer_keep_to_its_share_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint32_t share = GRAPHENE_NET_MAX_PEERDB_RECORDS_PER_SOURCE;
+    auto relay = make_peer( "exempt peer at 127.0.0.2 giving addresses" );
+    relay->connect( node_endpoint(), "127.0.0.2" );
+    BOOST_REQUIRE_MESSAGE( relay->wait_for( fetch_blockchain_item_ids_message_type, reply_timeout ), "the node did not take up the peer" );
+
+    const uint32_t given = 3 * share;
+    address_message message;
+    for( uint32_t i = 0; i < given; ++i )
+      message.addresses.emplace_back( fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f040000 + i ) ), 40000 ), fc::time_point::now(),
+                                      fc::microseconds( 0 ), node_id_t(), peer_connection_direction::inbound, firewalled_state::not_firewalled );
+    relay->send( message );
+    const fc::ip::endpoint last( fc::ip::address( uint32_t( 0x7f040000 + given - 1 ) ), 40000 );
+    BOOST_REQUIRE( wait_until( [&]() { return record_of( p2p(), last ).valid(); }, reply_timeout ) );
+
+    size_t stored = 0;
+    for( const potential_peer_record& record : p2p().get_potential_peers() )
+      if( record.endpoint.get_address().is_ipv4() && ( uint32_t( record.endpoint.get_address() ) & 0xFFFF0000u ) == 0x7f040000u )
+      {
+        ++stored;
+        BOOST_CHECK( record.source && *record.source == fc::ip::address( "127.0.0.2" ) );
+      }
+    BOOST_CHECK_LE( stored, size_t( share ) );
+    BOOST_CHECK_GE( stored, size_t( share - 1 ) );
+    BOOST_CHECK( !record_of( p2p(), fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f040000 ) ), 40000 ) ) );
+    require_kept( *relay );
+  } );
+}
+
+/// A seed node down at start, its peer database full of verified records loaded from peers.json, is kept: its record
+/// and its failed dial are stored, and the node dials it again once it listens
+BOOST_AUTO_TEST_CASE( seed_down_at_start_kept_in_full_database_and_redialed_test )
+{
+  const uint32_t retry = 2;
+  const uint32_t bound = GRAPHENE_NET_MAX_PEERDB_SIZE;
+  const fc::path data_dir = hive::utilities::temp_directory_path() / "p2p-protocol-full-peer-database";
+  fc::remove_all( data_dir );
+  fc::create_directories( data_dir / "p2p" );
+  {
+    // loopback endpoints nobody listens at, dialed just now, so the connect loop leaves them alone for the case
+    std::vector< potential_peer_record > records;
+    for( uint32_t i = 0; i < bound; ++i )
+    {
+      potential_peer_record record( fc::ip::endpoint( fc::ip::address( uint32_t( 0x7f090000 + i ) ), 40000 ), fc::time_point::now(),
+                                    last_connection_failed );
+      record.last_connection_attempt_time = fc::time_point::now();
+      record.last_failed_time = record.last_connection_attempt_time;
+      record.number_of_successful_connection_attempts = 1;
+      record.number_of_failed_connection_attempts = 1000;
+      record_verified_connection( record );
+      records.push_back( record );
+    }
+    fc::json::save_to_file( records, data_dir / "p2p" / "peers.json" );
+  }
+  set_data_dir( data_dir.string() );
+  start_node( R"("peer_connection_retry_timeout":)" + std::to_string( retry ) );
+  run( [&]()
+  {
+    BOOST_REQUIRE_EQUAL( p2p().get_potential_peers().size(), size_t( bound ) );
+    fc::ip::endpoint seed;
+    {
+      fc::tcp_server server;
+      server.listen( fc::ip::endpoint( fc::ip::address( "127.0.0.1" ), 0 ) );
+      seed = server.get_local_endpoint();
+    }
+    p2p().add_node( seed );
+    BOOST_REQUIRE_MESSAGE( record_of( p2p(), seed ), "the seed's record was not stored" );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), seed );
+      return record && record->number_of_failed_connection_attempts != 0;
+    }, fc::seconds( 30 ) ), "the seed's failed dial was not stored" );
+    BOOST_CHECK_EQUAL( p2p().get_potential_peers().size(), size_t( bound ) );
+
+    auto listening = make_peer( "seed listening now" );
+    listening->listen( seed.port() );
+    BOOST_REQUIRE_MESSAGE( listening->wait_for( fetch_blockchain_item_ids_message_type,
+                                                fc::seconds( 4 * retry + GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC + 10 ) ),
+                           "the node did not dial the seed again" );
+    BOOST_CHECK( wait_until( [&]()
+    {
+      const fc::optional< potential_peer_record > record = record_of( p2p(), seed );
+      return record && is_verified( *record );
+    }, reply_timeout ) );
   } );
 }
 
