@@ -13,16 +13,20 @@ shared_memory_file: it was created by a build that does not record container lay
 is needed.` and exits with code 78. The block log is not affected. `doc/state-container-layouts.md` describes the
 check.
 
-The recommended upgrade is through a snapshot. Replaying the block log is the alternative.
+How to rebuild it depends on the build you come from: 1.28.10 loads a snapshot written by 1.28.9-rc2, but not one
+written by 1.28.8, whose state is defined differently. A snapshot needs free disk space of about 60 % of the state
+(`shared_memory.bin` in use plus the comment archive directory).
 
-### Through a snapshot (recommended)
+The `state_snapshot` plugin must be enabled (`plugin = state_snapshot` in `config.ini`) to dump or load a snapshot. A
+snapshot is written to and read from `<snapshot-root-dir>/<name>`; `snapshot-root-dir` defaults to `snapshot` under
+the data directory. Keep the rest of the configuration, the plugins included, the same before and after the upgrade.
+With the docker image, pass the options as arguments to the container; the data directory inside it is
+`/home/hived/datadir`.
 
-The `state_snapshot` plugin must be enabled (`plugin = state_snapshot` in `config.ini`) in both builds. A snapshot is
-written to `<snapshot-root-dir>/<name>`; `snapshot-root-dir` defaults to `snapshot` under the data directory. Keep
-the rest of the configuration, the plugins included, the same for both steps.
+### From 1.28.9-rc2: through a snapshot (recommended)
 
-1. Stop the running 1.28.8 or 1.28.9-rc2 node.
-2. Start the same old build once more, so that it writes a snapshot of its state and exits before it syncs:
+1. Stop the running 1.28.9-rc2 node.
+2. Start it once more, so that it writes a snapshot of its state and exits before it syncs:
 
    ```
    hived -d <data-dir> --dump-snapshot=pre-1.28.10 --exit-before-sync
@@ -44,13 +48,27 @@ the rest of the configuration, the plugins included, the same for both steps.
    1.28.9-rc2").
 
 The node is down from step 1 until it has caught up after step 3: for the dump, the load and the sync of the blocks
-produced meanwhile. With the docker image, pass the options as arguments to the container; the data directory inside it is
-`/home/hived/datadir`.
+produced meanwhile.
 
-### Through a replay
+### From 1.28.8
+
+1.28.10 cannot load a snapshot written by 1.28.8. Before anything else, keep a copy of the 1.28.8 state files
+(`shared_memory.bin` and the comment archive directory, `comments-rocksdb-storage`) if you may want to go back to
+1.28.8 without a replay (see "Going back to 1.28.8 or 1.28.9-rc2"). Then do one of the following:
+
+- **Replay** (fully self-verified): stop the 1.28.8 node and start 1.28.10 with `--force-replay`. It rebuilds the
+  state from your block log and then syncs. The node is down for the whole replay, which takes much longer than a
+  snapshot load.
+- **Load a published 1.28.10 snapshot**: download the official 1.28.10 snapshot (<location to be added at release>)
+  into `<snapshot-root-dir>/<name>`, stop the 1.28.8 node and start 1.28.10 with `--load-snapshot=<name>`. Your
+  existing block log must reach at least the snapshot's block. The node then syncs the rest. A downloaded snapshot is
+  state you did not compute yourself: 1.28.10 checks its invariants when it loads it, but an operator who wants a
+  fully self-verified node should replay instead. Restart later without `--load-snapshot`.
+
+### Through a replay, from either build
 
 Stop the old node and start 1.28.10 with `--force-replay`. It rebuilds the state from the block log and then syncs.
-A replay of mainnet takes much longer than a snapshot dump and load, and the node is down for all of it.
+A replay of mainnet takes much longer than a snapshot load, and the node is down for all of it.
 
 ## Block requests are capped at 200 blocks
 
@@ -190,25 +208,26 @@ ones included, never send) is first answered no more and demoted as a block sour
 
 Upgrade the backup signing node first, while the primary keeps producing:
 
-1. On the backup node, do the snapshot upgrade above and wait until it is synced and follows the head.
+1. Upgrade the backup node as above and wait until it is synced and follows the head. On 1.28.8, do it by replay or
+   from the published snapshot well before you plan to switch the key.
 2. Switch the witness's signing key to the backup node (`witness_set_properties` or `update_witness`) and check that
    it produces its blocks.
 3. Upgrade the primary node the same way, wait until it follows the head, and switch the signing key back.
 
-A node is down from the moment it is stopped until it has loaded the snapshot and caught up with the network: the
-time of the dump, plus the time of the load, plus the sync of the blocks produced meanwhile. Never let two nodes sign
-with the same key at once.
+A node is down from the moment it is stopped until it has rebuilt its state and caught up with the network. Never let
+two nodes sign with the same key at once.
 
 ## Going back to 1.28.8 or 1.28.9-rc2
 
 Do not start 1.28.8 or 1.28.9-rc2 on state that 1.28.10 created: it cannot use it. 1.28.9-rc2 refuses it and exits
 with code 78; 1.28.8 stops at an assertion and exits with code 255. To go back, give the old build state of its own:
 
-- restore the copy of `shared_memory.bin` kept from before the upgrade, or
-- load the snapshot kept from before the upgrade into the old build: `hived -d <data-dir>
-  --load-snapshot=pre-1.28.10`.
+- to 1.28.9-rc2: load the snapshot kept from before the upgrade (`hived -d <data-dir> --load-snapshot=pre-1.28.10`),
+  or a snapshot written by 1.28.10;
+- to 1.28.8: restore the copy of `shared_memory.bin` and the comment archive directory kept from before the upgrade,
+  or replay with 1.28.8. 1.28.8 cannot load a snapshot written by 1.28.10 or 1.28.9-rc2.
 
-Then the old build syncs the blocks since. Keep the pre-upgrade snapshot until you are sure.
+Then the old build syncs the blocks since. Keep the pre-upgrade copy or snapshot until you are sure.
 
 A `node_config.json` rewritten by 1.28.10 may also hold no `listen_endpoint`. A released node that reads such a
 file listens on port 0, so peers cannot dial it. Before starting a released build on the same data directory, remove
