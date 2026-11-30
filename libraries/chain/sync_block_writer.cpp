@@ -294,9 +294,41 @@ void sync_block_writer::promote_blocks( const std::vector< fork_block_check_resu
                                         std::vector< item_ptr >& released )
 {
   for( const fork_block_check_result::promoted_block& block : blocks )
-    if( _fork_db.mark_checked( block.id, block.of_other_witness ) )
+  {
+    // under the fork database's write lock: the blocks at its height as they are now, with those marked before it
+    const auto place = [&]( const item_ptr& item )
+    {
+      try
+      {
+        return place_promoted_fork_block( _db, item, block.of_other_witness,
+          _fork_db.fetch_block_by_number_unlocked( item->get_block_num() ),
+          [&]( const item_ptr& stored ) { return _fork_db.is_backed_unlocked( stored->get_block_id() ); } );
+      }
+      catch( const fc::exception& e )
+      {
+        wlog( "Keeping block ${block_id} unchecked: its place at its height can't be checked: ${e}",
+              ( "block_id", item->get_block_id() )( "e", e.to_string() ) );
+        return fork_database::promotion();
+      }
+    };
+    if( _fork_db.promote( block.id, block.of_other_witness, place ) )
       if( item_ptr item = _fork_db.fetch_block( block.id, true ) )
         released.push_back( std::move( item ) );
+  }
+}
+
+void sync_block_writer::refresh_fork_block_kinds( uint32_t common_block_num )
+{
+  try
+  {
+    _fork_block_checker.refresh_kinds( _db, common_block_num,
+      [&]( uint32_t height ) { return _fork_db.fetch_block_by_number( height ); },
+      [&]( const item_ptr& item, bool of_other_witness ) { _fork_db.set_of_other_witness( item->get_block_id(), of_other_witness ); } );
+  }
+  catch( const fc::exception& e )
+  {
+    elog( "Failed to refresh the kinds of the blocks of other branches: ${e}", ( "e", e.to_detail_string() ) );
+  }
 }
 
 bool sync_block_writer::mark_checked( const item_ptr& item, uint32_t skip )
@@ -737,6 +769,7 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
         checked_pushed_block.reset();
         pushed_block_applied = false;
       }
+      refresh_fork_block_kinds( common_block_number );
       release_blocks( checked_blocks );
       if( refuse_quietly )
       {
@@ -754,6 +787,7 @@ bool sync_block_writer::switch_forks( const block_id_type& new_head_block_id, ui
     }
   }
   ilog("done pushing blocks from new fork");
+  refresh_fork_block_kinds( common_block_number );
   release_blocks( checked_blocks );
   clear_pushed_block_release_mark();
   return true;

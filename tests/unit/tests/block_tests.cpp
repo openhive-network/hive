@@ -538,10 +538,10 @@ BOOST_AUTO_TEST_CASE( fork_database_walks_end_at_removed_parent )
   }
 }
 
-/// With the unchecked blocks at their bound in all (MAX_UNCHECKED_BLOCKS), a new unchecked block and then its child
-/// are stored: each takes the place of the oldest unchecked block no stored block builds on. A block something builds
-/// on stays while it does, and the parent of the new block stays. With the unchecked blocks of a height at their bound
-/// (MAX_UNCHECKED_BLOCKS_PER_HEIGHT), a new one there takes the place of the oldest of them.
+/// With the unchecked blocks at their bound in all (MAX_UNCHECKED_BLOCKS), a new unchecked block is stored in the place
+/// of the oldest unchecked block no checked block builds on, which goes with the unchecked block built on it; then its
+/// child, in the room that left, and the new block stays as the parent of its child. With the unchecked blocks of a
+/// height at their bound (MAX_UNCHECKED_BLOCKS_PER_HEIGHT), a new one there takes the place of the oldest of them.
 BOOST_AUTO_TEST_CASE( fork_database_makes_room_for_unchecked_blocks )
 {
   try {
@@ -579,13 +579,12 @@ BOOST_AUTO_TEST_CASE( fork_database_makes_room_for_unchecked_blocks )
     const auto needed = empty_block_on( at( 6 ), "needed" );
     push_unchecked( needed );
     BOOST_CHECK( !known( oldest_leaf ) );
-    BOOST_CHECK( known( built_on ) );
+    BOOST_CHECK( !known( built_on ) );
     BOOST_CHECK( known( filler.front() ) );
 
     const auto child = empty_block_on( needed->get_block_id(), "child" );
     push_unchecked( child );
     BOOST_CHECK( known( needed ) );
-    BOOST_CHECK( !known( built_on ) );
     BOOST_CHECK( known( filler.front() ) );
 
     // the first MAX_UNCHECKED_BLOCKS_PER_HEIGHT filler blocks are at height 10
@@ -598,6 +597,78 @@ BOOST_AUTO_TEST_CASE( fork_database_makes_room_for_unchecked_blocks )
       BOOST_CHECK( known( block ) );
     for( size_t i = fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; i < filler.size(); ++i )
       BOOST_CHECK( known( filler[ i ] ) );
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// At one height, an unchecked block a checked block builds on, and one a checked block builds on through an unchecked
+/// block, keep their places against the unchecked blocks stored after them, while the unchecked blocks no checked block
+/// builds on make room, the oldest first, each with the unchecked block built on it. Once a checked block builds on
+/// each unchecked block there, a new one is dropped.
+BOOST_AUTO_TEST_CASE( fork_database_keeps_unchecked_blocks_checked_blocks_build_on )
+{
+  try {
+    const auto root = empty_block_on( block_id_type(), HIVE_INIT_MINER_NAME );
+    std::vector< std::shared_ptr<full_block_type> > main_branch{ root };
+    fork_database fork_db;
+    fork_db.start_block( root );
+    while( main_branch.size() < 11 )
+    {
+      main_branch.push_back( empty_block_on( main_branch.back()->get_block_id(), HIVE_INIT_MINER_NAME ) );
+      fork_db.push_block( main_branch.back() );
+    }
+    const block_id_type parent = main_branch[ 4 ]->get_block_id();
+    const auto known = [&]( const std::shared_ptr<full_block_type>& block ) { return fork_db.is_known_block( block->get_block_id() ); };
+    const auto push = [&]( const std::shared_ptr<full_block_type>& block, bool unchecked )
+    {
+      BOOST_REQUIRE( fork_db.push_block( block, unchecked ) );
+      BOOST_REQUIRE_EQUAL( fork_db.is_unchecked_block( block->get_block_id() ), unchecked );
+    };
+    const auto checked_on = [&]( const std::shared_ptr<full_block_type>& block )
+    {
+      push( empty_block_on( block->get_block_id(), "checked" ), false );
+    };
+
+    // the oldest at their height
+    const auto carried = empty_block_on( parent, "carried" );
+    push( carried, true );
+    checked_on( carried );
+    const auto carried_through = empty_block_on( parent, "carriedthrough" );
+    push( carried_through, true );
+    const auto between = empty_block_on( carried_through->get_block_id(), "between" );
+    push( between, true );
+    checked_on( between );
+    std::vector< std::shared_ptr<full_block_type> > built_on_by_unchecked;
+    for( uint32_t i = 0; i + 2 < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
+    {
+      built_on_by_unchecked.push_back( empty_block_on( parent, "builton" + std::to_string( i ) ) );
+      push( built_on_by_unchecked.back(), true );
+      built_on_by_unchecked.push_back( empty_block_on( built_on_by_unchecked.back()->get_block_id(), "leaf" + std::to_string( i ) ) );
+      push( built_on_by_unchecked.back(), true );
+    }
+
+    std::vector< std::shared_ptr<full_block_type> > newcomers;
+    for( uint32_t i = 0; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
+    {
+      newcomers.push_back( empty_block_on( parent, "newcomer" + std::to_string( i ) ) );
+      push( newcomers.back(), true );
+    }
+    for( const auto& block : built_on_by_unchecked )
+      BOOST_CHECK( !known( block ) );
+    for( const auto& block : { carried, carried_through, between } )
+      BOOST_CHECK( known( block ) );
+    for( uint32_t i = 0; i < newcomers.size(); ++i )
+      BOOST_CHECK_EQUAL( known( newcomers[ i ] ), i >= newcomers.size() - 2 );
+
+    checked_on( newcomers[ newcomers.size() - 2 ] );
+    checked_on( newcomers.back() );
+    const auto dropped = empty_block_on( parent, "dropped" );
+    BOOST_CHECK( !fork_db.push_block( dropped, true ) );
+    BOOST_CHECK( !known( dropped ) );
+    for( const auto& block : { carried, carried_through, newcomers[ newcomers.size() - 2 ], newcomers.back() } )
+      BOOST_CHECK( known( block ) );
   } catch (fc::exception& e) {
     edump((e.to_detail_string()));
     throw;
@@ -3359,6 +3430,215 @@ BOOST_AUTO_TEST_CASE( long_split_with_block_of_witness_outside_top_voted_each_ro
   FC_LOG_AND_RETHROW()
 }
 
+/// A network of 21 witnesses, with one more registered without votes, splits for 12 minutes: nine of the 20 elected
+/// witnesses on one side, the other eleven and the one outside them on the other. A node of the shorter side gets the
+/// longer side's chain as sync delivers it. Before its first block by the witness outside the elected ones past the
+/// first group after the exactly checked ones (not the first of its group), the node gets, on the same parent, a block
+/// of the registered witness that passes and is stored as checked, and MAX_UNCHECKED_BLOCKS_PER_HEIGHT blocks kept
+/// unchecked, each with a block built on it. The longer side's block is stored, kept unchecked, and marked checked once
+/// the next block of its chain builds on it, the registered witness's block kept unchecked in its place; none of the
+/// blocks stored before it at its height is checked then, nor any block built on them. The node switches to that chain
+/// and ends at its head.
+BOOST_AUTO_TEST_CASE( long_split_heals_with_blocks_stored_first_at_height_of_block_outside_top_voted )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    const auto init_key = fixture1.init_account_priv_key;
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    // the clean database fixture sets the account creation fee outside of a block: set again, by an update the next
+    // block carries, it is set on the copy too
+    const HIVE_asset fee = db1.get_witness_schedule_object().median_props.account_creation_fee;
+    fixture1.set_account_creation_fee( fee );
+    fixture1.generate_block();
+    const auto carrier = fixture1.get_block_reader().head_block();
+    BOOST_REQUIRE_EQUAL( carrier->get_full_transactions().size(), 1u );
+    fixture2.set_account_creation_fee( fee, carrier->get_full_transactions().front()->get_transaction_id() );
+    const account_name_type registered = "witness01";
+    fixture1.account_create( registered, init_key.get_public_key() );
+    fixture1.witness_create( registered, init_key, "url", init_key.get_public_key(), HIVE_asset( 0 ) );
+    fixture1.generate_blocks( HIVE_MAX_WITNESSES );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const uint32_t fork_point = db1.head_block_num();
+    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
+
+    const std::set< account_name_type > top_voted = top_voted_witnesses( db1 );
+    BOOST_REQUIRE( top_voted.count( registered ) == 0 );
+    std::set< account_name_type > shorter_side;
+    std::set< account_name_type > longer_side;
+    for( const account_name_type& name : witness_names( db1 ) )
+      if( name != registered )
+        ( top_voted.count( name ) != 0 && shorter_side.size() < 9 ? shorter_side : longer_side ).insert( name );
+    BOOST_REQUIRE_EQUAL( longer_side.size(), 12u );
+    split_side shorter( fixture1, shorter_side, init_key );
+    split_side longer( fixture2, longer_side, init_key );
+    produce_split( shorter, longer, db1, 12 * 60 / HIVE_BLOCK_INTERVAL, []( uint32_t ) {} );
+    const uint32_t shorter_head_num = db1.head_block_num();
+    BOOST_REQUIRE_GT( db2.head_block_num(), shorter_head_num );
+
+    const auto block_at = [&]( uint32_t num ) { return fixture2.get_block_reader().get_block_by_number( num ); };
+    const auto is_top_voted = [&]( uint32_t num ) { return top_voted.count( block_at( num )->get_block_header().witness ) != 0; };
+    const auto group_start = []( uint32_t num ) { return ( ( num - 1 ) / HIVE_MAX_WITNESSES ) * HIVE_MAX_WITNESSES; };
+    // the honest block: below the shorter side's head with the block built on it, past the first group after the
+    // exactly checked ones, and with only blocks of top voted witnesses below it in its group
+    const uint32_t past_first_group = ( fork_point / HIVE_MAX_WITNESSES + 3 ) * HIVE_MAX_WITNESSES + 1;
+    uint32_t height = 0;
+    for( uint32_t num = past_first_group + 1; num < shorter_head_num && height == 0; ++num )
+    {
+      if( is_top_voted( num ) || num - 1 == group_start( num ) )
+        continue;
+      bool below_of_top_voted = true;
+      for( uint32_t below = num - 1; below > group_start( num ); --below )
+        below_of_top_voted = below_of_top_voted && is_top_voted( below );
+      if( below_of_top_voted )
+        height = num;
+    }
+    BOOST_REQUIRE_NE( height, 0u );
+    const auto honest = block_at( height );
+    const auto parent = block_at( height - 1 );
+
+    const auto push_in_order = [&]( uint32_t num )
+    {
+      const auto block = block_at( num );
+      existing_block_flow_control block_ctrl( block );
+      BOOST_REQUIRE_NO_THROW( fixture1.get_chain_plugin().push_block( block_ctrl ) );
+      BOOST_REQUIRE_MESSAGE( !block_ctrl.refused(), "block #" << num << " was refused" );
+      return block_ctrl.kept_unchecked();
+    };
+    for( uint32_t num = fork_point + 1; num < height; ++num )
+      push_in_order( num );
+
+    // a slot of the group's order no block of the group below holds
+    std::set< int64_t > positions;
+    for( uint32_t below = height - 1; below > group_start( height ); --below )
+      positions.insert( absolute_slot_in( db1, block_at( below )->get_block_header().timestamp ) % HIVE_MAX_WITNESSES );
+    fc::time_point_sec timestamp = parent->get_block_header().timestamp + HIVE_BLOCK_INTERVAL;
+    while( positions.count( absolute_slot_in( db1, timestamp ) % HIVE_MAX_WITNESSES ) != 0 )
+      timestamp += HIVE_BLOCK_INTERVAL;
+    const auto passing = block_by( parent->get_block_id(), registered, timestamp, init_key );
+    BOOST_CHECK_EQUAL( push_fork_block( fixture1, passing ), fork_block_outcome::checked );
+    // at the parent's position a round later, named by others: kept unchecked, and so are the blocks built on them
+    const fc::time_point_sec round_later = parent->get_block_header().timestamp + HIVE_MAX_WITNESSES * HIVE_BLOCK_INTERVAL;
+    std::vector< std::shared_ptr< full_block_type > > stored_first;
+    for( uint32_t i = 0; i < fork_database::MAX_UNCHECKED_BLOCKS_PER_HEIGHT; ++i )
+    {
+      const std::string name = "other" + std::to_string( i );
+      stored_first.push_back( block_by( parent->get_block_id(), name, round_later, init_key ) );
+      BOOST_CHECK_EQUAL( push_fork_block( fixture1, stored_first.back() ), fork_block_outcome::unchecked );
+      stored_first.push_back( block_by( stored_first.back()->get_block_id(), name, round_later + HIVE_BLOCK_INTERVAL, init_key ) );
+      BOOST_CHECK_EQUAL( push_fork_block( fixture1, stored_first.back() ), fork_block_outcome::unchecked );
+    }
+
+    BOOST_CHECK( push_in_order( height ) );
+    BOOST_REQUIRE( fixture1.get_block_reader().is_known_block( honest->get_block_id() ) );
+    push_in_order( height + 1 );
+    BOOST_CHECK( !fixture1.get_chain_plugin().is_unchecked_block( honest->get_block_id() ) );
+    BOOST_CHECK( fixture1.get_chain_plugin().is_unchecked_block( passing->get_block_id() ) );
+    for( uint32_t num = height + 2; num <= db2.head_block_num(); ++num )
+      push_in_order( num );
+    stored_first.push_back( passing );
+    for( const auto& block : stored_first )
+      BOOST_CHECK( !fixture1.get_block_reader().is_known_block( block->get_block_id() ) ||
+                   fixture1.get_chain_plugin().is_unchecked_block( block->get_block_id() ) );
+    BOOST_CHECK_EQUAL( db1.head_block_id(), db2.head_block_id() );
+    fixture1.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// A network of 21 witnesses, with one more registered without votes, splits for 12 minutes: nine of the 20 elected
+/// witnesses and the one outside them on one side, the other eleven on the other. A node of the first side switches to
+/// the longer side's chain as sync delivers it, and the blocks of its former chain are blocks of another branch then.
+/// One of them by the witness outside the elected ones, past the first group after the exactly checked ones, takes the
+/// one place at its height of checked blocks of witnesses outside the top voted ones at the fork point: a block of the
+/// registered witness on the same parent, in a slot of the group's order no block below holds, is kept unchecked.
+BOOST_AUTO_TEST_CASE( blocks_of_chain_switched_away_from_counted_by_their_witnesses_at_fork_point )
+{
+  try
+  {
+    SET_UP_CLEAN_DATABASE_FIXTURE_SUFFIX( 1 )
+    auto common_logging_config = fixture1.get_logging_config();
+    const auto init_key = fixture1.init_account_priv_key;
+    fixture1.generate_blocks( 63 );
+    fc::temp_directory dir2( hive::utilities::temp_directory_path() );
+    SET_UP_FIXTURE_SUFFIX( dir2.path().string(), 2, common_logging_config );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    // the clean database fixture sets the account creation fee outside of a block: set again, by an update the next
+    // block carries, it is set on the copy too
+    const HIVE_asset fee = db1.get_witness_schedule_object().median_props.account_creation_fee;
+    fixture1.set_account_creation_fee( fee );
+    fixture1.generate_block();
+    const auto carrier = fixture1.get_block_reader().head_block();
+    BOOST_REQUIRE_EQUAL( carrier->get_full_transactions().size(), 1u );
+    fixture2.set_account_creation_fee( fee, carrier->get_full_transactions().front()->get_transaction_id() );
+    const account_name_type registered = "witness01";
+    fixture1.account_create( registered, init_key.get_public_key() );
+    fixture1.witness_create( registered, init_key, "url", init_key.get_public_key(), HIVE_asset( 0 ) );
+    fixture1.generate_blocks( HIVE_MAX_WITNESSES );
+    copy_chain( fixture1, chain_plugin2, db2, db1.head_block_num() );
+    const uint32_t fork_point = db1.head_block_num();
+    BOOST_REQUIRE_LT( db1.get_last_irreversible_block_num(), fork_point );
+
+    const std::set< account_name_type > top_voted = top_voted_witnesses( db1 );
+    std::set< account_name_type > shorter_side;
+    std::set< account_name_type > longer_side;
+    for( const account_name_type& name : witness_names( db1 ) )
+      if( name != registered )
+        ( top_voted.count( name ) != 0 && longer_side.size() < 11 ? longer_side : shorter_side ).insert( name );
+    BOOST_REQUIRE_EQUAL( shorter_side.size(), 10u );
+    split_side shorter( fixture1, shorter_side, init_key );
+    split_side longer( fixture2, longer_side, init_key );
+    produce_split( shorter, longer, db1, 12 * 60 / HIVE_BLOCK_INTERVAL, []( uint32_t ) {} );
+    BOOST_REQUIRE_GT( db2.head_block_num(), db1.head_block_num() );
+
+    std::map< uint32_t, std::shared_ptr< full_block_type > > former;
+    for( uint32_t num = fork_point + 1; num <= db1.head_block_num(); ++num )
+      former.emplace( num, fixture1.get_block_reader().get_block_by_number( num ) );
+    const auto is_top_voted = [&]( uint32_t num ) { return top_voted.count( former.at( num )->get_block_header().witness ) != 0; };
+    const auto group_start = []( uint32_t num ) { return ( ( num - 1 ) / HIVE_MAX_WITNESSES ) * HIVE_MAX_WITNESSES; };
+    const uint32_t past_first_group = ( fork_point / HIVE_MAX_WITNESSES + 3 ) * HIVE_MAX_WITNESSES + 1;
+    uint32_t height = 0;
+    for( uint32_t num = past_first_group + 1; former.count( num ) != 0 && height == 0; ++num )
+    {
+      if( is_top_voted( num ) || num - 1 == group_start( num ) )
+        continue;
+      bool below_of_top_voted = true;
+      for( uint32_t below = num - 1; below > group_start( num ); --below )
+        below_of_top_voted = below_of_top_voted && is_top_voted( below );
+      if( below_of_top_voted )
+        height = num;
+    }
+    BOOST_REQUIRE_NE( height, 0u );
+
+    for( uint32_t num = fork_point + 1; num <= db2.head_block_num(); ++num )
+    {
+      existing_block_flow_control block_ctrl( fixture2.get_block_reader().get_block_by_number( num ) );
+      BOOST_REQUIRE_NO_THROW( fixture1.get_chain_plugin().push_block( block_ctrl ) );
+      BOOST_REQUIRE_MESSAGE( !block_ctrl.refused(), "block #" << num << " was refused" );
+    }
+    BOOST_REQUIRE_EQUAL( db1.head_block_id(), db2.head_block_id() );
+    const auto outside = former.at( height );
+    BOOST_REQUIRE( fixture1.get_block_reader().is_known_block( outside->get_block_id() ) );
+    BOOST_REQUIRE( !fixture1.get_chain_plugin().is_unchecked_block( outside->get_block_id() ) );
+
+    // a slot of the group's order no block of the group below holds
+    std::set< int64_t > positions;
+    for( uint32_t below = height - 1; below > group_start( height ); --below )
+      positions.insert( absolute_slot_in( db1, former.at( below )->get_block_header().timestamp ) % HIVE_MAX_WITNESSES );
+    fc::time_point_sec timestamp = former.at( height - 1 )->get_block_header().timestamp + HIVE_BLOCK_INTERVAL;
+    while( positions.count( absolute_slot_in( db1, timestamp ) % HIVE_MAX_WITNESSES ) != 0 )
+      timestamp += HIVE_BLOCK_INTERVAL;
+    BOOST_CHECK_EQUAL( push_fork_block( fixture1, block_by( outside->get_block_header().previous, registered, timestamp, init_key ) ),
+                       fork_block_outcome::unchecked );
+    fixture1.validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 /// A fork of two blocks leaving the chain one or two blocks below a block number that is a multiple of 21, where the
 /// schedule is shuffled, while the chain went past that reshuffle, is stored as checked: the branch's block of that
 /// number is checked against the schedule in force where the branch leaves the chain, the next one against the future
@@ -3798,6 +4078,116 @@ BOOST_FIXTURE_TEST_CASE( promoted_fork_block_of_other_witness_takes_its_place_at
     BOOST_CHECK( get_chain_plugin().is_unchecked_block( left_unchecked->get_block_id() ) );
     BOOST_CHECK_EQUAL( push_fork_block( *this, block_by( exact_tip->get_block_id(), top_voted[ 2 ], later( 5 ),
                                                          init_account_priv_key ) ), fork_block_outcome::checked );
+    BOOST_CHECK( db->head_block_id() == head );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Past the exactly checked schedule groups, two branches leave one block of a top voted witness on the tip of the
+/// exactly checked groups, each with blocks of the same three witnesses outside the top voted ones, then two blocks of
+/// top voted witnesses; the height of the first of those holds checked blocks of seven top voted witnesses of another
+/// branch already. All of them are pushed before the block they build on: as it is stored they link, each kept
+/// unchecked as it comes but for the first block of a witness outside the top voted ones and the last block of each
+/// branch, which carries the blocks below it in its group. As they are marked checked, each height holds at most
+/// MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT checked blocks of witnesses outside the top voted ones and
+/// MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT of top voted ones, and one of the two branches is checked as a whole.
+BOOST_FIXTURE_TEST_CASE( fork_blocks_promoted_in_one_push_stay_within_the_places_at_their_heights, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    std::vector< account_name_type > registered;
+    for( uint32_t i = 1; i <= 3; ++i )
+    {
+      const std::string name = "witness0" + std::to_string( i );
+      account_create( name, init_account_pub_key );
+      witness_create( name, init_account_priv_key, "url", init_account_pub_key, HIVE_asset( 0 ) );
+      registered.push_back( name );
+    }
+    generate_block();
+    while( db->head_block_num() % HIVE_MAX_WITNESSES != HIVE_MAX_WITNESSES - 2 )
+      generate_block();
+    const auto fork_point = get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    const uint32_t first_unscheduled = fork_point_num + 2 + HIVE_MAX_WITNESSES + 1;
+    const std::set< account_name_type > top_voted_set = top_voted_witnesses( *db );
+    const std::vector< account_name_type > top_voted( top_voted_set.begin(), top_voted_set.end() );
+    BOOST_REQUIRE_EQUAL( top_voted.size(), FORK_BLOCK_TOP_VOTED_WITNESSES );
+    for( const account_name_type& witness : registered )
+      BOOST_REQUIRE( top_voted_set.count( witness ) == 0 );
+    split_side chain( *this, std::set< account_name_type >( top_voted.begin(), top_voted.begin() + 10 ), init_account_priv_key );
+    for( uint32_t slot = 1; db->head_block_num() < first_unscheduled + HIVE_MAX_WITNESSES; ++slot )
+      chain.produce_at( fork_point->get_block_header().timestamp + slot * HIVE_BLOCK_INTERVAL );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type head = db->head_block_id();
+
+    // the exactly checked groups, a slot later than the chain's first block
+    fc::time_point_sec timestamp = get_block_reader().get_block_by_number( fork_point_num + 1 )->get_block_header().timestamp;
+    std::shared_ptr< full_block_type > exact_tip = fork_point;
+    for( uint32_t num = fork_point_num + 1; num < first_unscheduled; ++num )
+    {
+      timestamp += HIVE_BLOCK_INTERVAL;
+      exact_tip = block_by( exact_tip->get_block_id(), witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, num ),
+                            timestamp, init_account_priv_key );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, exact_tip ), fork_block_outcome::checked );
+    }
+    BOOST_REQUIRE_EQUAL( exact_tip->get_block_num() % HIVE_MAX_WITNESSES, 0u );
+    const auto block_on = [&]( const std::shared_ptr< full_block_type >& parent, const account_name_type& witness,
+                               uint32_t slots_later )
+    {
+      return block_by( parent->get_block_id(), witness, timestamp + slots_later * HIVE_BLOCK_INTERVAL, init_account_priv_key );
+    };
+
+    std::shared_ptr< full_block_type > other_tip = exact_tip;
+    for( uint32_t i = 0; i < 4; ++i )
+    {
+      other_tip = block_on( other_tip, top_voted[ i ], 1 + i );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, other_tip ), fork_block_outcome::checked );
+    }
+    std::vector< std::shared_ptr< full_block_type > > at_fifth_height;
+    for( uint32_t i = 0; i + 1 < MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT; ++i )
+    {
+      at_fifth_height.push_back( block_on( other_tip, top_voted[ 4 + i ], 6 + i ) );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, at_fifth_height.back() ), fork_block_outcome::checked );
+    }
+
+    const auto first = block_on( exact_tip, top_voted[ 11 ], 1 );
+    std::vector< std::vector< std::shared_ptr< full_block_type > > > branches;
+    for( uint32_t b = 0; b < 2; ++b )
+    {
+      std::vector< std::shared_ptr< full_block_type > > branch{ first };
+      const uint32_t first_slot = 2 + 5 * b;
+      for( uint32_t i = 0; i < registered.size(); ++i )
+        branch.push_back( block_on( branch.back(), registered[ i ], first_slot + i ) );
+      branch.push_back( block_on( branch.back(), top_voted[ 12 + 2 * b ], first_slot + 3 ) );
+      branch.push_back( block_on( branch.back(), top_voted[ 13 + 2 * b ], first_slot + 4 ) );
+      for( size_t i = 1; i < branch.size(); ++i )
+      {
+        existing_block_flow_control block_ctrl( branch[ i ] );
+        BOOST_CHECK_THROW( get_chain_plugin().push_block( block_ctrl ), unlinkable_block_exception );
+        BOOST_REQUIRE( get_chain_plugin().is_unchecked_block( branch[ i ]->get_block_id() ) );
+      }
+      branches.push_back( std::move( branch ) );
+    }
+    BOOST_CHECK_EQUAL( push_fork_block( *this, first ), fork_block_outcome::checked );
+
+    const auto checked = [&]( const std::vector< std::shared_ptr< full_block_type > >& blocks )
+    {
+      return static_cast< uint32_t >( std::count_if( blocks.begin(), blocks.end(), [&]( const std::shared_ptr< full_block_type >& block )
+      {
+        return get_block_reader().is_known_block( block->get_block_id() ) &&
+               !get_chain_plugin().is_unchecked_block( block->get_block_id() );
+      } ) );
+    };
+    for( size_t i = 1; i <= registered.size(); ++i )
+      BOOST_TEST_CONTEXT( "height #" << branches[ 0 ][ i ]->get_block_num() )
+        BOOST_CHECK_LE( checked( { branches[ 0 ][ i ], branches[ 1 ][ i ] } ), MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT );
+    const size_t fifth = registered.size() + 1;
+    BOOST_REQUIRE_EQUAL( branches[ 0 ][ fifth ]->get_block_num(), at_fifth_height.front()->get_block_num() );
+    std::vector< std::shared_ptr< full_block_type > > of_top_voted = at_fifth_height;
+    of_top_voted.push_back( branches[ 0 ][ fifth ] );
+    of_top_voted.push_back( branches[ 1 ][ fifth ] );
+    BOOST_CHECK_EQUAL( checked( of_top_voted ), MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT );
+    BOOST_CHECK( checked( branches[ 0 ] ) == branches[ 0 ].size() || checked( branches[ 1 ] ) == branches[ 1 ].size() );
     BOOST_CHECK( db->head_block_id() == head );
   }
   FC_LOG_AND_RETHROW()

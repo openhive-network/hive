@@ -43,7 +43,8 @@ namespace hive { namespace chain {
       /**
         * Checked as a block of another branch whose witness is not one of the top voted witnesses at the branch's fork
         * point (see fork_block_checker::check()): it counts toward MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT
-        * at its height, not toward MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT. Set before it is stored or as it is marked checked
+        * at its height, not toward MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT. Set before it is stored or as it is marked checked,
+        * and anew when our chain changes below it (see fork_block_checker::refresh_kinds())
         */
       bool                  of_other_witness = false;
       /// The order the fork_database stored it in among the blocks it stored, the oldest lowest
@@ -100,6 +101,18 @@ namespace hive { namespace chain {
         * call into the fork_database other than through its unlocked reads, and it must not throw
         */
       typedef std::function< link_check_result( const item_ptr& item ) > link_check_type;
+      /// What a promotion check (promotion_check_type) decides of an unchecked block
+      struct promotion
+      {
+        bool     admitted = false; ///< it is marked checked
+        /// the checked block at its height that is marked unchecked in its place, if any
+        item_ptr displaced;
+      };
+      /**
+        * Decides whether a linked unchecked block is marked checked (see promote()). Called under the write lock: it
+        * must not call into the fork_database other than through its unlocked reads, and it must not throw
+        */
+      typedef std::function< promotion( const item_ptr& item ) > promotion_check_type;
       /// The maximum number of blocks that may be skipped in an out-of-order push
       const static int MAX_BLOCK_REORDERING = 1024;
       /// Unchecked blocks (see fork_item::unchecked) kept at one height at most, among the linked blocks and among the
@@ -137,7 +150,16 @@ namespace hive { namespace chain {
       /// clears the mark of the linked block @p id, setting fork_item::of_other_witness to @p of_other_witness; true if
       /// it was unchecked (nothing is changed otherwise)
       bool                             mark_checked(const block_id_type& id, bool of_other_witness = false);
-      /// clears the release mark (fork_item::release_pending) of the linked block @p id; true if it was set
+      /// Under one write lock: clears the mark of the linked unchecked block @p id, setting fork_item::of_other_witness
+      /// to @p of_other_witness, if @p check admits it; the block @p check displaces, a checked block at the same height,
+      /// is marked unchecked, so the unchecked blocks at that height stay as many. True if @p id was marked checked
+      bool                             promote(const block_id_type& id, bool of_other_witness, const promotion_check_type& check);
+      /// whether a checked block not of fork_item::of_other_witness builds on the linked block @p id, directly or
+      /// through checked blocks of fork_item::of_other_witness
+      bool                             is_backed_unlocked(const block_id_type& id) const;
+      /// sets fork_item::of_other_witness of the linked checked block @p id
+      void                             set_of_other_witness(const block_id_type& id, bool of_other_witness);
+      /// clears the release mark (fork_item::release_pending) of the linked checked block @p id; true if it was set
       bool                             mark_released(const block_id_type& id);
       /// whether a block that doesn't link yet builds on the block @p id
       bool                             has_unlinked_child(const block_id_type& id)const;
@@ -165,10 +187,12 @@ namespace hive { namespace chain {
 
       /**
         *  Stores @p full_block, marked unchecked if @p unchecked (see fork_item::unchecked). When the blocks an unchecked
-        *  block would be stored with are at MAX_UNCHECKED_BLOCKS_PER_HEIGHT or MAX_UNCHECKED_BLOCKS, an unchecked block
-        *  no stored block builds on is removed to make room (see make_room_for_unchecked_block()); without one, and
-        *  above MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked
-        *  by it that can't be stored either.  With @p link_check, an unchecked block that links (the block itself or
+        *  block would be stored with are at MAX_UNCHECKED_BLOCKS_PER_HEIGHT or MAX_UNCHECKED_BLOCKS, the unchecked block
+        *  stored first among those no checked block builds on (all the blocks built on it are unchecked) is removed to
+        *  make room, with every block built on it (see make_room_for_unchecked_block()); an unchecked block a checked
+        *  block builds on, directly or through unchecked blocks, is never removed so. Without one, and above
+        *  MAX_UNCHECKED_BLOCK_HEIGHT_ABOVE_HEAD, the block is dropped, without an exception; so is a block linked by it
+        *  that can't be stored either.  With @p link_check, an unchecked block that links (the block itself or
         *  one stored before that links to it) is stored as @p link_check decides: checked, unchecked (under the bounds
         *  above, among the linked blocks), or not at all.  A checked block is stored with @p of_other_witness (see
         *  fork_item::of_other_witness).
@@ -303,10 +327,11 @@ namespace hive { namespace chain {
         *  refused by @p link_check */
       bool _push_block(const item_ptr& b, const link_check_type& link_check);
       void _push_next(const item_ptr& newly_inserted, const link_check_type& link_check);
-      /// whether @p index has room for one more unchecked block @p item, after removing unchecked blocks nobody builds
-      /// on if need be (see push_block())
+      /// whether @p index has room for one more unchecked block @p item, after removing unchecked blocks no checked
+      /// block builds on if need be (see push_block())
       bool make_room_for_unchecked_block(fork_multi_index_type& index, const item_ptr& item);
-      /// removes from @p index the unchecked block of [ @p begin, @p end ) that may make room for @p item; false if none
+      /// removes from @p index the unchecked block of [ @p begin, @p end ) that may make room for @p item, with every
+      /// block built on it; false if none
       template< typename Iterator >
       bool remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item);
       void remember_discarded_block(const block_id_type& id);

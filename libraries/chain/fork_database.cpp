@@ -93,28 +93,47 @@ shared_ptr<fork_item> fork_database::push_block(const std::shared_ptr<full_block
 template< typename Iterator >
 bool fork_database::remove_unchecked_block(fork_multi_index_type& index, Iterator begin, Iterator end, const item_ptr& item)
 {
-  // The block removed is the one stored first among the unchecked blocks no stored block builds on, linked or not.
-  // A block something builds on is never removed: what builds on it would lose its parent. Neither is the head nor
-  // the parent of @p item, which is about to be built on.
-  const auto& linked_children = _index.get<by_previous>();
-  const auto& unlinked_children = _unlinked_index.get<by_previous>();
+  // The block removed is the one stored first among the unchecked blocks no checked block builds on, linked or not,
+  // and it goes with what builds on it, all unchecked: an unchecked block built on doesn't keep its place by that
+  // alone. One a checked block builds on, directly or through unchecked blocks, stays, and so do the head and the
+  // parent of @p item, which is about to be built on, with their unchecked ancestors.
+  std::unordered_set<block_id_type, block_id_hash> kept;
+  const auto keep_with_unchecked_ancestors = [&](block_id_type id) {
+    const auto& by_id = index.get<block_id>();
+    for (auto itr = by_id.find(id); itr != by_id.end() && (*itr)->unchecked && kept.insert(id).second; itr = by_id.find(id))
+      id = (*itr)->previous_id();
+  };
+  keep_with_unchecked_ancestors(item->previous_id());
+  if (_head)
+    keep_with_unchecked_ancestors(_head->get_block_id());
+  // the blocks that don't link yet are all unchecked; of the linked ones, those built on are reached from their
+  // children, which are higher, so one walk down from the highest unchecked block tells them all
+  if (&index == &_index)
+  {
+    const auto& unchecked_idx = _index.get<by_unchecked_block_num>();
+    const auto& children = _index.get<by_previous>();
+    // checked blocks are at 0, the lowest
+    for (auto itr = unchecked_idx.rbegin(); itr != unchecked_idx.rend() && (*itr)->unchecked; ++itr)
+    {
+      const block_id_type& id = (*itr)->get_block_id();
+      for (auto [ child, child_end ] = children.equal_range(id); child != child_end; ++child)
+        if (!(*child)->unchecked || kept.count((*child)->get_block_id()) != 0)
+        {
+          kept.insert(id);
+          break;
+        }
+    }
+  }
   auto oldest = end;
   for (auto itr = begin; itr != end; ++itr)
-  {
-    const item_ptr& candidate = *itr;
-    const block_id_type& id = candidate->get_block_id();
-    if (candidate == _head || id == item->previous_id() ||
-        linked_children.find(id) != linked_children.end() || unlinked_children.find(id) != unlinked_children.end())
-      continue;
-    if (oldest == end || candidate->stored_order < (*oldest)->stored_order)
+    if (kept.count((*itr)->get_block_id()) == 0 && (oldest == end || (*itr)->stored_order < (*oldest)->stored_order))
       oldest = itr;
-  }
   if (oldest == end)
     return false;
-  dlog("Removing unchecked block ${id} (#${num}) to make room for unchecked block ${new_id} (#${new_num})",
-       ("id", (*oldest)->get_block_id())("num", (*oldest)->get_block_num())
-       ("new_id", item->get_block_id())("new_num", item->get_block_num()));
-  index.get<by_unchecked_block_num>().erase(oldest);
+  const block_id_type removed = (*oldest)->get_block_id();
+  dlog("Removing unchecked block ${id} (#${num}), with the blocks built on it, to make room for unchecked block ${new_id} (#${new_num})",
+       ("id", removed)("num", (*oldest)->get_block_num())("new_id", item->get_block_id())("new_num", item->get_block_num()));
+  remove_branch(removed, false);
   return true;
 }
 
@@ -307,11 +326,66 @@ bool fork_database::mark_checked(const block_id_type& id, bool of_other_witness)
   });
 }
 
+bool fork_database::promote(const block_id_type& id, bool of_other_witness, const promotion_check_type& check)
+{
+  return with_write_lock( [&]() {
+    auto& index = _index.get<block_id>();
+    auto itr = index.find(id);
+    if (itr == index.end() || !(*itr)->unchecked)
+      return false;
+    const promotion decision = check(*itr);
+    if (!decision.admitted)
+      return false;
+    index.modify(itr, [&](item_ptr& item) {
+      item->unchecked = false;
+      item->of_other_witness = of_other_witness;
+    });
+    if (decision.displaced)
+    {
+      auto displaced = index.find(decision.displaced->get_block_id());
+      if (displaced != index.end())
+        index.modify(displaced, [](item_ptr& item) { item->unchecked = true; });
+    }
+    return true;
+  });
+}
+
+bool fork_database::is_backed_unlocked(const block_id_type& id) const
+{
+  const auto& children = _index.get<by_previous>();
+  std::vector<block_id_type> to_visit{ id };
+  while (!to_visit.empty())
+  {
+    const block_id_type parent = to_visit.back();
+    to_visit.pop_back();
+    for (auto [ itr, end ] = children.equal_range(parent); itr != end; ++itr)
+    {
+      if ((*itr)->unchecked)
+        continue;
+      if (!(*itr)->of_other_witness)
+        return true;
+      to_visit.push_back((*itr)->get_block_id());
+    }
+  }
+  return false;
+}
+
+void fork_database::set_of_other_witness(const block_id_type& id, bool of_other_witness)
+{
+  with_write_lock( [&]() {
+    const item_ptr item = fetch_block_unlocked(id, true);
+    // not a key of any index
+    if (item && !item->unchecked)
+      item->of_other_witness = of_other_witness;
+  });
+}
+
 bool fork_database::mark_released(const block_id_type& id)
 {
   return with_write_lock( [&]() {
     const item_ptr item = fetch_block_unlocked(id, true);
-    if (!item || !item->release_pending)
+    // one marked unchecked again after it was stored checked is not relayed
+    if (!item || !item->release_pending || item->unchecked)
       return false;
     // not a key of any index
     item->release_pending = false;

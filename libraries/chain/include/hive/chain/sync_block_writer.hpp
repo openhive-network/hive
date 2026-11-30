@@ -177,10 +177,15 @@ namespace hive { namespace chain {
     /// (fork_database::refuse_branch()), if it builds on a block discarded as one that can't be applied
     /// (fork_database::is_discarded_block()); true if it did
     bool refuse_block_on_discarded_block( const full_block_type& full_block, const block_flow_control& block_ctrl );
-    /// Clears the unchecked mark of the stored blocks @p blocks that a check of a block of their schedule group let pass
-    /// (fork_block_check_result::promoted_blocks), adding those it cleared to @p released, to be handed over
+    /// Clears the unchecked mark of the stored blocks @p blocks that a check of a block built on them let pass
+    /// (fork_block_check_result::promoted_blocks), the nearest first, each if the checked blocks stored at its height
+    /// leave room for it as it is marked (place_promoted_fork_block()), adding those it cleared to @p released, to be
+    /// handed over
     void promote_blocks( const std::vector< fork_block_check_result::promoted_block >& blocks,
                          std::vector< item_ptr >& released );
+    /// Sets anew, after our chain changed above block @p common_block_num, which checked blocks of other branches are
+    /// of witnesses outside the top voted ones at their fork points (fork_block_checker::refresh_kinds())
+    void refresh_fork_block_kinds( uint32_t common_block_num );
     /// Clears the unchecked mark of the applied block @p item; true if its producer signature was checked as it was applied
     bool mark_checked( const item_ptr& item, uint32_t skip );
     /// Hands those of @p items not handed over yet (fork_item::release_pending) to the block release callback

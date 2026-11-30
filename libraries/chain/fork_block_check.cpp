@@ -819,17 +819,18 @@ fork_block_check_result check_group_order( const database& db, const full_block_
   return {};
 }
 
-/// Whether @p stored_at_height, the blocks at the height of @p block, leave room for it as a checked block of another
-/// branch, of a top voted witness unless @p of_other_witness (see MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT and
+/// Whether @p stored_at_height, the blocks at the height of @p block, @p left_out left out, leave room for it as a checked
+/// block of another branch, of a top voted witness unless @p of_other_witness (see MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT and
 /// MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT): one per witness, and so many of its kind
 fork_block_check_result check_blocks_at_height( const database& db, const full_block_type& block, bool of_other_witness,
-                                                const std::vector< item_ptr >& stored_at_height )
+                                                const std::vector< item_ptr >& stored_at_height,
+                                                const item_ptr& left_out = item_ptr() )
 {
   const account_name_type& witness_name = block.get_block_header().witness;
   uint32_t checked_of_kind = 0;
   for( const item_ptr& other : stored_at_height )
   {
-    if( other->unchecked || other->get_block_id() == block.get_block_id() ||
+    if( other->unchecked || other == left_out || other->get_block_id() == block.get_block_id() ||
         is_on_our_chain( db, other->get_block_id(), other->get_block_num() ) )
       continue;
     if( other->get_block_header().witness == witness_name )
@@ -854,6 +855,30 @@ constexpr size_t KEPT_SUMMARY_ENTRY_BYTES = ( sizeof( block_id_type ) + 3 * size
                                             ( sizeof( block_id_type ) + 2 * sizeof( void* ) );
 
 } // namespace
+
+fork_database::promotion place_promoted_fork_block( const database& db, const item_ptr& item, bool of_other_witness,
+                                                    const std::vector< item_ptr >& stored_at_height,
+                                                    const std::function< bool( const item_ptr& ) >& is_backed )
+{
+  fork_database::promotion placed;
+  if( check_blocks_at_height( db, *item->full_block, of_other_witness, stored_at_height ).result == verdict::passed )
+  {
+    placed.admitted = true;
+    return placed;
+  }
+  if( !of_other_witness || !is_backed( item ) )
+    return placed;
+  for( const item_ptr& other : stored_at_height )
+    if( !other->unchecked && other->of_other_witness && other != item &&
+        !is_on_our_chain( db, other->get_block_id(), other->get_block_num() ) && !is_backed( other ) &&
+        check_blocks_at_height( db, *item->full_block, of_other_witness, stored_at_height, other ).result == verdict::passed )
+    {
+      placed.admitted = true;
+      placed.displaced = other;
+      return placed;
+    }
+  return placed;
+}
 
 void fork_block_checker::removed_transactions::refresh( const database& db, fork_block_check_stats& stats )
 {
@@ -1042,9 +1067,59 @@ const std::set< account_name_type >& fork_block_checker::top_voted_at( const dat
   return _top_voted.front().second;
 }
 
+void fork_block_checker::refresh_kinds( const database& db, uint32_t common_block_num,
+                                        const stored_blocks_at_height& stored_at,
+                                        const std::function< void( const item_ptr&, bool ) >& set_of_other_witness )
+{
+  // the fork point of each block above the common block that is not of our chain, told from its parent's
+  std::map< block_id_type, std::pair< block_id_type, uint32_t > > fork_point_of;
+  // a linked block's parent is stored at the height below, so no block is stored above the first height without one
+  for( uint32_t num = common_block_num + 1; ; ++num )
+  {
+    const std::vector< item_ptr > blocks = stored_at( num );
+    if( blocks.empty() )
+      break;
+    for( const item_ptr& item : blocks )
+    {
+      const item_ptr parent = item->prev.lock();
+      if( !parent || is_on_our_chain( db, item->get_block_id(), num ) )
+        continue;
+      std::pair< block_id_type, uint32_t > fork_point;
+      if( is_on_our_chain( db, parent->get_block_id(), parent->get_block_num() ) )
+        fork_point = { parent->get_block_id(), parent->get_block_num() };
+      else if( const auto known = fork_point_of.find( parent->get_block_id() ); known != fork_point_of.end() )
+        fork_point = known->second;
+      else
+      {
+        const std::shared_ptr< const branch_block > branch = summarize_branch( db, parent, nullptr );
+        if( branch->fork_point_id == block_id_type() )
+          continue;
+        fork_point = { branch->fork_point_id, branch->fork_point_num };
+      }
+      fork_point_of.emplace( item->get_block_id(), fork_point );
+      // a branch leaving our chain below the common block left it there before too
+      if( item->unchecked || fork_point.second < common_block_num ||
+          !db.get_index< witness_index >().reaches_back_to( fork_point.second ) )
+        continue;
+      const bool of_other_witness =
+        top_voted_at( db, fork_point.first, fork_point.second ).count( item->get_block_header().witness ) == 0;
+      if( of_other_witness != item->of_other_witness )
+        set_of_other_witness( item, of_other_witness );
+    }
+  }
+}
+
 fork_block_check_result fork_block_checker::check( const database& db, const full_block_type& block,
                                                    const item_ptr& parent, const item_ptr& state_head,
                                                    const stored_blocks_at_height& stored_at )
+{
+  return check_block( db, block, parent, state_head, stored_at, true );
+}
+
+fork_block_check_result fork_block_checker::check_block( const database& db, const full_block_type& block,
+                                                         const item_ptr& parent, const item_ptr& state_head,
+                                                         const stored_blocks_at_height& stored_at,
+                                                         bool with_promotions )
 {
   if( !state_head )
     return outcome( verdict::unchecked, "the head of the state is not stored, so there is nothing to check it against" );
@@ -1140,11 +1215,16 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   const bool of_other_witness = is_of_other_witness( block.get_block_header() );
   fork_block_check_result checked = check_blocks_at_height( db, block, of_other_witness, stored_at( block.get_block_num() ) );
   checked.of_other_witness = of_other_witness;
-  if( checked.result != verdict::passed || !past_exact_groups )
+  checked.held_at_height = checked.result == verdict::unchecked;
+  if( checked.result != verdict::passed || !with_promotions )
     return checked;
+  // whether the blocks between this one and the one looked at are all checked or named here: this block, of a top
+  // voted witness, builds on that one then, once they are marked checked
+  bool backs = !of_other_witness;
   // the order of the group's blocks with this one was checked above, their keys as the branch was summarized; a block
   // whose order doesn't fit another one's of the group stays unchecked
-  const std::vector< item_ptr > group_blocks = group_blocks_below( block.get_block_num(), parent );
+  const std::vector< item_ptr > group_blocks = past_exact_groups ? group_blocks_below( block.get_block_num(), parent ) :
+                                                                   std::vector< item_ptr >();
   for( const item_ptr& item : group_blocks )
   {
     if( !item->unchecked )
@@ -1153,14 +1233,44 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
     {
       return other == item || group_order_conflict( db, item->get_block_header(), other, at ).empty();
     } );
-    if( !fits_order )
-      continue;
-    const std::shared_ptr< const branch_block > summary = find_summary( item->get_block_id() );
+    const std::shared_ptr< const branch_block > summary = fits_order ? find_summary( item->get_block_id() ) : nullptr;
     const bool item_of_other_witness = is_of_other_witness( item->get_block_header() );
+    // the room at its height is decided again as it is marked checked
     if( summary && is_current( db, *summary ) && summary->signed_with_key_in_force &&
-        check_blocks_at_height( db, *item->full_block, item_of_other_witness,
-                                stored_at( item->get_block_num() ) ).result == verdict::passed )
+        ( backs || check_blocks_at_height( db, *item->full_block, item_of_other_witness,
+                                           stored_at( item->get_block_num() ) ).result == verdict::passed ) )
       checked.promoted_blocks.push_back( { item->get_block_id(), item_of_other_witness } );
+    else
+      backs = false;
+  }
+  // below the group, the blocks a check of their own holds only at their heights
+  item_ptr item = group_blocks.empty() ? parent : group_blocks.back()->prev.lock();
+  for( ; backs && item && !is_on_our_chain( db, item->get_block_id(), item->get_block_num() ); item = item->prev.lock() )
+  {
+    if( !item->unchecked )
+    {
+      // what a checked block of a top voted witness builds on was named as it passed
+      if( !item->of_other_witness )
+        break;
+      continue;
+    }
+    const item_ptr item_parent = item->prev.lock();
+    if( !item_parent )
+      break;
+    fork_block_check_result held;
+    try
+    {
+      held = check_block( db, *item->full_block, item_parent, state_head, stored_at, false );
+    }
+    catch( const fc::exception& e )
+    {
+      // it stays unchecked; that says nothing of this block
+      dlog( "Block ${id} can't be checked again: ${e}", ( "id", item->get_block_id() )( "e", e.to_string() ) );
+      break;
+    }
+    if( held.result != verdict::passed && !held.held_at_height )
+      break;
+    checked.promoted_blocks.push_back( { item->get_block_id(), held.of_other_witness } );
   }
   return checked;
 }
