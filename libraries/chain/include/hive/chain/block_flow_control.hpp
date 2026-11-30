@@ -190,11 +190,6 @@ public:
   bool kept_unchecked() const { return was_kept_unchecked; }
   /// whether a block from p2p whose producer signature doesn't match on the head is refused without an exception
   virtual bool refuses_mismatched_signature_quietly() const { return false; }
-  /// whether the block was requested from a peer as part of a sync (see fork_database::push_block())
-  virtual bool is_sync_block() const { return false; }
-  /// of a sync block, the token the p2p layer gave the connection that delivered it, which holds it while it is stored
-  /// unchecked (see fork_database::push_block()); 0 for any other
-  virtual uint64_t get_sync_peer() const { return 0; }
   const fc::exception_ptr& get_exception() const { return except; }
   void rethrow_if_exception() const { if( except ) except->dynamic_rethrow_exception(); }
 
@@ -296,9 +291,7 @@ private:
 class sync_block_flow_control : public p2p_block_flow_control
 {
 public:
-  /// @p _sync_peer: the token of the connection that delivered the block, opaque here (see get_sync_peer())
-  sync_block_flow_control( const std::shared_ptr<full_block_type>& _block, uint32_t _skip, uint64_t _sync_peer )
-    : p2p_block_flow_control( _block, _skip ), sync_peer( _sync_peer ) {}
+  using p2p_block_flow_control::p2p_block_flow_control;
   virtual ~sync_block_flow_control() = default;
 
   virtual void on_worker_done( appbase::application& app ) const override;
@@ -306,13 +299,8 @@ public:
   // the peer listed the block as part of its chain, so that chain is invalid there
   virtual bool refuses_mismatched_signature_quietly() const override { return false; }
 
-  virtual bool is_sync_block() const override { return true; }
-  virtual uint64_t get_sync_peer() const override { return sync_peer; }
-
 private:
   virtual const char* buffer_type() const override final { return "sync"; }
-
-  uint64_t sync_peer;
 };
 
 /**

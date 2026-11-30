@@ -411,9 +411,7 @@ namespace graphene { namespace net {
       bool has_item( const net::item_id& id ) override;
       bool is_unchecked_block( const item_hash_t& block_id ) override;
       void handle_message( const message& ) override;
-      block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode,
-                                         uint64_t sync_peer) override;
-      void discard_sync_blocks( uint64_t sync_peer ) override;
+      block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) override;
       void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
                               const node_id_t& originating_peer,
                               transaction_validated_callback on_validated) override;
@@ -654,11 +652,6 @@ namespace graphene { namespace net {
 
       uint32_t _sync_item_type; /// set in the constructor, before any peer can be asked for sync item ids
       uint32_t _total_number_of_unfetched_items; /// the number of items we still need to fetch while syncing
-      // "could not link sync block" warnings are logged at most once per GRAPHENE_NET_UNLINKABLE_SYNC_BLOCK_WARNING_INTERVAL_SEC;
-      // the blocks skipped so in between are counted in the next one
-      fc::time_point _last_unlinkable_sync_block_warning_time;
-      uint32_t _unlinkable_sync_blocks_since_warning = 0;
-      uint64_t _last_sync_token = 0; /// the last token sync_token_of() gave a connection
       std::vector<uint32_t> _hard_fork_block_numbers; /// list of all block numbers where there are hard forks
 
       blockchain_tied_message_cache<std::shared_ptr<full_block_type>> _block_message_cache; /// cache blocks we have received and might be required to provide to other peers via inventory requests
@@ -1068,14 +1061,7 @@ namespace graphene { namespace net {
       void record_refused_block(const std::shared_ptr<full_block_type>& full_block);
       bool stalled_head_resync_due(peer_connection* peer);
       uint32_t highest_block_number_known_for_peer(const peer_connection& peer);
-      static uint32_t sync_reach_of_peer(const peer_connection& peer);
-      uint64_t sync_token_of(peer_connection& peer);
-      void discard_sync_blocks_of_peer(peer_connection* peer);
-      void discard_stalled_sync_blocks();
       void restart_sync_if_head_stalled();
-      static bool is_sync_paused(const peer_connection& peer);
-      void pause_sync_with_peer(peer_connection* peer);
-      void resume_paused_syncs();
       void record_block_delivered_by(peer_connection* peer);
       void record_requested_delivery(peer_connection* peer);
       void record_unavailable_advertised_item(peer_connection* peer, const item_id& item);
@@ -1876,8 +1862,7 @@ namespace graphene { namespace net {
               for (size_t peer_index = 0; peer_index < first_deprioritized_peer; ++peer_index)
               {
                 const peer_connection_ptr& peer = peers_in_request_order[peer_index];
-                if (peer->inhibit_fetching_sync_blocks || is_sync_paused(*peer) || !peer->we_need_sync_items_from_peer ||
-                    peer->ids_of_items_to_get.empty())
+                if (peer->inhibit_fetching_sync_blocks || !peer->we_need_sync_items_from_peer || peer->ids_of_items_to_get.empty())
                   continue;
                 // blocks before the peer's search position on its fork are ones it will not request again
                 const uint32_t first_to_search = std::max(peer->last_requested_block_number_for_peers_on_this_fork + 1, peer->first_id_block_number) -
@@ -1894,8 +1879,6 @@ namespace graphene { namespace net {
               if (peer->inhibit_fetching_sync_blocks)
                 dlog("Skipping peer ${peer} because we've inhibited fetching sync blocks from them.  idle: ${idle}, we_need_sync_items_from_peer: ${we_need_sync_items_from_peer}",
                      ("peer", peer->get_remote_endpoint())("idle", peer->idle())("we_need_sync_items_from_peer", peer->we_need_sync_items_from_peer));
-              else if (is_sync_paused(*peer))
-                dlog("Skipping peer ${peer} because sync with it is paused", ("peer", peer->get_remote_endpoint()));
               else if (peer->idle())
               {
                 dlog("peer ${peer} is idle", ("peer", peer->get_remote_endpoint()));
@@ -2743,8 +2726,6 @@ namespace graphene { namespace net {
         peer->send_message(current_time_request_message(),
                            offsetof(current_time_request_message, request_sent_time));
 
-      resume_paused_syncs();
-      discard_stalled_sync_blocks();
       restart_sync_if_head_stalled();
 
       if (!node_is_shutting_down() && !_terminate_inactive_connections_loop_done.canceled())
@@ -4984,9 +4965,6 @@ namespace graphene { namespace net {
       //don't fetch another batch of ids while waiting for a previously requested batch
       if (peer->item_ids_requested_from_peer)
         return;
-      // resume_paused_syncs() starts it anew
-      if (is_sync_paused(*peer))
-        return;
 
       if (reset_fork_tracking_data_for_peer)
       {
@@ -5123,13 +5101,6 @@ namespace graphene { namespace net {
           }
         }
         originating_peer->item_ids_requested_from_peer.reset();
-
-        // a chain no longer than ours is never switched to, so the peer's unchecked sync blocks are of no use
-        if (blockchain_item_ids_inventory_message_received.total_remaining_item_count == 0 &&
-            (blockchain_item_ids_inventory_message_received.item_hashes_available.empty() ||
-             get_block_number(blockchain_item_ids_inventory_message_received.item_hashes_available.back()) <=
-               _delegate->get_block_number(_delegate->get_head_block_id())))
-          discard_sync_blocks_of_peer(originating_peer);
 
         // if exceptions are throw after clearing the item_ids_requested_from_peer (above),
         // it could leave our sync in a stalled state.  Wrap a try/catch around the rest
@@ -6013,7 +5984,6 @@ namespace graphene { namespace net {
       if (_active_connections.find(originating_peer_ptr) != _active_connections.end())
       {
         _active_connections.erase(originating_peer_ptr);
-        discard_sync_blocks_of_peer(originating_peer);
 
         if (endpoint_for_db)
         {
@@ -6203,83 +6173,10 @@ namespace graphene { namespace net {
       uint32_t highest = peer.last_known_block_number ? *peer.last_known_block_number : 0;
       if (peer.last_block_delegate_has_seen != item_hash_t())
         highest = std::max(highest, get_block_number(peer.last_block_delegate_has_seen));
-      return std::max(highest, sync_reach_of_peer(peer));
-    }
-
-    // The highest block number of the chain the peer listed for us to sync: the last id it offered us and the count
-    // of ids it said follow it, which is the peer's word.  0 when it listed none
-    uint32_t node_impl::sync_reach_of_peer(const peer_connection& peer)
-    {
-      if (peer.ids_of_items_to_get.empty())
-        return 0;
-      return peer.first_id_block_number + (uint32_t)peer.ids_of_items_to_get.size() - 1 + peer.number_of_unfetched_item_ids;
-    }
-
-    bool node_impl::is_sync_paused(const peer_connection& peer)
-    {
-      return fc::time_point::now() < peer.sync_paused_until;
-    }
-
-    // The token the client holds the unchecked sync blocks the peer delivered by (see node_delegate::handle_block());
-    // given once, never to another connection
-    uint64_t node_impl::sync_token_of(peer_connection& peer)
-    {
-      VERIFY_CORRECT_THREAD();
-      if (!peer.sync_token)
-        peer.sync_token = ++_last_sync_token;
-      return peer.sync_token;
-    }
-
-    // Has the client remove the unchecked sync blocks it holds for the peer: it disconnected, its delivered branch
-    // stopped growing, or the chain it lists is not longer than ours, so only a switch to another branch can use them
-    void node_impl::discard_sync_blocks_of_peer(peer_connection* peer)
-    {
-      VERIFY_CORRECT_THREAD();
-      if (!peer->holds_sync_blocks)
-        return;
-      dlog("discarding the unchecked sync blocks of peer ${peer}", ("peer", peer->get_remote_endpoint()));
-      peer->holds_sync_blocks = false;
-      _delegate->discard_sync_blocks(peer->sync_token);
-    }
-
-    // A peer whose unchecked sync blocks the client kept none of for sync_blocks_stall_seconds while sync with it was
-    // not paused has its sync blocks discarded: they take the budget other peers' branches may need
-    void node_impl::discard_stalled_sync_blocks()
-    {
-      VERIFY_CORRECT_THREAD();
-      const fc::time_point now = fc::time_point::now();
-      for (const peer_connection_ptr& peer : _active_connections)
-        if (peer->holds_sync_blocks && !is_sync_paused(*peer) &&
-            now - peer->last_sync_block_kept_time >= fc::seconds(_node_configuration.sync_blocks_stall_seconds))
-          discard_sync_blocks_of_peer(peer.get());
-    }
-
-    // The client didn't store a sync block of the peer's: what it listed after that block builds on it, so none of it
-    // can be stored either until a switch frees room, and asking again at once gets the same answer.  Its ids are
-    // dropped and sync with it waits for resume_paused_syncs()
-    void node_impl::pause_sync_with_peer(peer_connection* peer)
-    {
-      VERIFY_CORRECT_THREAD();
-      dlog("pausing sync with peer ${peer} for ${seconds} s: the client did not store its sync block",
-           ("peer", peer->get_remote_endpoint())("seconds", _node_configuration.sync_block_budget_pause_seconds));
-      peer->sync_paused_until = fc::time_point::now() + fc::seconds(_node_configuration.sync_block_budget_pause_seconds);
-      peer->ids_of_items_to_get.clear();
-      peer->number_of_unfetched_item_ids = 0;
-    }
-
-    void node_impl::resume_paused_syncs()
-    {
-      VERIFY_CORRECT_THREAD();
-      for (const peer_connection_ptr& peer : _active_connections)
-      {
-        if (peer->sync_paused_until == fc::time_point() || is_sync_paused(*peer))
-          continue;
-        peer->sync_paused_until = fc::time_point();
-        // the time paused doesn't count as time its delivered branch stopped growing
-        peer->last_sync_block_kept_time = fc::time_point::now();
-        dlog("resuming sync with peer ${peer}", ("peer", peer->get_remote_endpoint()));
-        start_synchronizing_with_peer(peer);
-      }
+      if (!peer.ids_of_items_to_get.empty())
+        highest = std::max(highest, peer.first_id_block_number + (uint32_t)peer.ids_of_items_to_get.size() - 1 +
+                                    peer.number_of_unfetched_item_ids);
+      return highest;
     }
 
     // stalled_head_resync_due() restarts sync only on a far-future advertisement, but a peer that has
@@ -6870,30 +6767,19 @@ namespace graphene { namespace net {
       bool client_accepted_block = false;
       bool discontinue_fetching_blocks_from_peer = false;
       bool sync_block_could_not_link = false;
-      bool sync_block_refused = false;
       bool sync_block_body_mismatch = false;
       const uint32_t block_number = full_block->get_block_num();
       const block_id_type& block_id = full_block->get_block_id();
-      // the client holds what it stores of the block unchecked by the delivering peer's token; a peer gone already has
-      // had its blocks discarded, so a block it delivered is held to the bounds of unchecked blocks received live
-      const peer_connection_ptr sync_peer_connection = item.delivering_peer.lock();
-      const uint64_t sync_peer = sync_peer_connection && _active_connections.find(sync_peer_connection) != _active_connections.end() ?
-                                 sync_token_of(*sync_peer_connection) : 0;
 
       fc::oexception handle_message_exception;
 
       try
       {
         fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
-        const block_handling_result result = _delegate->handle_block(full_block, true, sync_peer);
+        const block_handling_result result = _delegate->handle_block(full_block, true);
         const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
         if (result == block_handling_result::refused)
           record_refused_block(full_block);
-        if (result == block_handling_result::kept_unchecked && sync_peer)
-        {
-          sync_peer_connection->holds_sync_blocks = true;
-          sync_peer_connection->last_sync_block_kept_time = fc::time_point::now();
-        }
 
         if (block_number % 1000 == 0)
           ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
@@ -6931,14 +6817,6 @@ namespace graphene { namespace net {
         handle_message_exception = e;
         discontinue_fetching_blocks_from_peer = true;
       }
-      catch (const sync_block_refused_exception& e)
-      {
-        // the client logs a refusal for its budget, rate-limited, for the operator
-        fc_dlog(fc::logger::get("sync"), "p2p could not store sync block #${block_number} ${block_id}: ${e}",
-                (block_number)(block_id)("e", (fc::exception)e));
-        handle_message_exception = e;
-        sync_block_refused = true;
-      }
       catch (const unlinkable_block_exception& e)
       {
         // This is almost always a benign race rather than peer misbehavior: while this block was
@@ -6948,19 +6826,10 @@ namespace graphene { namespace net {
         // the peers: disconnecting everyone who had it in flight is how routine delivery races
         // amplified into the network-wide disconnect storm of 2026-07-09 (the live-mode path was
         // made tolerant then; this is the sync-mode counterpart).
-        fc_dlog(fc::logger::get("sync"), "p2p could not link sync block #${block_number} ${block_id}, likely a stale delivery race; ignoring it: ${e}",
+        fc_wlog(fc::logger::get("sync"), "p2p could not link sync block #${block_number} ${block_id}, likely a stale delivery race; ignoring it: ${e}",
                 (block_number)(block_id)("e", (fc::exception)e));
-        // one peer can deliver any number of them
-        ++_unlinkable_sync_blocks_since_warning;
-        const fc::time_point now = fc::time_point::now();
-        if (_last_unlinkable_sync_block_warning_time == fc::time_point() ||
-            now - _last_unlinkable_sync_block_warning_time >= fc::seconds(GRAPHENE_NET_UNLINKABLE_SYNC_BLOCK_WARNING_INTERVAL_SEC))
-        {
-          wlog("Could not link ${count} sync block(s) since the last such warning, the last #${block_number} (id:${block_id}), "
-               "likely stale delivery races; ignoring them", ("count", _unlinkable_sync_blocks_since_warning)(block_number)(block_id));
-          _last_unlinkable_sync_block_warning_time = now;
-          _unlinkable_sync_blocks_since_warning = 0;
-        }
+        wlog("Could not link sync block #${block_number} (id:${block_id}), likely a stale delivery race; ignoring it",
+             (block_number)(block_id));
         handle_message_exception = e;
         sync_block_could_not_link = true;
       }
@@ -7087,23 +6956,6 @@ namespace graphene { namespace net {
         {
           ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
           if (peer->ids_of_items_being_processed.erase(block_id) > 0 && peer->idle())
-            peers_to_fetch_ids_from.insert(peer);
-        }
-      }
-      else if (sync_block_refused)
-      {
-        // not peer misbehavior either, but the blocks the delivering peer listed after this one build on it and can't
-        // be stored until a switch frees room, so sync with it pauses instead of asking for the block again at once.
-        // The client holds another peer's blocks apart, so the others that offered the block are asked again
-        if (_total_number_of_unfetched_items > 0)
-          --_total_number_of_unfetched_items;
-        for (const peer_connection_ptr& peer : _active_connections)
-        {
-          ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
-          const bool offered = peer->ids_of_items_being_processed.erase(block_id) > 0;
-          if (peer == sync_peer_connection)
-            pause_sync_with_peer(peer.get());
-          else if (offered && peer->idle())
             peers_to_fetch_ids_from.insert(peer);
         }
       }
@@ -7483,7 +7335,7 @@ namespace graphene { namespace net {
           fc_ilog(fc::logger::get("sync"),
                   "p2p pushing block #${block_num} ${block_id} from ${peer} (message_id was ${legacy_block_message_hash})",
                   (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())(legacy_block_message_hash));
-          const block_handling_result result = _delegate->handle_block(full_block, false, 0);
+          const block_handling_result result = _delegate->handle_block(full_block, false);
           message_validated_time = fc::time_point::now();
           if (result == block_handling_result::refused || result == block_handling_result::kept_unchecked)
           {
@@ -10600,7 +10452,7 @@ namespace graphene { namespace net {
         std::visit(overloaded {
                      [&](const std::shared_ptr<full_block_type>& full_block) {
                        std::vector<fc::uint160_t> contained_transaction_message_ids;
-                       destination_node->delegate->handle_block(full_block, false, 0);
+                       destination_node->delegate->handle_block(full_block, false);
                      },
                      [&](const std::shared_ptr<full_transaction_type>& full_transaction) {
                        destination_node->delegate->submit_transaction(full_transaction, node_id_t(), [](const fc::exception_ptr&, bool, bool) {});
@@ -10718,15 +10570,9 @@ namespace graphene { namespace net {
       INVOKE_AND_COLLECT_STATISTICS(handle_message, message_to_handle);
     }
 
-    block_handling_result statistics_gathering_node_delegate_wrapper::handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode,
-                                                                                   uint64_t sync_peer)
+    block_handling_result statistics_gathering_node_delegate_wrapper::handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode)
     {
-      INVOKE_AND_COLLECT_STATISTICS(handle_block, full_block, sync_mode, sync_peer);
-    }
-
-    void statistics_gathering_node_delegate_wrapper::discard_sync_blocks( uint64_t sync_peer )
-    {
-      INVOKE_AND_COLLECT_STATISTICS(discard_sync_blocks, sync_peer);
+      INVOKE_AND_COLLECT_STATISTICS(handle_block, full_block, sync_mode);
     }
 
     void statistics_gathering_node_delegate_wrapper::submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,

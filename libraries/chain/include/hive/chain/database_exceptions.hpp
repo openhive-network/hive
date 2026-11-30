@@ -94,10 +94,6 @@ namespace hive { namespace chain {
   // the id may be genuine, only this copy of the body is wrong, so a correct copy may still arrive from elsewhere
   FC_DECLARE_DERIVED_EXCEPTION( block_body_mismatch_exception,     hive::chain::block_validate_exception, 4020100, "block body does not match its header" )
 
-  // an unchecked sync block was not stored: its parent is not stored, or the connection that delivered it holds as many
-  // unchecked sync blocks at its height or of the budget as it may (fork_database::push_block())
-  FC_DECLARE_DERIVED_EXCEPTION( sync_block_refused_exception,      hive::chain::unlinkable_block_exception, 4080100, "unchecked sync block not stored" )
-
   FC_DECLARE_DERIVED_EXCEPTION( transaction_expiration_exception,  hive::chain::transaction_check_exception, 4030100, "transaction expiration exception" )
   FC_DECLARE_DERIVED_EXCEPTION( transaction_tapos_exception,       hive::chain::transaction_check_exception, 4030200, "transaction tapos exception" )
 

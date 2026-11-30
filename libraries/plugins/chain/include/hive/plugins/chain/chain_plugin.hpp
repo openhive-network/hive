@@ -86,9 +86,6 @@ public:
   /// Whether the block @p id is stored without its producer signature checked (hive::chain::fork_item::unchecked);
   /// takes no lock of the state
   bool is_unchecked_block( const block_id_type& id ) const;
-  /// Has the blocks of a sync kept unchecked that the connection @p sync_peer holds removed on the writer thread, after
-  /// the requests queued before (hive::chain::sync_block_writer::discard_sync_blocks()); doesn't wait for it
-  void queue_sync_blocks_discard( uint64_t sync_peer );
   void push_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );
   // nonblocking version of push_generate_block_request used by queen_plugin
   void queue_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );

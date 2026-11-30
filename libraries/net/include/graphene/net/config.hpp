@@ -1051,10 +1051,6 @@
 // answered so in between are counted in the next warning
 #define GRAPHENE_NET_NOT_AVAILABLE_WARNING_INTERVAL_SEC            60
 
-// how often, at most, a node warns that it could not link a sync block (and skipped it); the blocks skipped so in
-// between are counted in the next warning
-#define GRAPHENE_NET_UNLINKABLE_SYNC_BLOCK_WARNING_INTERVAL_SEC    60
-
 // ---------------------------------------------------------------------------------------------------------------------
 // Liveness: request timeouts, the slow-reader rule, stall recovery, and the disconnect breakers.
 // Owner: node_impl::terminate_inactive_connections_loop() (judge_handshaking_connection(), judge_active_connection()),
@@ -1161,21 +1157,6 @@
 // advanced for it and nothing we asked for is outstanding, advertisement or not.
 // Basis: reasoned.
 #define GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC                       60
-
-// default node_configuration::sync_block_budget_pause_seconds: how long sync with a peer pauses when the client did
-// not store one of its sync blocks: the peer holds as many unchecked sync blocks at that height, or of its share of
-// sync-unchecked-blocks-budget, as it may, the budget is full, or the block's parent is not stored. What the peer
-// listed after that block builds on it, so asking again at once gets the same answer; sync with the peer starts anew,
-// with new block ids, when the pause ends.
-// Basis: reasoned.
-#define GRAPHENE_NET_DEFAULT_SYNC_BLOCK_BUDGET_PAUSE_SEC           30
-
-// default node_configuration::sync_blocks_stall_seconds: the unchecked sync blocks the client holds for a peer are
-// discarded once it kept none more of them for this long while sync with the peer was not paused (the time paused
-// doesn't count). A peer delivering a longer branch keeps adding to it; one that stopped holds budget the others' may
-// need. They are discarded at once when the peer disconnects or lists a chain that ends at or below our head.
-// Basis: reasoned (twice the pause, and many block intervals).
-#define GRAPHENE_NET_DEFAULT_SYNC_BLOCKS_STALL_SEC                 60
 
 // stall rule 3, peer expansion: default node_configuration::peer_expansion_timeout, N seconds:
 //   1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has

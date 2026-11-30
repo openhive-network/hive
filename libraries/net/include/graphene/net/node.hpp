@@ -335,28 +335,15 @@ namespace graphene { namespace net {
           *  @brief Called when a new block comes in from the network
           *
           *  @param sync_mode true if the message was fetched through the sync process, false during normal operation
-          *  @param sync_peer in sync mode, a token of the connection that delivered the block, by which the client
-          *         holds what it stores of it unchecked (see discard_sync_blocks()); 0 otherwise, or when that
-          *         connection is gone
           *  @returns whether the block was applied, made the blockchain switch forks, or was only stored
           *           on a shorter fork (and therefore not validated)
           *
           *  @throws block_body_mismatch_exception if the block's transactions don't match the merkle root
           *          in its header (only this copy is bad, the block id itself may be genuine)
-          *  @throws sync_block_refused_exception if the sync block was not stored: its parent is not stored, or the
-          *          client holds as many unchecked sync blocks of @p sync_peer at its height or of its budget as it may
           *  @throws exception if error validating the item, otherwise the item is
           *          safe to broadcast on.
           */
-         virtual block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode,
-                                                    uint64_t sync_peer) = 0;
-
-         /**
-          *  Has the client remove the sync blocks it stored unchecked for the connection token @p sync_peer (see
-          *  handle_block()), but those it applied since and those a block of another connection builds on; after the
-          *  blocks handed to handle_block() before.  Doesn't wait for it.
-          */
-         virtual void discard_sync_blocks( uint64_t sync_peer ) = 0;
+         virtual block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) = 0;
 
          /**
           *  @brief Called when a new transaction comes in from the network; hands it over for validation

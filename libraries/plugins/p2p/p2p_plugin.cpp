@@ -98,9 +98,7 @@ public:
   // node_delegate interface
   virtual bool has_item( const graphene::net::item_id& ) override;
   virtual bool is_unchecked_block( const graphene::net::item_hash_t& block_id ) override;
-  virtual graphene::net::block_handling_result handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool,
-                                                            uint64_t) override;
-  virtual void discard_sync_blocks( uint64_t sync_peer ) override;
+  virtual graphene::net::block_handling_result handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool) override;
   virtual void submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
                                   const graphene::net::node_id_t& originating_peer,
                                   graphene::net::transaction_validated_callback on_validated) override;
@@ -179,13 +177,7 @@ bool p2p_plugin_impl::is_unchecked_block( const graphene::net::item_hash_t& bloc
   return chain.is_unchecked_block( block_id );
 }
 
-void p2p_plugin_impl::discard_sync_blocks( uint64_t sync_peer )
-{
-  chain.queue_sync_blocks_discard( sync_peer );
-}
-
-graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool sync_mode,
-                                                                   uint64_t sync_peer)
+graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool sync_mode)
 { try {
   if( shutdown_helper.is_running() )
   {
@@ -216,7 +208,7 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
         uint32_t skip_flags = (block_producer | force_validate) ? chain::database::skip_nothing : chain::database::skip_transaction_signatures;
         std::shared_ptr<chain::p2p_block_flow_control> p2p_block_ctrl;
         if (sync_mode)
-          p2p_block_ctrl = std::make_shared<chain::sync_block_flow_control>(full_block, skip_flags, sync_peer);
+          p2p_block_ctrl = std::make_shared<chain::sync_block_flow_control>(full_block, skip_flags);
         else
           p2p_block_ctrl = std::make_shared<chain::p2p_block_flow_control>(full_block, skip_flags);
         const bool switched_forks = chain.accept_block(p2p_block_ctrl, sync_mode);
@@ -243,12 +235,6 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
 
       return result;
     }
-    catch (const chain::sync_block_refused_exception& e)
-    {
-      // translate to a graphene::net exception, so the node pauses sync with the peer that delivered the block
-      fc_dlog(fc::logger::get("sync"), "Error when pushing block:\n${e}", ("e", e.to_detail_string()));
-      FC_THROW_EXCEPTION(graphene::net::sync_block_refused_exception, "Error when pushing block:\n${e}", ("e", e.to_detail_string()));
-    }
     catch (const chain::unlinkable_block_exception& e)
     {
       // translate to a graphene::net exception
@@ -267,12 +253,7 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
     {
       //fc_elog(fc::logger::get("sync"), "Error when pushing block:\n${e}", ("e", e.to_detail_string()));
       //elog("Error when pushing block:\n${e}", ("e", e.to_detail_string()));
-      if (e.code() == chain::sync_block_refused_exception::code_value)
-      {
-        elog("Rethrowing as graphene::net exception");
-        FC_THROW_EXCEPTION(graphene::net::sync_block_refused_exception, "Error when pushing block:\n${e}", ("e", e.to_detail_string()));
-      }
-      else if (e.code() == 4080000)
+      if (e.code() == 4080000)
       {
         elog("Rethrowing as graphene::net exception");
         FC_THROW_EXCEPTION(graphene::net::unlinkable_block_exception, "Error when pushing block:\n${e}", ("e", e.to_detail_string()));
@@ -294,7 +275,7 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
     FC_THROW_EXCEPTION(graphene::net::p2p_node_shutting_down_exception, "Preventing further processing of ignored block...");
   }
   return graphene::net::block_handling_result::ignored;
-} FC_CAPTURE_AND_RETHROW((sync_mode)(sync_peer)) }
+} FC_CAPTURE_AND_RETHROW((sync_mode)) }
 
 void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
                                          const graphene::net::node_id_t& originating_peer,
