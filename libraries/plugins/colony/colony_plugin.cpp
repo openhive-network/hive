@@ -22,8 +22,10 @@
 
 #include <boost/scope_exit.hpp>
 
+#include <iomanip>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <unordered_map>
 
 #define COLONY_COMMENT_BUFFER 10000 // number of recent comments kept as targets for replies/votes
@@ -249,9 +251,10 @@ void transaction_builder::finalize()
   {
     if( stats.count == 0 )
       return;
-    ilog( "${d}: ${c} (%${p}.${bp}), avg.extra: ${e}, avg.size: ${s}",
-      ( "d", name )( "c", stats.count )( "p", stats.count * 100 / _tx_num )
-      ( "bp", stats.count * 10000 / _tx_num % 100 )
+    std::ostringstream percent;
+    percent << std::fixed << std::setprecision( 2 ) << double( stats.count ) * 100 / _tx_num;
+    ilog( "${d}: ${c} (%${p}), avg.extra: ${e}, avg.size: ${s}",
+      ( "d", name )( "c", stats.count )( "p", percent.str() )
       ( "e", ( stats.extra_size + stats.count / 2 ) / stats.count )
       ( "s", ( stats.real_size + stats.count / 2 ) / stats.count ) );
   };
