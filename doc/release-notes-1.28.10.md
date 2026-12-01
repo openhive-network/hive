@@ -76,9 +76,9 @@ A 1.28.10 node asks its peers for at most 200 blocks in one request, whatever `m
 says. It serves a peer's request for up to 2,000 blocks in full and disconnects a peer that asks for more in one
 request.
 
-A 1.28.8 node asks for as many blocks as its `maximum_blocks_per_peer_during_syncing` says (200 by default). 1.28.10
-nodes serve such a node set up to 2,000, so it syncs from them. 1.28.9-rc2 nodes disconnect a peer that asks for more
-than 200 blocks, so a 1.28.8 node set higher syncs only from 1.28.10 nodes. Set it to 200 or less, or upgrade it.
+1.28.8 and 1.28.9-rc2 nodes ask for as many blocks as their `maximum_blocks_per_peer_during_syncing` says (200 by
+default) and serve requests of any size. 1.28.10 nodes serve such a node set up to 2,000 in full, so it syncs from
+them; one set higher loses its connections to 1.28.10 nodes whenever it syncs. Set it to 2,000 or less, or upgrade it.
 
 ## Refused dialers wait before they redial
 
