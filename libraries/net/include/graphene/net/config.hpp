@@ -1215,6 +1215,23 @@
 // Basis: reasoned.
 #define GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC                          30
 
+// a sync with a peer that made no progress for this long (since it started, the peer sent us no list of ids and
+// delivered us no sync block) no longer keeps the far-ahead restart (stall rule 2b) off: a peer that started a sync
+// and then answers nothing, or whose offered blocks we no longer ask it for, would otherwise keep us on our branch
+// for as long as it stays connected.  A restart this allows keeps a peer whose sync blocks we stopped fetching
+// (inhibit_fetching_sync_blocks) so
+// Basis: reasoned: five default request timeouts (GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS), so a sync whose
+// requests are answered in time is not restarted; at most one synopsis exchange per that interval, as
+// GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC
+#define GRAPHENE_NET_STUCK_SYNC_SEC                                30
+
+// the sync loop asks a peer for sync blocks only when nothing we asked it for is outstanding, and waits for our
+// transaction requests to it to end (see node_impl::on_item_request_ended()).  A relay that always has one of them
+// outstanding is asked once it has waited this long with only transactions outstanding
+// Basis: reasoned: longer than one transaction request may take (GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS),
+// so a peer whose requests end is asked when they end, and two block intervals at most of a sync that waits
+#define GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC                6
+
 // stall rule 3, peer expansion: default node_configuration::peer_expansion_timeout, N seconds:
 //   1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has
 //      delivered us a block that we pushed for N s.

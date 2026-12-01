@@ -371,9 +371,14 @@ namespace graphene { namespace net
       item_hash_t last_block_delegate_has_seen; /// the hash of the last block  this peer has told us about that the peer knows
       fc::time_point_sec last_block_time_delegate_has_seen;
       bool inhibit_fetching_sync_blocks = false;
-      // the sync loop passed this peer over, with sync blocks to ask of it, while it held only our item requests (a
-      // transaction or live block fetch): the end of the last of them wakes the loop (see node_impl::on_item_request_ended())
-      bool sync_waits_for_item_requests = false;
+      // since when the sync loop passes this peer over, with sync blocks to ask of it, while it holds only our item
+      // requests (a transaction or live block fetch); empty when it doesn't.  The end of the last of them, or of one
+      // once only transactions are outstanding and GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC passed, wakes the loop
+      // (see node_impl::on_item_request_ended())
+      fc::time_point sync_waits_for_item_requests_since;
+      // when sync with this peer last started, or it last sent us a list of ids or delivered us a sync block (see
+      // GRAPHENE_NET_STUCK_SYNC_SEC)
+      fc::time_point last_sync_progress_time;
       // the long synopses this peer sent us recently (see GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS)
       graphene::net::long_synopses long_synopses_received;
       // a sync block of this peer's was on a fork older than our undo history allows us to switch to: sync blocks are
