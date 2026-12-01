@@ -786,6 +786,8 @@ namespace graphene { namespace net {
       void fetch_sync_items_loop();
       void trigger_fetch_sync_items_loop();
       void on_item_request_ended(peer_connection& peer);
+      static bool sync_waits_for_item_requests(const peer_connection& peer);
+      static bool sync_wait_for_transactions_over(const peer_connection& peer, fc::time_point now);
 
       /// a peer listed in a fetch pass, and the items it is to be asked for
       struct peer_and_items_to_fetch
@@ -1113,7 +1115,7 @@ namespace graphene { namespace net {
       void process_ordinary_message(peer_connection* originating_peer, const message& message_to_process, const message_hash_type& message_hash);
 
       void start_synchronizing();
-      void start_synchronizing_with_peer(const peer_connection_ptr& peer);
+      void start_synchronizing_with_peer(const peer_connection_ptr& peer, bool keep_sync_fetching_inhibited = false);
 
       void new_peer_just_added(const peer_connection_ptr& peer); /// called after a peer finishes handshaking, kicks off syncing
 
@@ -1853,6 +1855,7 @@ namespace graphene { namespace net {
           {
             ASSERT_TASK_NOT_PREEMPTED();
             std::set<item_hash_t> sync_items_to_request;
+            const fc::time_point now = fc::time_point::now();
 
             // as in fetch_items_loop() (see choose_block_source()), a peer kept despite sending us a block whose
             // body didn't match its header is asked for a block only if no other peer we sync from still has it
@@ -1882,13 +1885,15 @@ namespace graphene { namespace net {
             {
               const peer_connection_ptr& peer = peers_in_request_order[peer_index];
               const bool peer_is_deprioritized = peer_index >= first_deprioritized_peer;
-              peer->sync_waits_for_item_requests = false;
+              if (peer->inhibit_fetching_sync_blocks || !sync_waits_for_item_requests(*peer))
+                peer->sync_waits_for_item_requests_since = fc::time_point();
+              else if (peer->sync_waits_for_item_requests_since == fc::time_point())
+                peer->sync_waits_for_item_requests_since = now;
               if (peer->inhibit_fetching_sync_blocks)
                 dlog("Skipping peer ${peer} because we've inhibited fetching sync blocks from them.  idle: ${idle}, we_need_sync_items_from_peer: ${we_need_sync_items_from_peer}",
                      ("peer", peer->get_remote_endpoint())("idle", peer->idle())("we_need_sync_items_from_peer", peer->we_need_sync_items_from_peer));
-              else if (!peer->idle())
-                peer->sync_waits_for_item_requests = peer->sync_items_requested_from_peer.empty() && !peer->item_ids_requested_from_peer &&
-                                                      peer->we_need_sync_items_from_peer && !peer->ids_of_items_to_get.empty();
+              else if (!peer->idle() && !sync_wait_for_transactions_over(*peer, now))
+                ; // asked once its requests end (on_item_request_ended())
               else
               {
                 dlog("peer ${peer} is idle", ("peer", peer->get_remote_endpoint()));
@@ -1971,16 +1976,32 @@ namespace graphene { namespace net {
         _retrigger_fetch_sync_items_loop_promise->set_value();
     }
 
+    // Whether the sync loop has sync blocks to ask of @p peer but passes it over because it holds our item requests (a
+    // transaction or live block fetch) and nothing else we asked it for
+    bool node_impl::sync_waits_for_item_requests(const peer_connection& peer)
+    {
+      return !peer.idle() && peer.sync_items_requested_from_peer.empty() && !peer.item_ids_requested_from_peer &&
+             peer.we_need_sync_items_from_peer && !peer.ids_of_items_to_get.empty();
+    }
+
+    // Whether the sync loop, waiting for @p peer's item requests to end, asks it for sync blocks anyway: only
+    // transactions are outstanding with it and it has waited GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC.  A relay at
+    // live sync may always have one of them outstanding
+    bool node_impl::sync_wait_for_transactions_over(const peer_connection& peer, fc::time_point now)
+    {
+      return peer.sync_waits_for_item_requests_since != fc::time_point() && peer.can_take_item_request() &&
+             now - peer.sync_waits_for_item_requests_since >= fc::seconds(GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC);
+    }
+
     // The sync loop passes over a peer holding our transaction or live block requests and sleeps; once the last of
-    // them is answered nothing else need wake it, so this does.  A request that times out closes the connection
+    // them is answered, or one is once the wait is over (sync_wait_for_transactions_over()), nothing else need wake it,
+    // so this does.  A request that times out closes the connection
     void node_impl::on_item_request_ended(peer_connection& peer)
     {
       VERIFY_CORRECT_THREAD();
-      if (peer.sync_waits_for_item_requests && peer.idle())
-      {
-        peer.sync_waits_for_item_requests = false;
+      if (peer.sync_waits_for_item_requests_since != fc::time_point() &&
+          (peer.idle() || sync_wait_for_transactions_over(peer, fc::time_point::now())))
         trigger_fetch_sync_items_loop();
-      }
     }
 
     fc::time_point node_impl::oldest_item_timestamp_to_fetch() const
@@ -5121,6 +5142,7 @@ namespace graphene { namespace net {
           }
         }
         originating_peer->item_ids_requested_from_peer.reset();
+        originating_peer->last_sync_progress_time = fc::time_point::now();
 
         // if exceptions are throw after clearing the item_ids_requested_from_peer (above),
         // it could leave our sync in a stalled state.  Wrap a try/catch around the rest
@@ -5737,7 +5759,7 @@ namespace graphene { namespace net {
                 wlog("peer ${endpoint} keeps advertising blocks far past our head, the last ${hash}: it is probably on a "
                      "longer branch, restarting sync with them",
                      ("endpoint", originating_peer->get_remote_endpoint())("hash", item_hash));
-                start_synchronizing_with_peer(originating_peer->shared_from_this());
+                start_synchronizing_with_peer(originating_peer->shared_from_this(), true);
               }
               else
                 wlog("ignoring advertisement of block ${hash} from ${endpoint}: it claims a height implausibly far past our head",
@@ -6220,7 +6242,8 @@ namespace graphene { namespace net {
     // sync with it, whether our head moves or not: once it advertised GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC
     // such blocks, each of a higher number than the last, it is most likely on a longer branch than ours that its answer
     // to a synopsis didn't offer us (it found us in sync then).  At most once per GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC per
-    // peer, so a peer fabricating ever higher ids costs us one synopsis exchange per interval at most
+    // peer, so a peer fabricating ever higher ids costs us one synopsis exchange per interval at most.  A sync with the
+    // peer under way keeps it off only while it makes progress (GRAPHENE_NET_STUCK_SYNC_SEC)
     bool node_impl::far_ahead_resync_due(peer_connection* peer, uint32_t advertised_block_num)
     {
       VERIFY_CORRECT_THREAD();
@@ -6229,9 +6252,9 @@ namespace graphene { namespace net {
       peer->highest_far_ahead_block_advertised = advertised_block_num;
       if (++peer->far_ahead_blocks_advertised < GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC)
         return false;
-      if (peer->we_need_sync_items_from_peer)
-        return false; // a sync with this peer is already under way; let it finish
       const fc::time_point now = fc::time_point::now();
+      if (peer->we_need_sync_items_from_peer && now - peer->last_sync_progress_time < fc::seconds(GRAPHENE_NET_STUCK_SYNC_SEC))
+        return false; // a sync with this peer is under way; let it finish
       if (peer->last_far_ahead_resync_time != fc::time_point() &&
           now - peer->last_far_ahead_resync_time < fc::seconds(GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC))
         return false;
@@ -7751,6 +7774,7 @@ namespace graphene { namespace net {
         try
         {
           originating_peer->last_sync_item_received_time = fc::time_point::now();
+          originating_peer->last_sync_progress_time = originating_peer->last_sync_item_received_time;
           _active_sync_requests.erase(full_block->get_block_id());
           process_block_during_sync(originating_peer, full_block);
           if (originating_peer->idle())
@@ -8503,17 +8527,21 @@ namespace graphene { namespace net {
            ("type", message_to_process.msg_type)("endpoint", originating_peer->get_remote_endpoint()));
     }
 
-    void node_impl::start_synchronizing_with_peer( const peer_connection_ptr& peer )
+    // @p keep_sync_fetching_inhibited for a restart on the peer's advertisements alone (far_ahead_resync_due()): the
+    // ids they carry cost the peer nothing, so they don't lift an inhibit_fetching_sync_blocks it earned
+    void node_impl::start_synchronizing_with_peer( const peer_connection_ptr& peer, bool keep_sync_fetching_inhibited )
     {
       VERIFY_CORRECT_THREAD();
       peer->ids_of_items_to_get.clear();
       peer->number_of_unfetched_item_ids = 0;
       peer->we_need_sync_items_from_peer = true;
+      peer->last_sync_progress_time = fc::time_point::now();
       peer->last_block_delegate_has_seen = item_hash_t();
       // the genesis time, not the epoch: the plausible number of sync blocks is measured from it
       peer->last_block_time_delegate_has_seen = _delegate->get_block_time(item_hash_t());
       // a fork we can't switch to stays one for the connection
-      peer->inhibit_fetching_sync_blocks = peer->on_unreachable_fork;
+      if (!keep_sync_fetching_inhibited)
+        peer->inhibit_fetching_sync_blocks = peer->on_unreachable_fork;
       fetch_next_batch_of_item_ids_from_peer( peer.get() );
     }
 

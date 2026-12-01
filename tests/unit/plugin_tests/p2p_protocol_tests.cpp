@@ -3629,6 +3629,239 @@ BOOST_AUTO_TEST_CASE( stalled_head_resync_test )
   } );
 }
 
+/// A peer that advertises blocks implausibly far past the node's head, each of a higher number than the last, makes the
+/// node ask it for block ids once it advertised GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC (3) of them,
+/// although the node's head has just advanced; an advertisement repeating a block number doesn't count. The node asks
+/// it again no sooner than GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC (30 s) later, however many more it advertises (T)
+BOOST_AUTO_TEST_CASE( far_ahead_advertisements_restart_sync_once_per_interval_test )
+{
+  const uint32_t synced = 5;
+  const std::vector< block_ptr > chain = generate_chain( synced );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    auto peer = make_peer( "peer advertising a growing branch" );
+    // a head no higher than the node's keeps the restart without any advertisement (stalled_head_restarts_sync_test) out of the way
+    peer->hello().last_known_block_number = synced;
+    connect_active( *peer );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->in_sync(); }, reply_timeout ) );
+    const size_t id_requests = peer->count( fetch_blockchain_item_ids_message_type );
+    const auto id_requests_since = [&]() { return peer->count( fetch_blockchain_item_ids_message_type ) - id_requests; };
+    uint32_t far_ahead_num = synced + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS + 1;
+    const auto advertise_next = [&]() { peer->advertise( block_message_type, { fake_block_id( far_ahead_num++, "growing branch" ) } ); };
+
+    advertise_next();
+    peer->advertise( block_message_type, { fake_block_id( far_ahead_num - 1, "growing branch" ) } );
+    advertise_next();
+    fc::usleep( quiet_period );
+    BOOST_REQUIRE_MESSAGE( id_requests_since() == 0, "a repeated block number counted" );
+
+    advertise_next();
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return id_requests_since() != 0; }, reply_timeout ), "the node did not restart sync" );
+    const fc::time_point first_restart = peer->received( fetch_blockchain_item_ids_message_type )[ id_requests ].time;
+
+    while( fc::time_point::now() < first_restart + fc::seconds( GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC - 2 ) )
+    {
+      advertise_next();
+      fc::usleep( fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_EQUAL( id_requests_since(), 1u );
+
+    const fc::time_point deadline = first_restart + fc::seconds( GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC + 10 );
+    while( id_requests_since() == 1 && fc::time_point::now() < deadline )
+    {
+      advertise_next();
+      wait_until( [&]() { return id_requests_since() > 1; }, fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( id_requests_since() == 2, "the node did not restart sync again" );
+    const fc::time_point second_restart = peer->received( fetch_blockchain_item_ids_message_type )[ id_requests + 1 ].time;
+    BOOST_CHECK_GE( ( second_restart - first_restart ).count(), fc::seconds( GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC - 1 ).count() );
+    require_kept( *peer );
+  } );
+}
+
+/// A split heals while the node is on the shorter branch with other producers: a sibling peer keeps delivering it the
+/// blocks of that branch, so its head keeps advancing by peers' blocks and stall rule 2 doesn't apply. The relay on the
+/// longer branch answered the node's only request for block ids with a block the node has, so it offers the node
+/// nothing, and advertises the blocks of its branch, each far past the node's head. Those advertisements alone make
+/// the node ask the relay for block ids again; it syncs the longer branch from it and switches to it, and its last
+/// irreversible block moves onto that branch
+BOOST_AUTO_TEST_CASE( far_ahead_restart_moves_producer_to_longer_branch_test )
+{
+  const uint32_t synced = 26;
+  const uint32_t fork_at = 24;
+  const uint32_t longer_count = 70;
+  const std::vector< block_ptr > shorter = generate_chain( 40 );
+  const std::vector< block_ptr > longer = generate_chain( longer_count, fork_at );
+  BOOST_REQUIRE( longer[ fork_at - 2 ]->get_block_id() == shorter[ fork_at - 2 ]->get_block_id() );
+  BOOST_REQUIRE( longer[ fork_at - 1 ]->get_block_id() != shorter[ fork_at - 1 ]->get_block_id() );
+  start_node();
+  run( [&]()
+  {
+    sync_node( shorter, synced );
+    BOOST_REQUIRE_LT( last_irreversible_block_num(), fork_at );
+    auto sibling = connect_live_peer( "sibling producer on the shorter branch", shorter );
+    auto relay = make_peer( "relay on the longer branch" );
+    connect_active( *relay );
+    BOOST_REQUIRE( wait_until( [&]() { return relay->in_sync(); }, reply_timeout ) );
+    relay->serve_blocks( longer );
+    const size_t id_requests = relay->count( fetch_blockchain_item_ids_message_type );
+    const auto resynced = [&]() { return relay->count( fetch_blockchain_item_ids_message_type ) > id_requests; };
+
+    uint32_t shorter_head = synced;
+    for( int i = 0; i < 10 && !resynced(); ++i )
+    {
+      sibling->advertise( block_message_type, { shorter[ shorter_head ]->get_block_id() } );
+      BOOST_REQUIRE_MESSAGE( head_reaches( ++shorter_head ), "head is " << get_block_num() );
+      const uint32_t far_ahead_num = shorter_head + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS + 1 + i;
+      BOOST_REQUIRE_LE( far_ahead_num, longer_count );
+      relay->advertise( block_message_type, { longer[ far_ahead_num - 1 ]->get_block_id() } );
+      wait_until( resynced, fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( resynced(), "the node did not restart sync with the relay" );
+
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return head_block_id() == longer.back()->get_block_id(); }, fc::seconds( 30 ) ),
+                           "head is " << get_block_num() );
+    const uint32_t last_irreversible = last_irreversible_block_num();
+    BOOST_CHECK_GE( last_irreversible, fork_at );
+    BOOST_CHECK( block_id( last_irreversible ) == longer[ last_irreversible - 1 ]->get_block_id() );
+    require_kept( *relay );
+  } );
+}
+
+/// (T) A lone producer: its head advances only by its own blocks, which don't count as it advancing for stall rule 2.
+/// A peer whose head is past the node's but which answered the node's request for block ids with a block the node
+/// has advertises nothing; once no peer's block advanced the node's head for GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC
+/// (60 s), the node asks it for block ids again, although it produced a block every few seconds, and syncs the blocks
+/// past its own from it. (Here the node's own blocks become irreversible at once, so the peer's chain extends them;
+/// far_ahead_restart_moves_producer_to_longer_branch_test switches branch.) The interval is hard-coded, so the case
+/// takes over a minute
+BOOST_AUTO_TEST_CASE( own_blocks_do_not_hold_off_stalled_head_restart_test )
+{
+  const uint32_t synced = 30;
+  const uint32_t count = 60;
+  const fc::microseconds production_interval = fc::seconds( 6 );
+  const std::vector< block_ptr > chain = generate_chain( count );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    // the node saw a peer's block advance its head at the latest now
+    const fc::time_point head_advanced = fc::time_point::now();
+    auto ahead = make_peer( "silent peer ahead" );
+    ahead->hello().last_known_block_number = count;
+    connect_active( *ahead );
+    BOOST_REQUIRE( wait_until( [&]() { return ahead->in_sync(); }, reply_timeout ) );
+    ahead->serve_blocks( chain );
+    const size_t id_requests = ahead->count( fetch_blockchain_item_ids_message_type );
+    const auto resynced = [&]() { return ahead->count( fetch_blockchain_item_ids_message_type ) > id_requests; };
+
+    const fc::time_point deadline = head_advanced + fc::seconds( GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC + 1 + 15 );
+    while( !resynced() && fc::time_point::now() < deadline )
+    {
+      const uint32_t head = get_block_num();
+      schedule_block();
+      BOOST_REQUIRE_MESSAGE( head_reaches( head + 1 ), "the node did not produce a block" );
+      BOOST_REQUIRE( head_block_id() == chain[ head ]->get_block_id() );
+      wait_until( resynced, production_interval );
+    }
+    BOOST_REQUIRE_MESSAGE( resynced(), "the node did not restart sync" );
+    BOOST_REQUIRE_GT( get_block_num(), synced + 5 );
+    const fc::time_point asked = ahead->received( fetch_blockchain_item_ids_message_type )[ id_requests ].time;
+    BOOST_CHECK_GE( ( asked - head_advanced ).count(), fc::seconds( GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC - 1 ).count() );
+    BOOST_REQUIRE_MESSAGE( head_reaches( count ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain.back()->get_block_id() );
+    require_kept( *ahead );
+  } );
+}
+
+/// (T) A peer that started a sync with the node (it offered blocks the node lacks) and then answers nothing (the node's
+/// request timeout is set far past the bound so it keeps the connection) keeps the far-ahead restart off no longer than
+/// GRAPHENE_NET_STUCK_SYNC_SEC (30 s): the node asks it for block ids again while it keeps advertising blocks of a
+/// growing branch
+BOOST_AUTO_TEST_CASE( stuck_sync_does_not_hold_off_far_ahead_restart_test )
+{
+  const uint32_t synced = 5;
+  const std::vector< block_ptr > chain = generate_chain( 10 );
+  start_node( R"("active_ignored_request_timeout_microseconds":)" + std::to_string( fc::seconds( 120 ).count() ) );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    auto peer = make_peer( "peer that stops answering" );
+    peer->serve_blocks( chain );
+    peer->ignore( fetch_items_message_type );
+    connect_active( *peer );
+    BOOST_REQUIRE( peer->wait_for( fetch_items_message_type, reply_timeout ) );
+    // the node had the peer's ids, its last progress in this sync, before it asked for a block
+    const fc::time_point offered = peer->received( fetch_blockchain_item_ids_message_type ).back().time;
+    const size_t id_requests = peer->count( fetch_blockchain_item_ids_message_type );
+    const auto resynced = [&]() { return peer->count( fetch_blockchain_item_ids_message_type ) > id_requests; };
+
+    uint32_t far_ahead_num = synced + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS + 1;
+    const fc::time_point deadline = offered + fc::seconds( GRAPHENE_NET_STUCK_SYNC_SEC + 1 + 10 );
+    while( !resynced() && fc::time_point::now() < deadline )
+    {
+      peer->advertise( block_message_type, { fake_block_id( far_ahead_num++, "growing branch" ) } );
+      wait_until( resynced, fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( resynced(), "the node did not restart sync" );
+    const fc::time_point asked = peer->received( fetch_blockchain_item_ids_message_type )[ id_requests ].time;
+    BOOST_CHECK_GE( ( asked - offered ).count(), fc::seconds( GRAPHENE_NET_STUCK_SYNC_SEC - 1 ).count() );
+    require_kept( *peer );
+  } );
+}
+
+/// (T) A peer the node stopped fetching sync blocks from (it answered that it doesn't have a block it offered, while the
+/// node thinks it needs the node's blocks) and that advertises blocks of a growing branch is asked for block ids again
+/// once its sync made no progress for GRAPHENE_NET_STUCK_SYNC_SEC (30 s), but stays one the node fetches no sync block
+/// from, although it now delivers the blocks it offers
+BOOST_AUTO_TEST_CASE( far_ahead_restart_keeps_sync_fetching_inhibited_test )
+{
+  const uint32_t synced = 5;
+  const std::vector< block_ptr > chain = generate_chain( 10 );
+  start_node();
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    std::atomic< bool > delivers = false;
+    auto peer = make_peer( "peer missing a block it offered" );
+    peer->serve_blocks( chain );
+    peer->on( fetch_items_message_type, [&delivers]( test_peer& self, const message& m )
+    {
+      if( delivers )
+      {
+        self.answer( m );
+        return;
+      }
+      const fetch_items_message request = m.as< fetch_items_message >();
+      for( const item_hash_t& hash : request.items_to_fetch )
+        self.send( item_not_available_message( item_id( request.item_type, hash ) ) );
+    } );
+    connect_active( *peer );
+    BOOST_REQUIRE( peer->wait_for( fetch_items_message_type, reply_timeout ) );
+    const fc::time_point offered = peer->received( fetch_blockchain_item_ids_message_type ).back().time;
+    fc::usleep( quiet_period );
+    const size_t block_requests = peer->count( fetch_items_message_type );
+    delivers = true;
+    const size_t id_requests = peer->count( fetch_blockchain_item_ids_message_type );
+    const auto resynced = [&]() { return peer->count( fetch_blockchain_item_ids_message_type ) > id_requests; };
+
+    uint32_t far_ahead_num = synced + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS + 1;
+    const fc::time_point deadline = offered + fc::seconds( GRAPHENE_NET_STUCK_SYNC_SEC + 1 + 10 );
+    while( !resynced() && fc::time_point::now() < deadline )
+    {
+      peer->advertise( block_message_type, { fake_block_id( far_ahead_num++, "growing branch" ) } );
+      wait_until( resynced, fc::seconds( 1 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( resynced(), "the node did not restart sync" );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( peer->count( fetch_items_message_type ), block_requests );
+    BOOST_CHECK_EQUAL( get_block_num(), synced );
+    require_kept( *peer );
+  } );
+}
+
 /// D7b: every connection the node has was made while its chain was stalled: the write thread is held inside the
 /// application of a sync block, with more blocks of the peer that delivered them handed to the chain than it takes at
 /// once (maximum_number_of_blocks_to_handle_at_one_time, 4 here), and that peer left. The new peers are asked for
@@ -9763,6 +9996,81 @@ BOOST_AUTO_TEST_CASE( sync_peer_busy_with_a_transaction_asked_for_blocks_once_it
     BOOST_CHECK( asked >= delivered );
     BOOST_CHECK_MESSAGE( asked - delivered < fc::seconds( 1 ),
                          "the peer was asked for sync blocks " << ( asked - delivered ).count() / 1000 << " ms after it delivered the transaction" );
+    BOOST_REQUIRE_MESSAGE( head_reaches( count ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain.back()->get_block_id() );
+    require_kept( *peer );
+  } );
+}
+
+/// A relay the node always has a transaction request outstanding with (it delivers each transaction a while after it
+/// is asked, and advertises the next one before that) is never idle, yet the node asks it for the sync blocks it
+/// offers once it has waited GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC (6 s) with only transactions outstanding, and
+/// syncs them. The node is forced to live sync so that it fetches transactions without producing blocks
+BOOST_AUTO_TEST_CASE( sync_peer_always_fetching_a_transaction_asked_for_blocks_test )
+{
+  const uint32_t count = 10;
+  const uint32_t synced = 5;
+  const fc::microseconds hold = fc::seconds( 2 );
+  const std::vector< block_ptr > chain = generate_chain( count );
+  start_node( "", false, { config_line_t( { "force-live-sync", { "true" } } ) } );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    const item_hash_t first_unsynced = chain[ synced ]->get_block_id();
+
+    std::mutex delivered_mutex;
+    std::vector< std::pair< fc::time_point, fc::time_point > > transaction_requests; // when asked, when delivered
+    auto peer = make_peer( "relay always fetching a transaction" );
+    peer->on( fetch_items_message_type, [&]( test_peer& self, const message& m )
+    {
+      if( m.as< fetch_items_message >().item_type != trx_message_type )
+      {
+        self.answer( m );
+        return;
+      }
+      size_t index = 0;
+      {
+        std::lock_guard< std::mutex > guard( delivered_mutex );
+        index = transaction_requests.size();
+        transaction_requests.emplace_back( fc::time_point::now(), fc::time_point() );
+      }
+      self.later( hold, [&self, &delivered_mutex, &transaction_requests, index, m]()
+      {
+        {
+          std::lock_guard< std::mutex > guard( delivered_mutex );
+          transaction_requests[ index ].second = fc::time_point::now();
+        }
+        self.answer( m );
+      } );
+    } );
+    connect_active( *peer );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->in_sync(); }, reply_timeout ) );
+
+    const std::vector< full_transaction_ptr > transactions = transfers( "always outstanding", 60 );
+    const std::vector< item_hash_t > hashes = hashes_of( transactions );
+    peer->provide( transactions );
+    size_t advertised = 0;
+    peer->advertise( { hashes[ advertised++ ] } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *peer, hashes.front() ) != 0; }, reply_timeout ) );
+
+    peer->serve_blocks( chain );
+    peer->send( fetch_blockchain_item_ids_message( block_message_type, { chain.back()->get_block_id() } ) );
+    const fc::time_point deadline = fc::time_point::now() + fc::seconds( GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC ) + reply_timeout;
+    while( times_requested( *peer, first_unsynced ) == 0 && fc::time_point::now() < deadline && advertised < hashes.size() )
+    {
+      peer->advertise( { hashes[ advertised++ ] } );
+      wait_until( [&]() { return times_requested( *peer, first_unsynced ) != 0; }, fc::microseconds( hold.count() / 2 ) );
+    }
+    BOOST_REQUIRE_MESSAGE( times_requested( *peer, first_unsynced ) != 0, "the peer was not asked for sync blocks" );
+    const fc::time_point asked = first_request_time( *peer, first_unsynced );
+    fc::usleep( hold + fc::seconds( 1 ) );
+    {
+      std::lock_guard< std::mutex > guard( delivered_mutex );
+      BOOST_CHECK_MESSAGE( std::any_of( transaction_requests.begin(), transaction_requests.end(), [&]( const auto& request )
+      {
+        return request.first < asked && request.second > asked;
+      } ), "no transaction request was outstanding when the peer was asked for sync blocks" );
+    }
     BOOST_REQUIRE_MESSAGE( head_reaches( count ), "head is " << get_block_num() );
     BOOST_CHECK( head_block_id() == chain.back()->get_block_id() );
     require_kept( *peer );
