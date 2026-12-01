@@ -3906,6 +3906,79 @@ BOOST_FIXTURE_TEST_CASE( fork_block_breaking_group_order_not_promoted, clean_dat
   FC_LOG_AND_RETHROW()
 }
 
+/// A branch past its exactly checked schedule groups: in a group whose first two blocks are of witnesses among the 20
+/// with the most votes at the fork point, a block of a registered witness outside the 20 larger than the maximum block
+/// size at the fork point is kept unchecked for its size; a small block on it of another witness outside the 20, which
+/// the group's share of the 20 carries, is stored as checked, while the large one stays unchecked and is not released
+/// to be relayed.
+BOOST_FIXTURE_TEST_CASE( large_fork_block_outside_top_voted_not_promoted, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    std::map< account_name_type, fc::ecc::private_key > outsiders;
+    for( const account_name_type name : { "witness01", "witness02" } )
+    {
+      const fc::ecc::private_key key = generate_private_key( name );
+      account_create( name, key.get_public_key() );
+      witness_create( name, key, "url", key.get_public_key(), HIVE_asset( 0 ) );
+      outsiders.emplace( name, key );
+    }
+    const auto key_of = [&]( const account_name_type& witness )
+    {
+      const auto itr = outsiders.find( witness );
+      return itr == outsiders.end() ? init_account_priv_key : itr->second;
+    };
+    generate_blocks( 2 );
+    while( db->head_block_num() % HIVE_MAX_WITNESSES != HIVE_MAX_WITNESSES - 2 )
+      generate_block();
+    const auto fork_point = get_block_reader().head_block();
+    const uint32_t fork_point_num = fork_point->get_block_num();
+    const uint32_t first_unscheduled = fork_point_num + 2 + HIVE_MAX_WITNESSES + 1;
+    BOOST_REQUIRE_EQUAL( first_unscheduled % HIVE_MAX_WITNESSES, 1u );
+    const std::vector< account_name_type > top_voted = top_voted_witnesses( *db );
+    for( const auto& [ name, key ] : outsiders )
+      BOOST_REQUIRE( std::find( top_voted.begin(), top_voted.end(), name ) == top_voted.end() );
+    // the chain goes on longer than the branch, with too few witnesses to make the fork point irreversible
+    split_side chain( *this, std::set< account_name_type >( top_voted.begin(), top_voted.begin() + 10 ), init_account_priv_key );
+    for( uint32_t slot = 1; db->head_block_num() < first_unscheduled + 10; ++slot )
+      chain.produce_at( fork_point->get_block_header().timestamp + slot * HIVE_BLOCK_INTERVAL );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type head = db->head_block_id();
+
+    // the exactly checked groups, a slot later than the chain's first block
+    fc::time_point_sec timestamp = get_block_reader().get_block_by_number( fork_point_num + 1 )->get_block_header().timestamp;
+    std::shared_ptr< full_block_type > tip = fork_point;
+    for( uint32_t num = fork_point_num + 1; num < first_unscheduled; ++num )
+    {
+      timestamp += HIVE_BLOCK_INTERVAL;
+      const account_name_type witness = witness_scheduled_by_fork_point( *db, timestamp, fork_point_num, num );
+      tip = block_by( tip->get_block_id(), witness, timestamp, key_of( witness ) );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, tip ), fork_block_outcome::checked );
+    }
+    for( uint32_t i = 0; i < 2; ++i )
+    {
+      timestamp += HIVE_BLOCK_INTERVAL;
+      tip = block_by( tip->get_block_id(), top_voted[ i ], timestamp, init_account_priv_key );
+      BOOST_REQUIRE_EQUAL( push_fork_block( *this, tip ), fork_block_outcome::checked );
+    }
+
+    released_blocks released( get_chain_plugin() );
+    const auto transactions = unsigned_authority_changes( 3000, "la", fork_point->get_block_id(),
+                                                          db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+    timestamp += HIVE_BLOCK_INTERVAL;
+    const auto large = block_by( tip->get_block_id(), "witness01", timestamp, outsiders.at( "witness01" ), transactions );
+    BOOST_REQUIRE_GT( large->get_uncompressed_block_size(), db->get_dynamic_global_properties().get_maximum_block_size() );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, large ), fork_block_outcome::unchecked );
+    timestamp += HIVE_BLOCK_INTERVAL;
+    const auto small = block_by( large->get_block_id(), "witness02", timestamp, outsiders.at( "witness02" ) );
+    BOOST_CHECK_EQUAL( push_fork_block( *this, small ), fork_block_outcome::checked );
+    BOOST_CHECK( get_chain_plugin().is_unchecked_block( large->get_block_id() ) );
+    BOOST_CHECK( std::find( released.ids.begin(), released.ids.end(), large->get_block_id() ) == released.ids.end() );
+    BOOST_CHECK( db->head_block_id() == head );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 /// Accounts whose active authorities are another account's, two deep: a witness_update_operation of a branch for the
 /// top one, signed with a key the bottom one's active authority was set to earlier on the branch, is not followed, as
 /// the change two accounts down is not. A block of that account past the exactly checked groups, where the group's
