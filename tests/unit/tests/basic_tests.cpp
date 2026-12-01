@@ -101,9 +101,11 @@
 
 #include <boost/scope_exit.hpp>
 #include <boost/signals2/connection.hpp>
+#include <boost/signals2/shared_connection_block.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -3974,6 +3976,90 @@ BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_connect_and_disconnect, cle
     late.reset();
     vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
     BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_blocked_connection, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    // in each notification "1a" is the handler that gets blocked; "0" and "1b" sit before and after it
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 0" ), *db_plugin, 0 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    const std::vector< std::string > all = { "pre_tx 0", "pre_tx 1a", "pre_tx 1b",
+      "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0", "post_op 1a", "post_op 1b",
+      "post_tx 0", "post_tx 1a", "post_tx 1b" };
+    auto all_but = [&]( const std::vector< std::string >& skipped )
+    {
+      std::vector< std::string > result;
+      std::copy_if( all.begin(), all.end(), std::back_inserter( result ),
+        [&]( const std::string& name ) { return std::find( skipped.begin(), skipped.end(), name ) == skipped.end(); } );
+      return result;
+    };
+
+    std::vector< boost::signals2::shared_connection_block > blocks;
+    for( size_t i = 0; i < 4; ++i )
+      blocks.emplace_back( *connections[i] );
+    for( size_t i = 0; i < 4; ++i )
+    {
+      BOOST_REQUIRE( connections[i]->blocked() );
+      BOOST_REQUIRE( !connections[i+4]->blocked() );
+    }
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    auto expected = all_but( { "pre_tx 1a", "pre_op 1a", "post_op 1a", "post_tx 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    for( auto& block : blocks )
+      block.unblock();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
+
+    // blocked again (as sql_serializer does between blocks), then released by the block's destruction
+    calls.clear();
+    blocks[1].block();
+    {
+      boost::signals2::shared_connection_block scoped( *connections[2] );
+      vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    }
+    expected = all_but( { "pre_op 1a", "post_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    expected = all_but( { "pre_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    blocks.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 5 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
   }
   FC_LOG_AND_RETHROW()
 }
