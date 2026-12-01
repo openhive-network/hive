@@ -785,6 +785,7 @@ namespace graphene { namespace net {
       void update_last_requested_block_number_for_peers_on_this_fork(uint32_t last_requested_block_number, const item_hash_t& last_requested_block_id);
       void fetch_sync_items_loop();
       void trigger_fetch_sync_items_loop();
+      void on_item_request_ended(peer_connection& peer);
 
       /// a peer listed in a fetch pass, and the items it is to be asked for
       struct peer_and_items_to_fetch
@@ -1881,10 +1882,14 @@ namespace graphene { namespace net {
             {
               const peer_connection_ptr& peer = peers_in_request_order[peer_index];
               const bool peer_is_deprioritized = peer_index >= first_deprioritized_peer;
+              peer->sync_waits_for_item_requests = false;
               if (peer->inhibit_fetching_sync_blocks)
                 dlog("Skipping peer ${peer} because we've inhibited fetching sync blocks from them.  idle: ${idle}, we_need_sync_items_from_peer: ${we_need_sync_items_from_peer}",
                      ("peer", peer->get_remote_endpoint())("idle", peer->idle())("we_need_sync_items_from_peer", peer->we_need_sync_items_from_peer));
-              else if (peer->idle())
+              else if (!peer->idle())
+                peer->sync_waits_for_item_requests = peer->sync_items_requested_from_peer.empty() && !peer->item_ids_requested_from_peer &&
+                                                      peer->we_need_sync_items_from_peer && !peer->ids_of_items_to_get.empty();
+              else
               {
                 dlog("peer ${peer} is idle", ("peer", peer->get_remote_endpoint()));
                 ++idle_peer_count;
@@ -1964,6 +1969,18 @@ namespace graphene { namespace net {
       _sync_items_to_fetch_updated = true;
       if( _retrigger_fetch_sync_items_loop_promise )
         _retrigger_fetch_sync_items_loop_promise->set_value();
+    }
+
+    // The sync loop passes over a peer holding our transaction or live block requests and sleeps; once the last of
+    // them is answered nothing else need wake it, so this does.  A request that times out closes the connection
+    void node_impl::on_item_request_ended(peer_connection& peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (peer.sync_waits_for_item_requests && peer.idle())
+      {
+        peer.sync_waits_for_item_requests = false;
+        trigger_fetch_sync_items_loop();
+      }
     }
 
     fc::time_point node_impl::oldest_item_timestamp_to_fetch() const
@@ -5525,6 +5542,7 @@ namespace graphene { namespace net {
       if (regular_item_iter != originating_peer->items_requested_from_peer.end())
       {
         originating_peer->items_requested_from_peer.erase( regular_item_iter );
+        on_item_request_ended(*originating_peer);
         forget_item_advertised_to_us(originating_peer, requested_item);
         // before handing the request to another peer, re-check that we still need the item:
         // the chain may have advanced past it while it was in flight.  (Only possible for
@@ -5592,6 +5610,7 @@ namespace graphene { namespace net {
       const fc::time_point now = fc::time_point::now();
       originating_peer->transaction_busy_time.record_busy(item_iter->second, now);
       originating_peer->items_requested_from_peer.erase(item_iter);
+      on_item_request_ended(*originating_peer);
       originating_peer->transaction_replies_backlogged = true;
       if (originating_peer->transaction_busy_time.mostly_busy(now) && originating_peer->transaction_fetching_inhibited_until <= now)
       {
@@ -7796,6 +7815,7 @@ namespace graphene { namespace net {
                                                                                  : std::nullopt;
           const bool late = delivery_time && *delivery_time > requested.block_deadline(requested_item);
           originating_peer->items_requested_from_peer.erase(item_iter);
+          on_item_request_ended(*originating_peer);
           process_block_during_normal_operation(originating_peer, full_block, late, delivery_time);
           if (originating_peer->can_take_item_request())
             trigger_fetch_items_loop(peer_advertised_a_queued_block(originating_peer));
@@ -7846,6 +7866,7 @@ namespace graphene { namespace net {
         const transaction_size_estimate& window = originating_peer->received_transaction_size;
         const bool window_had_room = window.transactions_to_request(originating_peer->items_requested_from_peer.transactions()) > 0;
         originating_peer->items_requested_from_peer.erase(iter);
+        on_item_request_ended(*originating_peer);
         originating_peer->items_requested_from_peer.record_transaction_delivery(message_receive_time);
         originating_peer->transaction_busy_time.record_delivery(message_receive_time);
         // a busy peer's replies to us are draining
