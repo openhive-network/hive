@@ -30,6 +30,7 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -205,6 +206,25 @@ using unique_key_item_index = bmi::multi_index_container<
   chainbase::multi_index_allocator< unique_key_item >
 >;
 
+class unordered_item : public chainbase::object< 3, unordered_item >
+{
+  CHAINBASE_OBJECT( unordered_item );
+
+public:
+  CHAINBASE_DEFAULT_CONSTRUCTOR( unordered_item )
+
+  uint64_t key = 0;
+};
+
+// no ordered by_id index, as comment votes have
+using unordered_item_index = bmi::multi_index_container<
+  unordered_item,
+  bmi::indexed_by<
+    bmi::ordered_non_unique< bmi::tag< by_key >, bmi::member< unordered_item, uint64_t, &unordered_item::key > >
+  >,
+  chainbase::multi_index_allocator< unordered_item >
+>;
+
 struct keyed_hash
 {
   size_t operator()( uint64_t key ) const { return std::hash< uint64_t >()( key ^ seed ); }
@@ -293,33 +313,150 @@ const auto other_index_is_missing = []( const std::logic_error& e )
 FC_REFLECT( layout_item, (id)(key) )
 FC_REFLECT( other_layout_item, (id) )
 FC_REFLECT( unique_key_item, (id)(key) )
+FC_REFLECT( unordered_item, (id)(key) )
 
 CHAINBASE_SET_INDEX_TYPE( layout_item, layout_item_index )
 CHAINBASE_SET_INDEX_TYPE( unique_key_item, unique_key_item_index )
+CHAINBASE_SET_INDEX_TYPE( unordered_item, unordered_item_index )
 
 namespace {
 
-/// Checks that every id below up_to is found by id as the ordered by_id index finds it, removed ids included.
+/// Checks that every id below up_to is found by id as the container holds it, removed ids included, and that the id
+/// table walks the objects in id order. For a container with an ordered by_id index that is the order it iterates in.
+template< typename Index >
 void check_lookups_by_id( const chainbase::database& db, uint32_t up_to )
 {
-  const auto& ordered = db.get_index< layout_item_index, chainbase::by_id >();
-  const auto& index = db.get_index< layout_item_index >();
+  using object_type = typename Index::value_type;
+  using id_type = typename object_type::id_type;
+  const auto& index = db.get_index< Index >();
+  std::map< size_t, const object_type* > held;
+  for( const object_type& object : index.indices() )
+    held.emplace( object.get_id(), &object );
   for( uint32_t i = 0; i < up_to; ++i )
   {
-    const layout_item::id_type id( i );
-    const auto found = ordered.find( id );
-    const layout_item* expected = found == ordered.end() ? nullptr : &*found;
-    BOOST_REQUIRE_MESSAGE( db.find< layout_item >( id ) == expected, "id " << i );
-    BOOST_REQUIRE_MESSAGE( ( db.find< layout_item, chainbase::by_id >( id ) ) == expected, "id " << i );
+    const id_type id( i );
+    const auto found = held.find( i );
+    const object_type* expected = found == held.end() ? nullptr : found->second;
+    BOOST_REQUIRE_MESSAGE( db.find< object_type >( id ) == expected, "id " << i );
+    BOOST_REQUIRE_MESSAGE( ( db.find< object_type, chainbase::by_id >( id ) ) == expected, "id " << i );
     BOOST_REQUIRE_MESSAGE( index.find( id ) == expected, "id " << i );
   }
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type::null_id() ) == nullptr );
+  BOOST_REQUIRE( db.find< object_type >( id_type::null_id() ) == nullptr );
+
+  std::vector< const object_type* > in_id_order;
+  for( const auto& [ id, object ] : held )
+    in_id_order.push_back( object );
+  std::vector< const object_type* > walked;
+  for( const object_type& object : index.objects_by_id() )
+    walked.push_back( &object );
+  BOOST_REQUIRE( walked == in_id_order );
+  BOOST_REQUIRE( ( index.objects_by_id().back() ) == ( in_id_order.empty() ? nullptr : in_id_order.back() ) );
 }
 
-void create_layout_items( chainbase::database& db, uint32_t count )
+template< typename Object >
+void create_items( chainbase::database& db, uint32_t count )
 {
   for( uint32_t i = 0; i < count; ++i )
-    db.create< layout_item >( [&]( layout_item& item ) { item.key = i; } );
+    db.create< Object >( [&]( Object& item ) { item.key = i; } );
+}
+
+/// Changes the objects of Index in every way that adds them to or erases them from the container, checking lookups by
+/// id and walks in id order after each change. EraseTag names an index whose iterator erases an object directly.
+template< typename Index, typename EraseTag >
+void check_lookups_by_id_through_changes()
+{
+  using object_type = typename Index::value_type;
+  using id_type = typename object_type::id_type;
+  using id_table = typename chainbase::generic_index< Index >::id_table_type;
+  constexpr uint32_t page = id_table::page_size;
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  chainbase::database db;
+  db.open( state_dir, 0, 16 * STATE_FILE_SIZE );
+  db.add_index< Index >();
+  check_lookups_by_id< Index >( db, page );
+
+  create_items< object_type >( db, 3 * page );
+  check_lookups_by_id< Index >( db, 4 * page );
+
+  {
+    // removes a whole page of ids and objects next to it, modifies some, creates new ones, then undoes it all
+    auto session = db.start_undo_session();
+    for( uint32_t i = page - 1; i <= 2 * page; ++i )
+      db.remove( db.get< object_type >( id_type( i ) ) );
+    db.modify( db.get< object_type >( id_type( 3 ) ), []( object_type& item ) { item.key += 1000000; } );
+    create_items< object_type >( db, 10 );
+    db.remove( db.get< object_type >( id_type( 3 * page + 5 ) ) );
+    BOOST_REQUIRE( db.find< object_type >( id_type( page + 1 ) ) == nullptr );
+    BOOST_REQUIRE( db.find< object_type >( id_type( 3 * page + 4 ) ) != nullptr );
+    check_lookups_by_id< Index >( db, 4 * page );
+    session.undo();
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( page + 1 ) ) != nullptr );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 3 * page ) ) == nullptr );
+  BOOST_CHECK_EQUAL( db.get< object_type >( id_type( 3 ) ).key, 3u );
+
+  {
+    // two sessions squashed into one: the second removes an object the first created and one that existed before
+    auto outer = db.start_undo_session();
+    create_items< object_type >( db, 3 );
+    db.remove( db.get< object_type >( id_type( 7 ) ) );
+    auto inner = db.start_undo_session();
+    db.remove( db.get< object_type >( id_type( 3 * page + 1 ) ) );
+    db.remove( db.get< object_type >( id_type( 8 ) ) );
+    create_items< object_type >( db, 2 );
+    inner.squash();
+    check_lookups_by_id< Index >( db, 4 * page );
+    outer.undo();
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 8 ) ) != nullptr );
+
+  {
+    // kept changes stay found by id after the session is committed
+    auto session = db.start_undo_session();
+    db.remove( db.get< object_type >( id_type( 9 ) ) );
+    create_items< object_type >( db, 1 );
+    session.push();
+    db.commit( db.revision() );
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 9 ) ) == nullptr );
+
+  // removal by an iterator of an index of the container
+  auto& mutable_index = db.get_mutable_index< Index >();
+  mutable_index.template erase< EraseTag >( db.get_index< Index, EraseTag >().iterator_to( db.get< object_type >( id_type( 10 ) ) ) );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 10 ) ) == nullptr );
+  check_lookups_by_id< Index >( db, 4 * page );
+
+  // the highest ids are removed, leaving the last page of the table empty
+  for( uint32_t i = 3 * page; i < 3 * page + 3; ++i )
+  {
+    if( const object_type* object = db.find< object_type >( id_type( i ) ) )
+      db.remove( *object );
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE_EQUAL( size_t( db.get_index< Index >().objects_by_id().back()->get_id() ), size_t( 3 * page - 1 ) );
+
+  // the table stays valid when the segment is mapped again, and when the state is opened again
+  db.resize( 32 * STATE_FILE_SIZE );
+  check_lookups_by_id< Index >( db, 4 * page );
+  db.close();
+
+  chainbase::database reopened;
+  reopened.open( state_dir, 0, 32 * STATE_FILE_SIZE );
+  reopened.add_index< Index >();
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  BOOST_CHECK_EQUAL( reopened.get< object_type >( id_type( 2 * page + 1 ) ).key, 2 * page + 1 );
+
+  // as a snapshot load clears an index before it fills it again
+  reopened.get_abstract_index_cntr().front()->clear();
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  BOOST_CHECK( reopened.find< object_type >( id_type( 0 ) ) == nullptr );
+  create_items< object_type >( reopened, 2 );
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  reopened.close();
 }
 
 }
@@ -976,86 +1113,12 @@ BOOST_AUTO_TEST_CASE( named_container_layout_is_verified )
 
 BOOST_AUTO_TEST_CASE( lookup_by_id_agrees_with_the_ordered_index )
 {
-  using id_table = chainbase::generic_index< layout_item_index >::id_table_type;
-  constexpr uint32_t page = id_table::page_size;
-  fc::temp_directory dir( hive::utilities::temp_directory_path() );
-  const auto state_dir = shared_memory_dir( dir );
-  chainbase::database db;
-  db.open( state_dir, 0, 16 * STATE_FILE_SIZE );
-  db.add_index< layout_item_index >();
+  check_lookups_by_id_through_changes< layout_item_index, chainbase::by_id >();
+}
 
-  create_layout_items( db, 3 * page );
-  check_lookups_by_id( db, 4 * page );
-
-  {
-    // removes a whole page of ids and objects next to it, modifies some, creates new ones, then undoes it all
-    auto session = db.start_undo_session();
-    for( uint32_t i = page - 1; i <= 2 * page; ++i )
-      db.remove( db.get< layout_item >( layout_item::id_type( i ) ) );
-    db.modify( db.get< layout_item >( layout_item::id_type( 3 ) ), []( layout_item& item ) { item.key += 1000000; } );
-    create_layout_items( db, 10 );
-    db.remove( db.get< layout_item >( layout_item::id_type( 3 * page + 5 ) ) );
-    BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( page + 1 ) ) == nullptr );
-    BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( 3 * page + 4 ) ) != nullptr );
-    check_lookups_by_id( db, 4 * page );
-    session.undo();
-  }
-  check_lookups_by_id( db, 4 * page );
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( page + 1 ) ) != nullptr );
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( 3 * page ) ) == nullptr );
-  BOOST_CHECK_EQUAL( db.get< layout_item >( layout_item::id_type( 3 ) ).key, 3u );
-
-  {
-    // two sessions squashed into one: the second removes an object the first created and one that existed before
-    auto outer = db.start_undo_session();
-    create_layout_items( db, 3 );
-    db.remove( db.get< layout_item >( layout_item::id_type( 7 ) ) );
-    auto inner = db.start_undo_session();
-    db.remove( db.get< layout_item >( layout_item::id_type( 3 * page + 1 ) ) );
-    db.remove( db.get< layout_item >( layout_item::id_type( 8 ) ) );
-    create_layout_items( db, 2 );
-    inner.squash();
-    check_lookups_by_id( db, 4 * page );
-    outer.undo();
-  }
-  check_lookups_by_id( db, 4 * page );
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( 8 ) ) != nullptr );
-
-  {
-    // kept changes stay found by id after the session is committed
-    auto session = db.start_undo_session();
-    db.remove( db.get< layout_item >( layout_item::id_type( 9 ) ) );
-    create_layout_items( db, 1 );
-    session.push();
-    db.commit( db.revision() );
-  }
-  check_lookups_by_id( db, 4 * page );
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( 9 ) ) == nullptr );
-
-  // removal by an iterator of the ordered index
-  auto& mutable_index = db.get_mutable_index< layout_item_index >();
-  mutable_index.erase< chainbase::by_id >( db.get_index< layout_item_index, chainbase::by_id >().find( layout_item::id_type( 10 ) ) );
-  BOOST_REQUIRE( db.find< layout_item >( layout_item::id_type( 10 ) ) == nullptr );
-  check_lookups_by_id( db, 4 * page );
-
-  // the table stays valid when the segment is mapped again, and when the state is opened again
-  db.resize( 32 * STATE_FILE_SIZE );
-  check_lookups_by_id( db, 4 * page );
-  db.close();
-
-  chainbase::database reopened;
-  reopened.open( state_dir, 0, 32 * STATE_FILE_SIZE );
-  reopened.add_index< layout_item_index >();
-  check_lookups_by_id( reopened, 4 * page );
-  BOOST_CHECK_EQUAL( reopened.get< layout_item >( layout_item::id_type( 2 * page + 1 ) ).key, 2 * page + 1 );
-
-  // as a snapshot load clears an index before it fills it again
-  reopened.get_abstract_index_cntr().front()->clear();
-  check_lookups_by_id( reopened, 4 * page );
-  BOOST_CHECK( reopened.find< layout_item >( layout_item::id_type( 0 ) ) == nullptr );
-  create_layout_items( reopened, 2 );
-  check_lookups_by_id( reopened, 4 * page );
-  reopened.close();
+BOOST_AUTO_TEST_CASE( index_without_an_ordered_by_id_index_is_looked_up_and_walked_by_id )
+{
+  check_lookups_by_id_through_changes< unordered_item_index, by_key >();
 }
 
 BOOST_AUTO_TEST_CASE( object_erased_by_a_failed_modify_is_not_found_by_id )

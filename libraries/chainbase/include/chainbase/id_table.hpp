@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <new>
 
 namespace chainbase {
@@ -21,6 +22,9 @@ namespace chainbase {
     *
     * The table lives in the segment, next to the container it shortcuts, and only holds offset pointers, so it stays
     * valid when the segment is mapped again at another address.
+    *
+    * Its pages are in id order, so it also walks the objects in id order, which lets a container go without an ordered
+    * by_id index.
     */
   template< typename T >
   class id_table
@@ -40,6 +44,46 @@ namespace chainbase {
     public:
       using allocator_type = allocator< page_ptr >;
 
+      /// Walks the recorded objects in increasing id order. Invalidated by any insert, erase or clear.
+      class const_iterator
+      {
+        public:
+          using iterator_category = std::forward_iterator_tag;
+          using value_type        = T;
+          using difference_type   = std::ptrdiff_t;
+          using pointer           = const T*;
+          using reference         = const T&;
+
+          const_iterator() = default;
+
+          reference operator*()const { return *_table->find( _id ); }
+          pointer operator->()const { return _table->find( _id ); }
+
+          const_iterator& operator++()
+          {
+            _id = _table->first_recorded_from( _id + 1 );
+            return *this;
+          }
+
+          const_iterator operator++( int )
+          {
+            const_iterator previous = *this;
+            ++*this;
+            return previous;
+          }
+
+          bool operator==( const const_iterator& other )const { return _id == other._id; }
+          bool operator!=( const const_iterator& other )const { return _id != other._id; }
+
+        private:
+          friend class id_table;
+
+          const_iterator( const id_table* table, size_t id ) : _table( table ), _id( id ) {}
+
+          const id_table* _table = nullptr;
+          size_t          _id = 0;
+      };
+
       explicit id_table( const allocator_type& a ) : _pages( a ) {}
       ~id_table() { clear(); }
 
@@ -55,6 +99,29 @@ namespace chainbase {
         if( p == nullptr )
           return nullptr;
         return p->slots[ id & ( page_size - 1 ) ].get();
+      }
+
+      const_iterator begin()const { return lower_bound( 0 ); }
+      const_iterator end()const { return const_iterator( this, end_id() ); }
+
+      /// The first recorded object whose id is not less than id.
+      const_iterator lower_bound( size_t id )const { return const_iterator( this, first_recorded_from( id ) ); }
+
+      /// The object with the highest recorded id, or nullptr when the table is empty.
+      const T* back()const
+      {
+        for( size_t page_index = _pages.size(); page_index-- > 0; )
+        {
+          const page* p = _pages[ page_index ].get();
+          if( p == nullptr )
+            continue;
+          for( size_t slot = page_size; slot-- > 0; )
+          {
+            if( p->slots[ slot ] != nullptr )
+              return p->slots[ slot ].get();
+          }
+        }
+        return nullptr;
       }
 
       /// Records object under id. The id must not be recorded already.
@@ -107,6 +174,26 @@ namespace chainbase {
 
     private:
       using page_allocator = allocator< page >;
+
+      size_t end_id()const { return _pages.size() << page_bits; }
+
+      /// The lowest recorded id not less than id, or end_id() when there is none. Skips pages that are not allocated.
+      size_t first_recorded_from( size_t id )const
+      {
+        while( id < end_id() )
+        {
+          const page* p = _pages[ id >> page_bits ].get();
+          if( p == nullptr )
+          {
+            id = ( ( id >> page_bits ) + 1 ) << page_bits;
+            continue;
+          }
+          if( p->slots[ id & ( page_size - 1 ) ] != nullptr )
+            return id;
+          ++id;
+        }
+        return end_id();
+      }
 
       void free_page( page_ptr& p )
       {

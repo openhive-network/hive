@@ -261,6 +261,8 @@ namespace chainbase {
   /**
     *  The value_type stored in the multiindex container must have a integer field accessible through
     *  constant function 'get_id'.  This will be the primary key and it will be assigned and managed by generic_index.
+    *  Lookups by id and walks in id order (objects_by_id(), snapshots) go through the id table, so the container needs
+    *  an ordered by_id index only when its users search or iterate it directly.
     *
     *  Additionally, the constructor for value_type must take an allocator
     */
@@ -535,6 +537,12 @@ namespace chainbase {
       const value_type* find_by_id( id_type id )const
       {
         return _by_id.find( id );
+      }
+
+      /// Every object of the index in id order, whether or not the container has an ordered by_id index.
+      const id_table_type& objects_by_id()const
+      {
+        return _by_id;
       }
 
       size_t get_id_table_allocation()const
