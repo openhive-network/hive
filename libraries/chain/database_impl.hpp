@@ -7,6 +7,7 @@
 
 #include <hive/protocol/types.hpp>
 
+#include <hive/utilities/notification_dispatcher.hpp>
 #include <hive/utilities/signal.hpp>
 #include <fc/signals.hpp>
 
@@ -50,11 +51,11 @@ class database_impl
     std::atomic<uint32_t>                             _last_irreversible_block_num = {0};
 
     // Signals for plugin notifications
-    fc::signal<void(const operation_notification&)>       _pre_apply_operation_signal;
+    hive::utilities::notification_dispatcher<void(const operation_notification&)> _pre_apply_operation_signal;
     /**
       *  This signal is emitted for plugins to process every operation after it has been fully applied.
       */
-    fc::signal<void(const operation_notification&)>       _post_apply_operation_signal;
+    hive::utilities::notification_dispatcher<void(const operation_notification&)> _post_apply_operation_signal;
 
     fc::signal<void(const custom_operation_notification&)> _pre_apply_custom_operation_signal;
     fc::signal<void(const custom_operation_notification&)> _post_apply_custom_operation_signal;
@@ -91,13 +92,13 @@ class database_impl
       * This signal is emitted any time a new transaction is about to be applied
       * to the chain state.
       */
-    fc::signal<void(const transaction_notification&)>     _pre_apply_transaction_signal;
+    hive::utilities::notification_dispatcher<void(const transaction_notification&)> _pre_apply_transaction_signal;
 
     /**
       * This signal is emitted any time a new transaction has been applied to the
       * chain state.
       */
-    fc::signal<void(const transaction_notification&)>     _post_apply_transaction_signal;
+    hive::utilities::notification_dispatcher<void(const transaction_notification&)> _post_apply_transaction_signal;
 
     /**
       * Emitted when reindexing starts

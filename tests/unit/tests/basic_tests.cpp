@@ -32,6 +32,7 @@
 
 #include <hive/chain/database.hpp>
 #include <hive/chain/database_authority_getter.hpp>
+#include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/fork_database.hpp>
 #include <hive/chain/notifications.hpp>
 #include <hive/chain/detail/state/account_object.hpp>
@@ -99,6 +100,7 @@
 #include "../db_fixture/clean_database_fixture.hpp"
 
 #include <boost/scope_exit.hpp>
+#include <boost/signals2/connection.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -3807,6 +3809,139 @@ BOOST_AUTO_TEST_CASE( genesis_keyauths )
     }
 
     BOOST_REQUIRE_EQUAL( rows.size(), 5 * all_roles.size() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_run_in_group_order, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx -5" ), *db_plugin, -5 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+
+    const std::vector< std::string > expected = { "pre_tx -5", "pre_tx 1",
+      "pre_op -1", "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0",
+      "post_tx -1", "post_tx 1a", "post_tx 1b" };
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handler_exception_stops_emit, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    bool fail_hard = true;
+    auto first = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() != operation::tag< transfer_to_vesting_operation >::value )
+        return;
+      calls.push_back( "first" );
+      if( fail_hard )
+        HIVE_ASSERT( false, plugin_exception, "plugin failure" );
+      FC_ASSERT( false, "ordinary failure" );
+    }, *db_plugin, 0 );
+    auto second = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+        calls.push_back( "second" );
+    }, *db_plugin, 1 );
+    BOOST_SCOPE_EXIT( &first, &second )
+    {
+      hive::utilities::disconnect_signal( first );
+      hive::utilities::disconnect_signal( second );
+    } BOOST_SCOPE_EXIT_END
+
+    // a plugin_exception leaves the emit and fails the transaction
+    const auto vests_before = db->get_account( HIVE_INIT_MINER_NAME ).get_vesting();
+    HIVE_REQUIRE_THROW( vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) ), plugin_exception );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() == vests_before );
+
+    // any other exception also skips the remaining handlers, but is only logged
+    calls.clear();
+    fail_hard = false;
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() > vests_before );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_connect_and_disconnect, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    database::signal_connection_ptr late, self, removed, kept;
+    boost::signals2::connection late_handle;
+    BOOST_SCOPE_EXIT( &late, &late_handle, &self, &removed, &kept )
+    {
+      late_handle.disconnect();
+      hive::utilities::disconnect_signal( late );
+      hive::utilities::disconnect_signal( self );
+      hive::utilities::disconnect_signal( removed );
+      hive::utilities::disconnect_signal( kept );
+    } BOOST_SCOPE_EXIT_END
+
+    // a handler connected during an emit is called from the next emit on
+    self = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& )
+    {
+      calls.push_back( "self" );
+      if( !late )
+        late = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "late" ); }, *db_plugin, 2 );
+      else
+        self->disconnect(); // disconnecting itself during an emit; the rest of the emit goes on
+    }, *db_plugin, 0 );
+    removed = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "removed" ); }, *db_plugin, 1 );
+    kept = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "kept" ); }, *db_plugin, 1 );
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept" } ) );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept", "late" } ) );
+    BOOST_REQUIRE( !self->connected() );
+
+    calls.clear();
+    hive::utilities::disconnect_signal( removed );
+    BOOST_REQUIRE( !removed );
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+    BOOST_REQUIRE( kept->connected() );
+
+    // a connection dropped without disconnecting leaves the handler connected, as it did with signals2
+    calls.clear();
+    late_handle = *late;
+    late.reset();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
   }
   FC_LOG_AND_RETHROW()
 }
