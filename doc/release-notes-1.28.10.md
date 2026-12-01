@@ -171,10 +171,11 @@ kept and relayed like any other; one that does not is kept aside, a limited numb
 node on the shorter side therefore switches to the longer branch, as earlier releases do, including when witnesses
 changed their signing keys or the schedule changed during the split.
 
-Peers that send many blocks crafted to fill the room for blocks kept aside can still keep a node on the shorter side
-of a long split. A plain restart heals it: the node goes back to its last irreversible block and syncs the longer
-branch, as long as it reaches at least one peer on that branch. Watch for a node whose last irreversible block stops
-moving while the network's moves on.
+Peers that send a node many blocks crafted to fill the room for blocks kept aside can still keep that node on the
+shorter side of a long split. Such blocks are not relayed, so only the node they are sent to is affected, and the
+attacker must also bring that node the honest blocks of the longer branch itself. A plain restart heals the node: it
+goes back to its last irreversible block and syncs the longer branch, as long as it reaches at least one peer on
+that branch. Watch for a node whose last irreversible block stops moving while the network's moves on.
 
 ## node_config.json keeps only what the operator set
 
