@@ -89,12 +89,6 @@ inline comment_object::comment_object( uint64_t _id, const comment_id_type& _par
 {
 }
 
-inline comment_object::author_and_permlink_hash_type comment_object::compute_author_and_permlink_hash(
-  account_id_type author_account_id, const std::string& permlink )
-{
-  return fc::ripemd160::hash( permlink + "@" + std::to_string( author_account_id ) );
-}
-
 /**
   * The key is a ripemd160 of author id and permlink, but the author chooses the permlink, so it can be searched for keys
   * that share their leading bytes. The whole key is therefore hashed again under a random seed of the hasher
