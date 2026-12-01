@@ -1013,6 +1013,38 @@ BOOST_AUTO_TEST_CASE( seeded_index_hashers )
   BOOST_CHECK_NE( permlink_hash_a( permlink_keys.front() ), leading_bytes );
 }
 
+BOOST_AUTO_TEST_CASE( ripemd160_vectors_and_comment_keys )
+{
+  // RIPEMD-160 reference vectors (Dobbertin, Bosselaers, Preneel)
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string() ).str(), "9c1185a5c5e9fc54612808977ee8f548b2258d31" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "abc" ) ).str(), "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "message digest" ) ).str(), "5d0689ef49d2fae572b881b123a85ffa21595f36" );
+
+  const account_id_type author_5( oid< account_object >( 5 ) );
+  const account_id_type author_6( oid< account_object >( 6 ) );
+  const account_id_type author_123456( oid< account_object >( 123456 ) );
+  const std::string long_permlink = "re-a-long-permlink-that-crosses-the-sixty-four-byte-block-boundary-20261201t000000z";
+
+  // the key of a comment is ripemd160 of "<permlink>@<author id>"; repeated, alternating and
+  // partially matching keys must all give that value, whatever was computed just before
+  const std::vector< std::tuple< account_id_type, std::string, std::string > > keys = {
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "ipsum", "d781e5f76bae2d6ca8bc10110d6d44c73d63c038" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+  };
+  for( const auto& [ author, permlink, expected ] : keys )
+  {
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ).str(), expected );
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ),
+      fc::ripemd160::hash( permlink + "@" + std::to_string( author ) ) );
+  }
+}
+
 BOOST_AUTO_TEST_CASE( seeded_process_local_hashers )
 {
   // per-process containers keyed by user-influenced values: the pending custom op counter (account names)
