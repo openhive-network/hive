@@ -198,7 +198,15 @@ install( TARGETS
    ARCHIVE DESTINATION lib
 )
 
-add_executable( shared_memory_file_util shared_memory_file_util.cpp )
+add_executable( shared_memory_file_util
+                shared_memory_file_util.cpp
+                shared_memory_file_util_indices_account.cpp
+                shared_memory_file_util_indices_comment.cpp
+                shared_memory_file_util_indices_global_and_market.cpp
+                shared_memory_file_util_indices_vesting_and_transfer.cpp
+                shared_memory_file_util_indices_transaction_and_witness.cpp
+                shared_memory_file_util_indices_rc_and_volatile.cpp
+                shared_memory_file_util_indices_plugin.cpp )
 target_link_libraries( shared_memory_file_util
                        PRIVATE hive_chain hive_plugins fc ${CMAKE_DL_LIBS} ${PLATFORM_SPECIFIC_LIBS} )
 
