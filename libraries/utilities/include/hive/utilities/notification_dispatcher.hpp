@@ -26,7 +26,10 @@ class notification_dispatcher;
   *
   * connect() returns an ordinary boost::signals2::connection (taken from an internal signal that is
   * never emitted), so callers keep using signal_connection_ptr and disconnect_signal(). Disconnecting
-  * releases that slot, which marks the handler disconnected.
+  * releases that slot, which marks the handler disconnected. A handler whose connection is blocked
+  * (boost::signals2::shared_connection_block) is skipped until it is unblocked, as with signals2. The
+  * blocked state is read through connection::blocked(), which takes no mutex: a weak_ptr lock and
+  * release of the connection body plus one atomic load, a few ns per connected handler per emit.
   *
   * Connecting and disconnecting are safe while another thread emits:
   * - connect() publishes a new handler list; an emit already running finishes on the list it
@@ -36,6 +39,10 @@ class notification_dispatcher;
   *   until the dispatcher is, since an emit may still be running it. Handler lists replaced by
   *   connect() are kept until then for the same reason - connects only happen on plugin startup,
   *   so they stay few.
+  * Blocking and unblocking are exact when done on the emitting thread between emits. Unlike signals2,
+  * an emit does not hold the connection's mutex while reading the blocked state, so a block() on
+  * another thread during an emit is an unsynchronized read of it (as connection::blocked() is): that
+  * emit sees the handler either blocked or not.
   */
 template< typename... Args >
 class notification_dispatcher< void( Args... ) >
@@ -56,6 +63,7 @@ class notification_dispatcher< void( Args... ) >
 
       std::lock_guard< std::mutex > lock( _lifecycle_mutex );
       boost::signals2::connection connection = _registry.connect( [guard](){} );
+      entry->connection = connection;
 
       auto next = std::make_unique< handler_list >();
       if( const handler_list* current = _current.load( std::memory_order_relaxed ) )
@@ -79,7 +87,7 @@ class notification_dispatcher< void( Args... ) >
       if( handlers == nullptr )
         return;
       for( const auto& entry : *handlers )
-        if( entry->connected.load( std::memory_order_acquire ) )
+        if( entry->connected.load( std::memory_order_acquire ) && !entry->connection.blocked() )
           entry->func( args... );
     }
 
@@ -91,6 +99,8 @@ class notification_dispatcher< void( Args... ) >
       const int32_t     group;
       const handler_t   func;
       std::atomic_bool  connected{ true };
+      // holds the connection body weakly, so it does not keep the slot (and the guard holding this entry) alive
+      boost::signals2::connection connection;
     };
 
     struct disconnect_guard
