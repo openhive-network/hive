@@ -151,12 +151,13 @@ about 289 KiB for the largest one served (`MAX_BLOCKS_PER_SERVED_FETCH_REQUEST`,
 The node serves every block of a fetch_items request for up to `MAX_BLOCKS_PER_SERVED_FETCH_REQUEST` (2000) blocks,
 each queued as a placeholder and looked up when it nears the front of the queue, and answers an id it has no block
 for with item_not_available. A request for more blocks ends the connection. Its own requests ask for at most
-`MAX_BLOCKS_PER_FETCH_REQUEST` (200) blocks, whatever `maximum_blocks_per_peer_during_syncing` says. Released nodes
-(1.28.8, 1.28.9-rc2) ask for up to `maximum_blocks_per_peer_during_syncing` blocks in one sync request, which an
-operator may set above 200; such a request is served whole rather than cut at 200, because a released node takes an
-item_not_available for a sync block it asked for as a peer that lost a block it offered, and disconnects from it (or,
-while it thinks that peer needs its blocks, stops fetching sync blocks from it). A released node set above 2000 still
-loses its connections to this node when it syncs. Transaction requests keep their cap,
+`MAX_BLOCKS_PER_FETCH_REQUEST` (200) blocks, whatever `maximum_blocks_per_peer_during_syncing` says, as 1.28.9-rc2's
+already do. Nodes of 1.28.8 and earlier ask for up to `maximum_blocks_per_peer_during_syncing` blocks in one sync
+request, which an operator may set above 200; such a request is served whole rather than cut at 200, because such a
+node takes an item_not_available for a sync block it asked for as a peer that lost a block it offered, and disconnects
+from it (or, while it thinks that peer needs its blocks, stops fetching sync blocks from it). A 1.28.8 node set above
+200 is so served by this node, but still disconnected by 1.28.9-rc2 nodes, which end a connection asking for more than
+200 blocks; one set above 2000 loses its connections to this node as well when it syncs. Transaction requests keep their cap,
 `MAX_TRANSACTIONS_PER_FETCH_REQUEST` (1600): released nodes ask for at most 100 transactions at a time.
 
 ## What a connection holds toward a slow reader

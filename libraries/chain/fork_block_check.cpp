@@ -1135,7 +1135,7 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   if( checked.result != verdict::passed || !past_exact_groups )
     return checked;
   // the order of the group's blocks with this one was checked above, their keys as the branch was summarized; a block
-  // whose order doesn't fit another one's of the group stays unchecked
+  // whose order doesn't fit another one's of the group, or that is too large, stays unchecked
   const std::vector< item_ptr > group_blocks = group_blocks_below( block.get_block_num(), parent );
   for( const item_ptr& item : group_blocks )
   {
@@ -1149,6 +1149,7 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
       continue;
     const std::shared_ptr< const branch_block > summary = find_summary( item->get_block_id() );
     if( summary && is_current( db, *summary ) && summary->signed_with_key_in_force &&
+        !is_too_large( *item->full_block, at ) &&
         check_blocks_at_height( db, *item->full_block, stored_at( item->get_block_num() ) ).result == verdict::passed )
       checked.promoted_blocks.push_back( item->get_block_id() );
   }

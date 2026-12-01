@@ -149,8 +149,8 @@ namespace hive { namespace chain {
      *  - unchecked: MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT checked blocks stored at its height that are not of our chain
      *    are stored, or one of them names the block's witness.
      *  A block that passes past the exactly checked groups names the blocks below it in its group that are stored
-     *  unchecked, signed with the key in force, that fit the group's order with each other block of the group, and
-     *  that the last rule lets pass at their heights (fork_block_check_result::promoted_blocks): the group's own
+     *  unchecked, signed with the key in force, not too large, that fit the group's order with each other block of
+     *  the group, and that the last rule lets pass at their heights (fork_block_check_result::promoted_blocks): the group's own
      *  blocks carry them now, as the group's first blocks may all be of other witnesses in an honest group.
      *  Unswitchable without a state at F: the branch leaves our chain below the last irreversible block or below the
      *  blocks stored, or the undo states don't reach back to F.  The block's transactions are not checked otherwise:
