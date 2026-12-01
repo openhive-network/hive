@@ -150,9 +150,15 @@ verification:
       # patterns), after `default`, when the diff changes the wallet's API surface or
       # the patterns (.aidev/wallet-patterns-select.sh); see .aidev/README.md. A
       # suite's container keeps no other suite's build, so it builds its own testnet
-      # hived, cli_wallet and get_dev_key from the compiler cache `default`'s build
-      # filled (~4 min, then ~1 min of tests, on steem-5). That cache is reached
-      # through the stack's relay, so the suite cannot be `concurrent` (which takes
+      # hived, cli_wallet and get_dev_key: 795 of their 801 compiles are `default`'s,
+      # which its build has just put in the compiler cache, and the other 6 (the
+      # wallet library and the three programs' mains) take 65 s cold at 6 jobs,
+      # peaking at 7.4 GB. With 797 of 801 hits the build took 180 s and the step
+      # 251 s with its ~1 min of tests (steem-3, 2026-12-01); fully warm, ~150 s
+      # (steem-5, steem-2, 2026-11-25). It builds no shared_memory_file_util,
+      # which `default` never compiles: alone 602 s and 11.9 GB cold, it timed the
+      # suite out after a header change (#1269). That cache is reached through the
+      # stack's relay, so the suite cannot be `concurrent` (which takes
       # `stack: false`), and its 900 s and `default`'s ~10 min (capped at 1500 s)
       # come out of run_full_tests' 2400 s one after the other. Skipped, not failed,
       # in an image without the test-tools environment (.aidev/runtime/Dockerfile).
@@ -161,6 +167,7 @@ verification:
         args: [".aidev/run-checks.sh", "full-wallet-patterns", "wallet-patterns"]
         artifacts: ["test-results/full-wallet-patterns/"]
         select: [".aidev/wallet-patterns-select.sh"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 6 jobs under 16g, as `default` prices them
         timeout: 900
         memory: 16g
   baseline:

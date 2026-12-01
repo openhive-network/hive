@@ -325,18 +325,31 @@ duplicate_assertion_ids() {  # GENERATED_ASSERT_ID_DIR SINCE_FILE
 }
 
 # The binaries the Dockerfile's build stage installs that an integration script
-# or the image's entrypoint runs, as the instance stage takes them, and any other
-# programs/util tools named: DEST.
-hived_binaries() (  # DEST TESTNET (ON|OFF) [UTIL...]
-    local dest="$1"; shift
-    local utils=(shared_memory_file_util "${@:2}")
+# or the image's entrypoint runs, as the instance stage takes them: DEST.
+hived_binaries() {  # DEST TESTNET (ON|OFF)
+    build_programs "$1" "$2" hived cli_wallet shared_memory_file_util
+}
+
+# The programs named, hived and cli_wallet from their own directories and any
+# other from programs/util, into DEST, logging the build's wall time.
+build_programs() (  # DEST TESTNET (ON|OFF) PROGRAM...
+    local dest="$1" testnet="$2" p paths=() t0 rc=0
+    shift 2
+    for p in "$@"; do
+        case "$p" in
+            hived|cli_wallet) paths+=("programs/$p/$p") ;;
+            *) paths+=("programs/util/$p") ;;
+        esac
+    done
     sccache_backend
-    configure "$1" || return 1
+    configure "$testnet" || return 1
     sccache --zero-stats > /dev/null 2>&1 || true
-    build_ninja hived cli_wallet "${utils[@]}" || { sccache_hits; return 1; }
+    t0=$SECONDS
+    build_ninja "$@" || rc=$?
+    echo "build: $* in $((SECONDS - t0)) s (exit $rc)"
     sccache_hits
-    mkdir -p "$dest" && cp programs/hived/hived programs/cli_wallet/cli_wallet \
-        "${utils[@]/#/programs/util/}" "$dest/"
+    [ "$rc" -eq 0 ] || return "$rc"
+    mkdir -p "$dest" && cp "${paths[@]}" "$dest/"
 )
 
 # CI's python_pattern_testnet_tests over cli_wallet_tests, with its per-test and
@@ -369,7 +382,7 @@ wallet_patterns_in() (  # WORK; a subshell, as build's: it moves into the copy
         echo "test_tools_unavailable: $py cannot import test-tools and its pytest plugins (.aidev/runtime/Dockerfile)"
         return "$step_skipped"
     fi
-    hived_binaries "$work/bin" ON get_dev_key || return 1
+    build_programs "$work/bin" ON hived cli_wallet get_dev_key || return 1
     jobs="$test_slots"; [ -f "$jobs" ] && jobs="$(cat "$jobs")"
     cd "$work/$dir" || return 1
     HIVED_PATH="$work/bin/hived" CLI_WALLET_PATH="$work/bin/cli_wallet" GET_DEV_KEY_PATH="$work/bin/get_dev_key" \
