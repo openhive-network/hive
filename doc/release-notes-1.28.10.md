@@ -200,6 +200,10 @@ Two nodes that share a key, for example because one data directory was copied fr
 as a duplicate key, and the node logs a warning that names the setting to change. Give one of them another key:
 remove `node_config.json` from its p2p data directory (the node then makes a new key) or set `private_key`.
 
+When a backup node is made by copying the primary's data directory, delete `node_config.json` from the copy's p2p
+data directory before starting it. The file holds the node key and exists once the primary has been restarted at
+least once; a copy that keeps it shares the primary's key and node id.
+
 ## Peer database
 
 The peer database (`peers.json` in the p2p data directory) holds at most 1,000 records. Addresses learned from one
@@ -230,6 +234,11 @@ Upgrade the backup signing node first, while the primary keeps producing:
 A node is down from the moment it is stopped until it has rebuilt its state and caught up with the network. Never let
 two nodes sign with the same key at once.
 
+Move every producing node off 1.28.8, backups and timeshare producers included. While 17 or more producers run
+1.28.9-rc2 or later, a transaction that 1.28.8 accepts but later builds refuse makes the block of the next 1.28.8
+producer that includes it refused by the network, which costs that producer its slot. The 1.28.8 nodes rejoin within
+seconds; 1.28.9-rc2 behaves the same.
+
 ## Going back to 1.28.8 or 1.28.9-rc2
 
 Do not start 1.28.8 or 1.28.9-rc2 on state that 1.28.10 created: it cannot use it. 1.28.9-rc2 refuses it and exits
@@ -240,7 +249,8 @@ with code 78; 1.28.8 stops at an assertion and exits with code 255. To go back, 
 - to 1.28.8: restore the copy of `shared_memory.bin` and the comment archive directory kept from before the upgrade,
   or replay with 1.28.8. 1.28.8 cannot load a snapshot written by 1.28.10 or 1.28.9-rc2.
 
-Then the old build syncs the blocks since. Keep the pre-upgrade copy or snapshot until you are sure.
+Then the old build syncs the blocks since; with the pre-upgrade snapshot or state copy it replays every block
+produced since the upgrade from the block log first. Keep the pre-upgrade copy or snapshot until you are sure.
 
 A `node_config.json` rewritten by 1.28.10 may also hold no `listen_endpoint`. A released node that reads such a
 file listens on port 0, so peers cannot dial it. Before starting a released build on the same data directory, remove
