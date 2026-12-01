@@ -70,13 +70,15 @@ produced meanwhile.
 Stop the old node and start 1.28.10 with `--force-replay`. It rebuilds the state from the block log and then syncs.
 A replay of mainnet takes much longer than a snapshot load, and the node is down for all of it.
 
-## Block requests are capped at 200 blocks
+## Block requests
 
-A 1.28.10 node answers a request for at most 200 blocks (`GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST`). It disconnects
-a peer that asks for more in one request. Released nodes stay under the cap with their default
-`maximum_blocks_per_peer_during_syncing` of 200. A released node that sets it higher in `p2p-parameters` loses its
-connections to 1.28.10 nodes whenever it syncs. Set it to 200 or less, or upgrade it. A 1.28.10 node keeps its own
-requests within the cap whatever the setting says.
+A 1.28.10 node asks its peers for at most 200 blocks in one request, whatever `maximum_blocks_per_peer_during_syncing`
+says. It serves a peer's request for up to 2,000 blocks in full and disconnects a peer that asks for more in one
+request.
+
+A 1.28.8 node asks for as many blocks as its `maximum_blocks_per_peer_during_syncing` says (200 by default). 1.28.10
+nodes serve such a node set up to 2,000, so it syncs from them. 1.28.9-rc2 nodes disconnect a peer that asks for more
+than 200 blocks, so a 1.28.8 node set higher syncs only from 1.28.10 nodes. Set it to 200 or less, or upgrade it.
 
 ## Refused dialers wait before they redial
 
