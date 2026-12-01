@@ -1108,14 +1108,16 @@ BOOST_AUTO_TEST_CASE( state_with_an_index_of_another_size_is_refused )
       storage.open( state_dir() );
       auto& segment_manager = *storage.get_segment_manager();
       BOOST_REQUIRE( segment_manager.destroy< running_account_index >( index_name.c_str() ) );
-      chainbase::record_container_layout< other_account_index >( segment_manager, index_name );
+      chainbase::record_container_layout< other_account_index, other_account_index::id_table_type >( segment_manager, index_name );
       segment_manager.construct< other_account_index >( index_name.c_str() )( other_account_multi_index::allocator_type( &segment_manager ) );
       storage.close();
     }
 
     check_startup_refused( *this, [&]() { postponed_init(); },
-      { "The layout of " + index_name + " in `shared_memory_file` {size: " + std::to_string( sizeof( other_account_index ) ),
-        "differs from the one of the running build {size: " + std::to_string( sizeof( running_account_index ) ) } );
+      { "The layout of " + index_name + " in `shared_memory_file` {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( other_account_index ) + sizeof( other_account_index::id_table_type ) ),
+        "differs from the one of the running build {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( running_account_index ) + sizeof( running_account_index::id_table_type ) ) } );
   }
   FC_LOG_AND_RETHROW()
 }
