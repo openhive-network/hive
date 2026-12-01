@@ -3658,6 +3658,17 @@ namespace
     return transactions;
   }
 
+  /// The witnesses of @p db's state taken as the elected ones (FORK_BLOCK_TOP_VOTED_WITNESSES): none has votes, so the
+  /// first enabled ones by name
+  std::vector< account_name_type > top_voted_witnesses( const database& db )
+  {
+    std::vector< account_name_type > top_voted;
+    for( const witness_object& witness : db.get_index< witness_index, by_vote_name >() )
+      if( top_voted.size() < FORK_BLOCK_TOP_VOTED_WITNESSES && !witness.is_disabled() )
+        top_voted.push_back( witness.owner );
+    return top_voted;
+  }
+
   /// Requires @p checked to be kept unchecked for a reason that names @p words
   void require_unchecked_for( const fork_block_check_result& checked, const std::string& words )
   {
@@ -3707,8 +3718,8 @@ namespace
 /// maximum block size in force for it, is kept unchecked, but a block built on it passes. A block of one such operation
 /// more than FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK, carrying a signing key change as well, passes, and so does a block
 /// built on it by that witness signed with the new key: the key changes of a block past the bound are read, the
-/// authorities its other operations may set taken as changed. Past the first reshuffle, such a block larger than the
-/// maximum block size at the fork point is not kept unchecked for its size. Along a branch of 128 blocks of
+/// authorities its other operations may set taken as changed. Past the first reshuffle, such a block of one of the 20
+/// witnesses with the most votes larger than the maximum block size at the fork point is not kept unchecked for its size. Along a branch of 128 blocks of
 /// FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BLOCK such operations each, every block is summarized once and the bytes the kept
 /// summaries take stay within a bound of 2 MiB; past FORK_BLOCK_MAX_KEY_OPERATIONS_PER_BRANCH such operations, a key
 /// change is still read: a block signed with the new key is not kept unchecked for its key. None is refused.
@@ -3757,7 +3768,9 @@ BOOST_FIXTURE_TEST_CASE( fork_blocks_of_many_authority_changes_bounded, clean_da
     {
       fork_block_checker checker;
       checked_branch branch( *this, checker, fork_point_num );
-      while( branch.tip_num() <= ( fork_point_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES )
+      const std::vector< account_name_type > top_voted = top_voted_witnesses( *db );
+      while( branch.tip_num() <= ( fork_point_num / HIVE_MAX_WITNESSES + 1 ) * HIVE_MAX_WITNESSES ||
+             std::find( top_voted.begin(), top_voted.end(), branch.next_witness() ) == top_voted.end() )
         require_stored( branch.add( {} ) );
       const fork_block_check_result large = branch.add( authority_changes( 3000, "jd" ) );
       require_stored( large );
@@ -3778,6 +3791,65 @@ BOOST_FIXTURE_TEST_CASE( fork_blocks_of_many_authority_changes_bounded, clean_da
       require_signed_with_key_in_force( branch.add( { key_change_for_block_after_next( branch ) } ) );
       const account_name_type witness = branch.next_witness();
       require_signed_with_key_in_force( branch.add_by( witness, new_key ) );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+/// Past the first reshuffle after the fork point, in a schedule group past the exactly checked ones whose first two
+/// blocks are of witnesses among the 20 with the most votes at the fork point, a block larger than the maximum block
+/// size at the fork point is kept unchecked for its size if its witness is a registered one outside the 20, though the
+/// group's blocks of the 20 would carry it; the same block by one of the 20 is not kept unchecked for its size.
+BOOST_FIXTURE_TEST_CASE( large_fork_block_of_witness_outside_top_voted_unchecked, clean_database_fixture )
+{
+  try {
+    generate_blocks( 63 );
+    const account_name_type outsider = "witness01";
+    const fc::ecc::private_key outsider_key = generate_private_key( outsider );
+    account_create( outsider, outsider_key.get_public_key() );
+    witness_create( outsider, outsider_key, "url", outsider_key.get_public_key(), HIVE_asset( 0 ) );
+    generate_blocks( 2 );
+    const uint32_t fork_point_num = db->head_block_num() - 1;
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), fork_point_num );
+    const block_id_type fork_point_id = get_block_reader().get_block_by_number( fork_point_num )->get_block_id();
+    const fc::time_point_sec expiration = db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2;
+    const std::vector< account_name_type > top_voted = top_voted_witnesses( *db );
+    BOOST_REQUIRE( std::find( top_voted.begin(), top_voted.end(), outsider ) == top_voted.end() );
+    const auto large_block = [&]( const std::string& prefix )
+    {
+      const auto transactions = unsigned_authority_changes( 3000, prefix, fork_point_id, expiration );
+      BOOST_REQUIRE_GT( full_block_type::create_from_block_header_and_transactions( block_header(), transactions, nullptr )
+                          ->get_uncompressed_block_size(), db->get_dynamic_global_properties().get_maximum_block_size() );
+      return transactions;
+    };
+    // a branch up to the last of the exactly checked groups, then the first two blocks of the next group by the 20
+    const auto branch_into_free_group = [&]( checked_branch& branch )
+    {
+      const uint32_t last_exact = ( fork_point_num / HIVE_MAX_WITNESSES + 2 ) * HIVE_MAX_WITNESSES;
+      while( branch.tip_num() < last_exact )
+      {
+        const account_name_type witness = branch.next_witness();
+        require_stored( branch.add_by( witness, witness == outsider ? outsider_key : init_account_priv_key ) );
+      }
+      for( uint32_t i = 0; i < 2; ++i )
+        BOOST_REQUIRE( branch.add_by( top_voted[ i ], init_account_priv_key ).result == fork_verdict::passed );
+    };
+
+    BOOST_TEST_CONTEXT( "by a witness outside the 20" )
+    {
+      fork_block_checker checker;
+      checked_branch branch( *this, checker, fork_point_num );
+      branch_into_free_group( branch );
+      require_unchecked_for( branch.add_by( outsider, outsider_key, large_block( "ka" ) ), "maximum block size" );
+    }
+    BOOST_TEST_CONTEXT( "by one of the 20" )
+    {
+      fork_block_checker checker;
+      checked_branch branch( *this, checker, fork_point_num );
+      branch_into_free_group( branch );
+      const fork_block_check_result large = branch.add_by( top_voted[ 2 ], init_account_priv_key, large_block( "kb" ) );
+      require_stored( large );
+      BOOST_CHECK_MESSAGE( large.reason.find( "maximum block size" ) == std::string::npos, large.reason );
     }
   }
   FC_LOG_AND_RETHROW()

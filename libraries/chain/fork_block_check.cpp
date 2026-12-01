@@ -74,7 +74,7 @@ struct fork_block_checker::fork_point
   uint32_t      first_unscheduled = 0;
   /// the witnesses of the last schedule at it, the positions of the groups past the exactly checked ones
   uint32_t      positions = 0;
-  /// the top voted witnesses at it, set for a block past the exactly checked groups
+  /// the top voted witnesses at it, set for a block past its first reshuffle
   const std::set< account_name_type >* top_voted = nullptr;
 
   bool has_hardfork( uint32_t hardfork ) const { return hardfork < hardforks; }
@@ -380,18 +380,22 @@ bool changes_key_or_authority( const protocol::operation& op )
   }
 }
 
-/// The maximum block size in force for block @p block_num of a branch leaving our chain at @p at, as far as it is known
+/// The maximum block size taken as in force for @p block of a branch leaving our chain at @p at, as far as it is known
 /// without the state of the branch: the one at the fork point up to its first reshuffle, then the largest any can be
-uint32_t maximum_block_size_for( uint32_t block_num, const fork_point& at )
+/// for a block of a top voted witness at the fork point (at.top_voted, set past the reshuffle), as their median sets
+/// it, and still the one at the fork point for a block of another witness
+uint32_t maximum_block_size_for( const full_block_type& block, const fork_point& at )
 {
-  return block_num <= first_reshuffle_after( at.num ) ? at.maximum_block_size : HIVE_MAX_BLOCK_SIZE;
+  if( block.get_block_num() <= first_reshuffle_after( at.num ) ||
+      at.top_voted->count( block.get_block_header().witness ) == 0 )
+    return at.maximum_block_size;
+  return HIVE_MAX_BLOCK_SIZE;
 }
 
-/// Whether @p block is larger than the maximum block size in force for it, as far as it is known (see
-/// maximum_block_size_for())
+/// Whether @p block is larger than the maximum block size taken as in force for it (see maximum_block_size_for())
 bool is_too_large( const full_block_type& block, const fork_point& at )
 {
-  return block.get_uncompressed_block_size() > maximum_block_size_for( block.get_block_num(), at );
+  return block.get_uncompressed_block_size() > maximum_block_size_for( block, at );
 }
 
 /// How the transactions of a block of a branch are read (see fork_block_checker::check())
@@ -1088,16 +1092,17 @@ fork_block_check_result fork_block_checker::check( const database& db, const ful
   if( schedule.result != verdict::passed )
     return schedule;
   const bool past_exact_groups = block.get_block_num() >= at.first_unscheduled;
+  if( block.get_block_num() > first_reshuffle_after( at.num ) )
+    at.top_voted = &top_voted_at( db, at.id, at.num );
   if( past_exact_groups )
   {
-    at.top_voted = &top_voted_at( db, at.id, at.num );
     const fork_block_check_result order = check_group_order( db, block, parent, at );
     if( order.result != verdict::passed )
       return order;
   }
   if( is_too_large( block, at ) )
     return outcome( verdict::unchecked, "it is larger than the maximum block size in force for it, " +
-                                        std::to_string( maximum_block_size_for( block.get_block_num(), at ) ) );
+                                        std::to_string( maximum_block_size_for( block, at ) ) );
 
   branch = summarize_branch( db, parent, &at );
   const account_name_type witness_name = block.get_block_header().witness;

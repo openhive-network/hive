@@ -122,7 +122,9 @@ namespace hive { namespace chain {
      *    are more than those of these witnesses.  Told from the block headers alone, before the branch's transactions
      *    are read;
      *  - unchecked: the block is larger than the maximum block size in force for it as far as it is known: the one at
-     *    F up to R, which may change it, HIVE_MAX_BLOCK_SIZE past it;
+     *    F up to R, which may change it; past it HIVE_MAX_BLOCK_SIZE for a block of one of the
+     *    FORK_BLOCK_TOP_VOTED_WITNESSES enabled witnesses with the most votes at F, whose median sets it, and still the
+     *    one at F for a block of another witness;
      *  - violates: the witness has no witness object at F and no operation of the branch made it one; unchecked
      *    instead if an operation of the branch that changes a signing key names it (read or not, applicable or not);
      *  - unchecked: the block is not signed with the key in force: the last key set for the
