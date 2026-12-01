@@ -161,11 +161,11 @@ namespace hive { namespace chain {
     /// Logs, once per height, that @p full_block, built on the head, is not applied: its producer signature doesn't match
     void log_refused_block( const full_block_type& full_block );
     /// Stores @p full_block in the fork database (see fork_database::push_block()), checked with @p of_other_witness
-    /// unless @p unchecked; nothing if it was dropped. With @p linked_blocks, an unchecked block stored before that
-    /// links now is checked (fork_block_checker::check()) as it links, stored as the check decides, and added to
-    /// @p linked_blocks if it passed
+    /// unless @p unchecked, then held if @p held; nothing if it was dropped. With @p linked_blocks, an unchecked block
+    /// stored before that links now is checked (fork_block_checker::check()) as it links, stored as the check decides,
+    /// and added to @p linked_blocks if it passed
     item_ptr store_in_fork_db( const std::shared_ptr<full_block_type>& full_block, const block_flow_control& block_ctrl,
-                               bool unchecked, bool of_other_witness, const block_id_type& state_head_block_id,
+                               bool unchecked, bool of_other_witness, bool held, const block_id_type& state_head_block_id,
                                std::vector< item_ptr >* linked_blocks );
     /// Refuses the switch to the branch of @p new_head_block_id, making the original head the head again
     bool refuse_switch( const block_id_type& new_head_block_id, uint32_t new_head_block_num,
@@ -184,7 +184,8 @@ namespace hive { namespace chain {
     void promote_blocks( const std::vector< fork_block_check_result::promoted_block >& blocks,
                          std::vector< item_ptr >& released );
     /// Sets anew, after our chain changed above block @p common_block_num, which checked blocks of other branches are
-    /// of witnesses outside the top voted ones at their fork points (fork_block_checker::refresh_kinds())
+    /// of witnesses outside the top voted ones at their fork points, and holds those past the bounds of the checked
+    /// blocks at their heights (fork_block_checker::refresh_kinds())
     void refresh_fork_block_kinds( uint32_t common_block_num );
     /// Clears the unchecked mark of the applied block @p item; true if its producer signature was checked as it was applied
     bool mark_checked( const item_ptr& item, uint32_t skip );

@@ -44,8 +44,9 @@ namespace hive { namespace chain {
     /// passed: its witness is not one of the top voted witnesses at the fork point, so it is stored with
     /// fork_item::of_other_witness
     bool          of_other_witness = false;
-    /// unchecked: by the last rule of fork_block_checker::check() alone, the checked blocks stored at its height; it
-    /// passes every other one
+    /// unchecked: by the last rule of fork_block_checker::check() alone, as the checked blocks of its kind stored at its
+    /// height are at their bound (not as another one there names its witness); it passes every other one. Stored so,
+    /// it is fork_item::held
     bool          held_at_height = false;
 
     /// A block that passes with another one (see promoted_blocks)
@@ -82,15 +83,16 @@ namespace hive { namespace chain {
    *  Whether the stored unchecked block @p item, which a check let pass as a block of a witness outside the top voted
    *  ones if @p of_other_witness (fork_block_check_result::promoted_blocks), may be marked checked among @p
    *  stored_at_height, the linked blocks at its height as they are when it is marked: the last rule of
-   *  fork_block_checker::check() lets it pass.  Failing that, a block of a witness outside the top voted ones that a
-   *  checked block of a top voted witness builds on (@p is_backed, fork_database::is_backed_unlocked()) takes the place
-   *  of a checked block of that kind of another branch at its height that no such block builds on: that block is
-   *  fork_database::promotion::displaced, to be kept unchecked.  The blocks of top voted witnesses keep their
+   *  fork_block_checker::check() lets it pass.  Failing that, a block of a witness outside the top voted ones that is
+   *  backed (@p backing, fork_database::backing_unlocked(): a checked block of a top voted witness builds on it, through
+   *  any blocks) takes the place of a checked block of that kind of another branch at its height that is backed less
+   *  deep, the one backed least: that block is fork_database::promotion::displaced, to be kept unchecked and held.  A
+   *  checked block of a witness outside the top voted ones backs nothing.  The blocks of top voted witnesses keep their
    *  MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT places as they are taken
    */
   fork_database::promotion place_promoted_fork_block( const database& db, const item_ptr& item, bool of_other_witness,
                                                       const std::vector< item_ptr >& stored_at_height,
-                                                      const std::function< bool( const item_ptr& ) >& is_backed );
+                                                      const std::function< uint32_t( const item_ptr& ) >& backing );
 
   /// Bytes the branch summaries fork_block_checker keeps take at most (see fork_block_checker::cached_bytes()); past it,
   /// the summaries used least recently are forgotten first
@@ -205,10 +207,17 @@ namespace hive { namespace chain {
      *  above it are of witnesses outside the top voted ones at the fork points where their branches leave our chain
      *  now (fork_item::of_other_witness), as check() would find: @p set_of_other_witness is called with each block
      *  whose kind changes. @p stored_at tells the linked blocks stored at a height. A block whose branch can't be
-     *  followed down to our chain, or whose fork point's state is not kept, keeps its kind
+     *  followed down to our chain, or whose fork point's state is not kept, keeps its kind. Then, as the blocks of the
+     *  chain switched away from count as blocks of other branches, the checked blocks of other branches at each such
+     *  height past MAX_CHECKED_FORK_BLOCKS_PER_HEIGHT of top voted witnesses, or past
+     *  MAX_CHECKED_FORK_BLOCKS_OF_OTHER_WITNESSES_PER_HEIGHT of other witnesses, are held (@p hold,
+     *  fork_database::hold()): of each kind those backed deepest (@p backing, fork_database::backing_unlocked()) stay
+     *  checked, of equal backing those stored first
      */
     void refresh_kinds( const database& db, uint32_t common_block_num, const stored_blocks_at_height& stored_at,
-                        const std::function< void( const item_ptr&, bool ) >& set_of_other_witness );
+                        const std::function< void( const item_ptr&, bool ) >& set_of_other_witness,
+                        const std::function< uint32_t( const item_ptr& ) >& backing,
+                        const std::function< void( const item_ptr& ) >& hold );
 
     /// The bytes the kept summaries take, with those of blocks below them that they keep
     size_t cached_bytes() const;
