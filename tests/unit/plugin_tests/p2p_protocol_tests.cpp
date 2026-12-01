@@ -3035,8 +3035,8 @@ BOOST_AUTO_TEST_CASE( fetch_items_unknown_type_test )
   } );
 }
 
-/// C4: a fetch_items asking for more blocks than GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST or more transactions than
-/// GRAPHENE_NET_MAX_TRANSACTIONS_PER_FETCH_REQUEST ends the connection; a request of exactly that size is served
+/// C4: a fetch_items asking for more blocks than GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST or more transactions
+/// than GRAPHENE_NET_MAX_TRANSACTIONS_PER_FETCH_REQUEST ends the connection; a request of exactly that size is served
 BOOST_AUTO_TEST_CASE( fetch_items_cap_test )
 {
   start_node();
@@ -3053,11 +3053,11 @@ BOOST_AUTO_TEST_CASE( fetch_items_cap_test )
 
     auto blocks_at_cap = make_peer( "peer asking for the most blocks" );
     connect_active( *blocks_at_cap );
-    std::vector< item_hash_t > blocks = unknown_ids( GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST - 1 );
+    std::vector< item_hash_t > blocks = unknown_ids( GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST - 1 );
     blocks.insert( blocks.begin(), block_id( 2 ) );
     blocks_at_cap->send( fetch_items_message( block_message_type, blocks ) );
     BOOST_REQUIRE( blocks_at_cap->wait_for( compressed_block_message_type, reply_timeout ) );
-    BOOST_REQUIRE( blocks_at_cap->wait_for( item_not_available_message_type, reply_timeout, GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST - 1 ) );
+    BOOST_REQUIRE( blocks_at_cap->wait_for( item_not_available_message_type, reply_timeout, GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST - 1 ) );
 
     auto transactions_at_cap = make_peer( "peer asking for the most transactions" );
     connect_active( *transactions_at_cap );
@@ -3066,7 +3066,7 @@ BOOST_AUTO_TEST_CASE( fetch_items_cap_test )
 
     auto too_many_blocks = make_peer( "peer asking for too many blocks" );
     connect_active( *too_many_blocks );
-    too_many_blocks->send( fetch_items_message( block_message_type, unknown_ids( GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST + 1 ) ) );
+    too_many_blocks->send( fetch_items_message( block_message_type, unknown_ids( GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST + 1 ) ) );
     require_closed_with( *too_many_blocks, "You asked for more items in one request than allowed" );
     BOOST_CHECK_EQUAL( too_many_blocks->count( item_not_available_message_type ), 0u );
 
@@ -3078,6 +3078,43 @@ BOOST_AUTO_TEST_CASE( fetch_items_cap_test )
 
     require_kept( *blocks_at_cap );
     require_kept( *transactions_at_cap );
+  } );
+}
+
+/// C4: a peer asking for more blocks in one request than the node's own requests do (GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_
+/// REQUEST), as a released node syncing with maximum_blocks_per_peer_during_syncing set to twice that does, syncs the
+/// chain from the node: each block of each request is delivered, in order, none is answered with item_not_available
+/// (which a released node takes as a sync block the peer lost, and disconnects for), and the connection is kept.
+BOOST_AUTO_TEST_CASE( block_request_above_own_request_size_served_whole_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const uint32_t per_request = 2 * GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST;
+    BOOST_REQUIRE_LE( per_request, GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST );
+    const uint32_t blocks = per_request + 50;
+    schedule_blocks( blocks );
+    BOOST_REQUIRE_EQUAL( get_block_num(), blocks );
+
+    auto syncing = make_peer( "peer asking for twice the node's request size" );
+    connect_active( *syncing );
+    std::vector< block_id_type > requested;
+    for( uint32_t first = 1; first <= blocks; first += per_request )
+    {
+      std::vector< item_hash_t > request;
+      for( uint32_t num = first; num < first + per_request && num <= blocks; ++num )
+      {
+        request.push_back( block_id( num ) );
+        requested.push_back( block_id( num ) );
+      }
+      syncing->request_blocks( request );
+      BOOST_REQUIRE_MESSAGE( syncing->wait_for( compressed_block_message_type, reply_timeout, requested.size() ),
+                             "received " << syncing->count( compressed_block_message_type ) << " of " << requested.size() <<
+                             " blocks, " << syncing->count( item_not_available_message_type ) << " not available" );
+    }
+    BOOST_CHECK( syncing->blocks_received() == requested );
+    BOOST_CHECK( syncing->blocks_not_available().empty() );
+    require_kept( *syncing );
   } );
 }
 

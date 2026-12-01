@@ -801,11 +801,23 @@
 #define GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING      200
 
 /**
- * The most blocks one fetch_items message may ask for: a sync request's worth.  Our own sync requests stay within it
- * whatever maximum_blocks_per_peer_during_syncing says, and a peer asking for more is disconnected.
+ * The most blocks one of our fetch_items messages asks for: a sync request's worth.  Our own sync requests stay within
+ * it whatever maximum_blocks_per_peer_during_syncing says.
  * Basis: derived.
  */
 #define GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST            GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING
+
+/**
+ * The most blocks a peer's fetch_items message may ask for: every block of such a request is served, and a peer asking
+ * for more is disconnected.  Released nodes (1.28.8, 1.28.9-rc2) ask for up to maximum_blocks_per_peer_during_syncing
+ * blocks in one sync request, which an operator may set above GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST, and they take
+ * an item_not_available for a sync block they asked for as a peer that lost a block it offered: they disconnect, or
+ * stop fetching sync blocks from it.  So a request is served whole rather than cut at our own request size.  Each
+ * block queued counts only its placeholder (GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES and its id) against the send
+ * queue; node.cpp checks that one request's placeholders fit the half of the queue outside the transaction budget.
+ * Basis: reasoned (ten times the default sync request).
+ */
+#define GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST     (10 * GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING)
 
 /**
  * Instead of fetching all item IDs from a peer, then fetching all blocks

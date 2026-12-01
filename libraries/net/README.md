@@ -143,7 +143,21 @@ limit after at most 8192 of them and is disconnected, so the 1 MiB covers the qu
 A node asking as this one does keeps at most `MAX_TRANSACTIONS_IN_FLIGHT_PER_PEER` (800) transactions outstanding with a
 peer, and a 1.28 node at most 100, asked only once its earlier ones are answered; so the answers to them that are not
 transactions (item_busy, item_not_available, 152 bytes each in the queue) hold at most about 119 KiB, beside the 512 KiB
-reply budget and 200 queued blocks' placeholders (148 bytes each), well inside the limit.
+reply budget and the placeholders of one block request (148 bytes each): about 29 KiB for a request of 200 blocks,
+about 289 KiB for the largest one served (`MAX_BLOCKS_PER_SERVED_FETCH_REQUEST`, 2000), inside the limit.
+
+## Block requests a peer sends
+
+The node serves every block of a fetch_items request for up to `MAX_BLOCKS_PER_SERVED_FETCH_REQUEST` (2000) blocks,
+each queued as a placeholder and looked up when it nears the front of the queue, and answers an id it has no block
+for with item_not_available. A request for more blocks ends the connection. Its own requests ask for at most
+`MAX_BLOCKS_PER_FETCH_REQUEST` (200) blocks, whatever `maximum_blocks_per_peer_during_syncing` says. Released nodes
+(1.28.8, 1.28.9-rc2) ask for up to `maximum_blocks_per_peer_during_syncing` blocks in one sync request, which an
+operator may set above 200; such a request is served whole rather than cut at 200, because a released node takes an
+item_not_available for a sync block it asked for as a peer that lost a block it offered, and disconnects from it (or,
+while it thinks that peer needs its blocks, stops fetching sync blocks from it). A released node set above 2000 still
+loses its connections to this node when it syncs. Transaction requests keep their cap,
+`MAX_TRANSACTIONS_PER_FETCH_REQUEST` (1600): released nodes ask for at most 100 transactions at a time.
 
 ## What a connection holds toward a slow reader
 
@@ -658,7 +672,7 @@ while most inbound peers come from one host, the warning that reports either nam
 | `p2p-max-transactions-in-flight` | `maximum_transactions_in_flight` | 10000 | transactions | safety cap on transactions awaiting validation; stops fetching, never reading |
 | - | `maximum_number_of_blocks_to_handle_at_one_time` | 200 | blocks | sync blocks in processing |
 | - | `maximum_number_of_sync_blocks_to_prefetch` | 20000 | blocks | sync prefetch |
-| - | `maximum_blocks_per_peer_during_syncing` | 200 | blocks | one sync request |
+| - | `maximum_blocks_per_peer_during_syncing` | 200 | blocks | one sync request; ours stay within `MAX_BLOCKS_PER_FETCH_REQUEST` (200) |
 | - | `peer_advertising_disabled` | false | bool | don't share peer addresses |
 | - | `accept_incoming_connections`, `wait_if_endpoint_is_busy`, `private_key` | true, true, generated | - | listening and node identity |
 | `p2p-transaction-fetch-gate-threshold` | - | 0 (off) | bytes | the fetch gate closes above it; 0 = off; suggested value: see "Relaying and the fetch gate" |
@@ -815,7 +829,8 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 |---|---|---|---|---|
 | `GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_NORMAL_OPERATION` | `100` | blocks | blocks per peer per pass | inherited/reasoned |
 | `GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_SYNCING` | `200` | blocks | default maximum_blocks_per_peer_during_syncing | inherited/reasoned |
-| `GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST` | `MAX_BLOCKS_PER_PEER_DURING_SYNCING` | blocks | largest block request accepted | derived |
+| `GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST` | `MAX_BLOCKS_PER_PEER_DURING_SYNCING` | blocks | largest block request we send, whatever `maximum_blocks_per_peer_during_syncing` says | derived |
+| `GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST` | `(10 * MAX_BLOCKS_PER_PEER_DURING_SYNCING)` | blocks | largest block request accepted, served whole; a larger one ends the connection (see "Block requests a peer sends") | reasoned |
 | `GRAPHENE_NET_MIN_BLOCK_IDS_TO_PREFETCH` | `20000` | ids | sync id prefetch | inherited/reasoned |
 | `GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS` | `1000` | ids | longest fetch_blockchain_item_ids synopsis accepted (honest: at most 34, 29 on mainnet) | reasoned |
 | `GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS` | `64` | ids | a longer synopsis is counted against its sender | derived: about twice the longest honest synopsis (34) |

@@ -5401,7 +5401,10 @@ namespace graphene { namespace net {
     void node_impl::on_fetch_items_message(peer_connection* originating_peer, const fetch_items_message& fetch_items_message_received)
     {
       VERIFY_CORRECT_THREAD();
-      const size_t max_items_per_request = fetch_items_message_received.item_type == block_message_type ? GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST :
+      static_assert(GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST * (GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + sizeof(item_hash_t)) <=
+                    GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES - GRAPHENE_NET_TRANSACTION_BUDGET_BYTES,
+                    "the placeholders of the largest block request served must fit the queue outside the transaction budget");
+      const size_t max_items_per_request = fetch_items_message_received.item_type == block_message_type ? GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST :
                                            fetch_items_message_received.item_type == trx_message_type ? GRAPHENE_NET_MAX_TRANSACTIONS_PER_FETCH_REQUEST :
                                            std::numeric_limits<size_t>::max();
       if (fetch_items_message_received.items_to_fetch.size() > max_items_per_request)
