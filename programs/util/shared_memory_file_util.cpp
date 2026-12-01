@@ -16,51 +16,16 @@
 #include <chainbase/chainbase.hpp>
 
 #include <hive/chain/util/decoded_types_data_storage.hpp>
-#include <hive/chain/util/type_registrar.hpp>
 
 #include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/irreversible_block_data.hpp>
 #include <hive/chain/irreversible_block_data_fwd.hpp>
 
-#include <hive/chain/detail/state/account_object.hpp>
-#include <hive/chain/detail/state/account_object_multiindex.hpp>
-#include <hive/chain/detail/state/block_summary_object.hpp>
-#include <hive/chain/detail/state/block_summary_object_multiindex.hpp>
-#include <hive/chain/detail/state/comment_object.hpp>
-#include <hive/chain/detail/state/comment_object_multiindex.hpp>
-#include <hive/chain/detail/state/dhf_objects.hpp>
-#include <hive/chain/detail/state/dhf_objects_multiindex.hpp>
-#include <hive/chain/detail/state/global_property_object.hpp>
 #include <hive/chain/detail/state/global_property_object_multiindex.hpp>
-#include <hive/chain/detail/state/hardfork_property_object.hpp>
-#include <hive/chain/detail/state/hardfork_property_object_multiindex.hpp>
-#include <hive/chain/detail/state/convert_request_object_multiindex.hpp>
-#include <hive/chain/detail/state/collateralized_convert_request_object_multiindex.hpp>
-#include <hive/chain/detail/state/escrow_object_multiindex.hpp>
-#include <hive/chain/detail/state/savings_withdraw_object_multiindex.hpp>
-#include <hive/chain/detail/state/liquidity_reward_balance_object_multiindex.hpp>
-#include <hive/chain/detail/state/feed_history_object_multiindex.hpp>
-#include <hive/chain/detail/state/limit_order_object_multiindex.hpp>
-#include <hive/chain/detail/state/withdraw_vesting_route_object_multiindex.hpp>
-#include <hive/chain/detail/state/decline_voting_rights_request_object_multiindex.hpp>
-#include <hive/chain/detail/state/reward_fund_object_multiindex.hpp>
-#include <hive/chain/detail/state/state_stamp_data_object_multiindex.hpp>
-#include <hive/chain/detail/state/recurrent_transfer_object_multiindex.hpp>
-#include <hive/chain/detail/state/transaction_object.hpp>
-#include <hive/chain/detail/state/transaction_object_multiindex.hpp>
-#include <hive/chain/detail/state/witness_objects.hpp>
-#include <hive/chain/detail/state/witness_objects_multiindex.hpp>
-#include <hive/chain/rc/rc_objects_multiindex.hpp>
-#include <hive/chain/external_storage/comment_rocksdb_objects_multiindex.hpp>
 
 #include <hive/plugins/chain/snapshot_load_marker.hpp>
-#include <hive/plugins/account_by_key/account_by_key_objects_multiindex.hpp>
-#include <hive/plugins/account_history_rocksdb/account_history_rocksdb_objects_multiindex.hpp>
-#include <hive/plugins/block_log_info/block_log_info_objects_multiindex.hpp>
-#include <hive/plugins/metadata/metadata_objects_multiindex.hpp>
-#include <hive/plugins/market_history/market_history_objects_multiindex.hpp>
-#include <hive/plugins/reputation/reputation_objects_multiindex.hpp>
-#include <hive/plugins/transaction_status/transaction_status_objects_multiindex.hpp>
+
+#include "shared_memory_file_util_indices.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -290,33 +255,6 @@ namespace shared_memory_file_util
     void read_blockchain_config() const;
     void read_plugins() const;
     void log_result(const std::string& content, const std::string& content_type, const std::string& filename) const;
-
-    // verify if index is in DB and log that info.
-    // If index is not "added" to DB, we will not get data about it, so we need to add all indices first to check which indices are in shared memory file.
-    template <typename T>
-    std::optional<std::string> add_index_to_db()
-    {
-      try
-      {
-        db.add_index<T>();
-        hive::chain::util::type_registrar<T> registrar;
-        static_cast<hive::chain::util::abstract_type_registrar&>(registrar).register_type(read_types);
-        const std::string index_name = boost::core::demangle(typeid(T).name());
-        // ilog("Index: ${index} is in the shared memory file", ("index", index_name));
-        return index_name;
-      }
-      catch (const chainbase::container_layout_mismatch&)
-      {
-        // the index is stored, but this build cannot read it
-        throw;
-      }
-      catch (std::logic_error &e)
-      {
-        // dlog("Adding ${index} to DB failed", ("index", boost::core::demangle(typeid(T).name())));
-      }
-
-      return std::optional<std::string>();
-    }
   };
 
   App::App(const boost::filesystem::path &_path_to_shared_memory_file_dir, const boost::filesystem::path &_output_dir, const bool _get_all_data,
@@ -389,56 +327,13 @@ namespace shared_memory_file_util
     };
 
     // List of all indices which can be found in shared memory file.
-    save_index_name(add_index_to_db<hive::chain::account_index>());
-    save_index_name(add_index_to_db<hive::chain::owner_authority_history_index>());
-    save_index_name(add_index_to_db<hive::chain::account_authority_index>());
-    save_index_name(add_index_to_db<hive::chain::vesting_delegation_index>());
-    save_index_name(add_index_to_db<hive::chain::vesting_delegation_expiration_index>());
-    save_index_name(add_index_to_db<hive::chain::account_recovery_request_index>());
-    save_index_name(add_index_to_db<hive::chain::change_recovery_account_request_index>());
-    save_index_name(add_index_to_db<hive::chain::block_summary_index>());
-    save_index_name(add_index_to_db<hive::chain::comment_vote_index>());
-    save_index_name(add_index_to_db<hive::chain::comment_index>());
-    save_index_name(add_index_to_db<hive::chain::comment_cashout_index>());
-    save_index_name(add_index_to_db<hive::chain::comment_cashout_ex_index>());
-    save_index_name(add_index_to_db<hive::chain::proposal_index>());
-    save_index_name(add_index_to_db<hive::chain::proposal_vote_index>());
-    save_index_name(add_index_to_db<hive::chain::dynamic_global_property_index>());
-    save_index_name(add_index_to_db<hive::chain::hardfork_property_index>());
-    save_index_name(add_index_to_db<hive::chain::limit_order_index>());
-    save_index_name(add_index_to_db<hive::chain::convert_request_index>());
-    save_index_name(add_index_to_db<hive::chain::collateralized_convert_request_index>());
-    save_index_name(add_index_to_db<hive::chain::liquidity_reward_balance_index>());
-    save_index_name(add_index_to_db<hive::chain::feed_history_index>());
-    save_index_name(add_index_to_db<hive::chain::withdraw_vesting_route_index>());
-    save_index_name(add_index_to_db<hive::chain::escrow_index>());
-    save_index_name(add_index_to_db<hive::chain::savings_withdraw_index>());
-    save_index_name(add_index_to_db<hive::chain::decline_voting_rights_request_index>());
-    save_index_name(add_index_to_db<hive::chain::reward_fund_index>());
-    save_index_name(add_index_to_db<hive::chain::recurrent_transfer_index>());
-    save_index_name(add_index_to_db<hive::chain::transaction_index>());
-    save_index_name(add_index_to_db<hive::chain::witness_index>());
-    save_index_name(add_index_to_db<hive::chain::witness_vote_index>());
-    save_index_name(add_index_to_db<hive::chain::witness_schedule_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_resource_param_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_pool_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_stats_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_direct_delegation_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_expired_delegation_index>());
-    save_index_name(add_index_to_db<hive::chain::rc_usage_bucket_index>());
-    save_index_name(add_index_to_db<hive::chain::state_stamp_data_index>());
-    save_index_name(add_index_to_db<hive::chain::volatile_comment_index>());
-
-    save_index_name(add_index_to_db<hive::plugins::account_by_key::key_lookup_index>());
-    save_index_name(add_index_to_db<hive::plugins::account_history_rocksdb::volatile_operation_index>());
-    save_index_name(add_index_to_db<hive::plugins::block_log_info::block_log_hash_state_index>());
-    save_index_name(add_index_to_db<hive::plugins::block_log_info::block_log_pending_message_index>());
-    save_index_name(add_index_to_db<hive::plugins::market_history::bucket_index>());
-    save_index_name(add_index_to_db<hive::plugins::market_history::order_history_index>());
-    save_index_name(add_index_to_db<hive::plugins::reputation::reputation_index>());
-    save_index_name(add_index_to_db<hive::plugins::transaction_status::transaction_status_index>());
-    save_index_name(add_index_to_db<hive::plugins::transaction_status::transaction_status_block_index>());
-    save_index_name(add_index_to_db<hive::plugins::metadata::account_metadata_index>());
+    add_account_indices(db, read_types, save_index_name);
+    add_comment_indices(db, read_types, save_index_name);
+    add_global_and_market_indices(db, read_types, save_index_name);
+    add_vesting_and_transfer_indices(db, read_types, save_index_name);
+    add_transaction_and_witness_indices(db, read_types, save_index_name);
+    add_rc_and_volatile_indices(db, read_types, save_index_name);
+    add_plugin_indices(db, read_types, save_index_name);
 
     verify_read_types_match_state();
     log_result("Detected " + std::to_string(index_counter) + " indices:\n" + detected_indices_stream.str(), std::to_string(index_counter) + " detected indices", "detected_indices.log");
@@ -483,7 +378,7 @@ namespace shared_memory_file_util
   void App::read_shared_memory_file_details()
   {
     if (!db.has_index<hive::chain::dynamic_global_property_index>())
-      add_index_to_db<hive::chain::dynamic_global_property_index>();
+      add_dynamic_global_property_index(db, read_types);
     read_types.register_new_type<hive::chain::irreversible_block_data_type>();
     verify_read_types_match_state();
 
