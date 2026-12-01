@@ -9699,6 +9699,76 @@ BOOST_AUTO_TEST_CASE( sync_test )
   } );
 }
 
+/// A peer the node is fetching a transaction from when sync with it restarts (here it sends a synopsis ending in a block
+/// the node lacks) is busy when the node learns the ids of its blocks, so it is not asked for them then. It is asked as
+/// soon as it delivers the transaction, although nothing else happens that would make the node ask. The node is forced
+/// to live sync so that it fetches transactions without producing blocks
+BOOST_AUTO_TEST_CASE( sync_peer_busy_with_a_transaction_asked_for_blocks_once_it_delivers_test )
+{
+  const uint32_t count = 10;
+  const uint32_t synced = 5;
+  const fc::microseconds hold = fc::seconds( 3 );
+  const std::vector< block_ptr > chain = generate_chain( count );
+  start_node( "", false, { config_line_t( { "force-live-sync", { "true" } } ) } );
+  run( [&]()
+  {
+    sync_node( chain, synced );
+    const item_hash_t first_unsynced = chain[ synced ]->get_block_id();
+
+    std::mutex delivered_mutex;
+    fc::time_point transaction_delivered;
+    auto peer = make_peer( "peer delivering a transaction late" );
+    peer->on( fetch_items_message_type, [&]( test_peer& self, const message& m )
+    {
+      if( m.as< fetch_items_message >().item_type != trx_message_type )
+      {
+        self.answer( m );
+        return;
+      }
+      self.later( hold, [&self, &delivered_mutex, &transaction_delivered, m]()
+      {
+        {
+          std::lock_guard< std::mutex > guard( delivered_mutex );
+          transaction_delivered = fc::time_point::now();
+        }
+        self.answer( m );
+      } );
+    } );
+    const auto delivery_time = [&]()
+    {
+      std::lock_guard< std::mutex > guard( delivered_mutex );
+      return transaction_delivered;
+    };
+    connect_active( *peer );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->in_sync(); }, reply_timeout ) );
+
+    const full_transaction_ptr transaction = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ), "held",
+                                                            get_default_expiration() );
+    const item_hash_t transaction_hash = transaction->get_legacy_transaction_message_hash();
+    peer->provide( { transaction } );
+    peer->advertise( { transaction_hash } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *peer, transaction_hash ) != 0; }, reply_timeout ) );
+
+    const size_t id_requests = peer->count( fetch_blockchain_item_ids_message_type );
+    peer->serve_blocks( chain );
+    peer->send( fetch_blockchain_item_ids_message( block_message_type, { chain.back()->get_block_id() } ) );
+    BOOST_REQUIRE( wait_until( [&]() { return peer->count( fetch_blockchain_item_ids_message_type ) > id_requests; }, reply_timeout ) );
+    BOOST_REQUIRE_MESSAGE( delivery_time() == fc::time_point(), "the transaction was delivered before sync restarted" );
+
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return times_requested( *peer, first_unsynced ) != 0; }, hold + reply_timeout ),
+                           "the peer was not asked for sync blocks after it delivered the transaction" );
+    const fc::time_point delivered = delivery_time();
+    BOOST_REQUIRE( delivered != fc::time_point() );
+    const fc::time_point asked = first_request_time( *peer, first_unsynced );
+    BOOST_CHECK( asked >= delivered );
+    BOOST_CHECK_MESSAGE( asked - delivered < fc::seconds( 1 ),
+                         "the peer was asked for sync blocks " << ( asked - delivered ).count() / 1000 << " ms after it delivered the transaction" );
+    BOOST_REQUIRE_MESSAGE( head_reaches( count ), "head is " << get_block_num() );
+    BOOST_CHECK( head_block_id() == chain.back()->get_block_id() );
+    require_kept( *peer );
+  } );
+}
+
 /// E2, E3, E6: invalid replies to the node's request for block ids end the connection: a list that is not
 /// sequential, one that doesn't start at block 1 for an empty synopsis, and one implying more blocks than
 /// could exist by now
