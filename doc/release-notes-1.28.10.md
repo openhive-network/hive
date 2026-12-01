@@ -163,6 +163,19 @@ Two known limits of syncing are not addressed in 1.28.10 and are planned for a l
 - The number of blocks a syncing node lists as still to fetch is bounded by the id lists it receives, not by a
   separate limit.
 
+### Long network splits
+
+A 1.28.10 node checks a block of another branch against the state at the point where the branches split: the
+schedule, the signing keys set on that branch, and the share of blocks by top-voted witnesses. A block that passes is
+kept and relayed like any other; one that does not is kept aside, a limited number at a time. After a long split, a
+node on the shorter side therefore switches to the longer branch, as earlier releases do, including when witnesses
+changed their signing keys or the schedule changed during the split.
+
+Peers that send many blocks crafted to fill the room for blocks kept aside can still keep a node on the shorter side
+of a long split. A plain restart heals it: the node goes back to its last irreversible block and syncs the longer
+branch, as long as it reaches at least one peer on that branch. Watch for a node whose last irreversible block stops
+moving while the network's moves on.
+
 ## node_config.json keeps only what the operator set
 
 `node_config.json` in the p2p data directory used to hold the whole p2p configuration of the build that first wrote
