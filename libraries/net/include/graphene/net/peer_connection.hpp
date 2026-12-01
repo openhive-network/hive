@@ -391,6 +391,13 @@ namespace graphene { namespace net
       // advertised blocks far past it, or while it may be ahead of us and nothing we asked for
       // was outstanding; see GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC)
       fc::time_point last_stalled_head_resync_time;
+      // the blocks past the grace window this peer advertised since we last restarted sync with it on their account,
+      // each further past our head than the last (see GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC); the highest
+      // number of such a block it advertised on this connection; and when we last restarted sync with it on their
+      // account (see GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC)
+      uint32_t far_ahead_blocks_advertised = 0;
+      uint32_t highest_far_ahead_block_advertised = 0;
+      fc::time_point last_far_ahead_resync_time;
       // when this peer last delivered a block that we pushed (not one stored unvalidated on a shorter fork); when it
       // became active if it hasn't yet.  Requests and advertisements cost a peer nothing, so they don't count.  A peer
       // we had that delivered none while a peer expansion found one that does is replaced

@@ -1193,8 +1193,27 @@
 // A peer that knows we are behind advertises nothing to us, so the same interval also
 // restarts sync with every active peer that may be ahead of us once our head has not
 // advanced for it and nothing we asked for is outstanding, advertisement or not.
+// Only a block a peer delivered that we pushed onto the chain we follow counts as our head
+// advancing here: a producer on a shorter branch moves its head with its own blocks, and
+// would otherwise never restart sync with the peers on the longer one.
 // Basis: reasoned.
 #define GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC                       60
+
+// stall rule 2b, the far-ahead restart: a peer that keeps advertising blocks past the grace window
+// (GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS), each further past our head than the last, is most likely on a longer
+// branch than ours, e.g. after a split healed and its answer to a synopsis said we were in sync.  Once it advertised
+// this many such blocks since we last restarted sync with it on their account, we restart sync with it (send it a
+// fresh synopsis) instead of only dropping them, whether our head moves or not.  An advertisement repeating a block
+// number it advertised already doesn't count
+// Basis: reasoned: about three block intervals of a branch that keeps growing past ours; fabricated ids cost one
+// synopsis exchange per GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC at most
+#define GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC        3
+
+// the least time between two far-ahead restarts of sync with one peer (stall rule 2b).  Shorter than
+// GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so a producer whose own blocks keep its head moving switches to a longer
+// branch sooner than the stall rule would restart sync
+// Basis: reasoned.
+#define GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC                          30
 
 // stall rule 3, peer expansion: default node_configuration::peer_expansion_timeout, N seconds:
 //   1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has

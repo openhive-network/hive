@@ -632,6 +632,9 @@ namespace graphene { namespace net {
       uint32_t _cached_head_block_num = 0;
       uint32_t _cached_last_irreversible_block_num = 0;
       fc::time_point _last_head_advance_time; // when _cached_head_block_num last increased
+      // when a block a peer delivered that we pushed onto the chain we follow last moved our head, or when we first saw
+      // our head: blocks we produced don't count (see restart_sync_if_head_stalled())
+      fc::time_point _last_head_advance_by_peer_time;
       fc::time_point _last_block_from_any_peer_time; // when a peer last gave us a block that we pushed; see record_block_delivered_by()
       fc::time_point _behind_since; // since when our head is behind with the chain not held; see expand_peers_while_starved()
       // the running peer expansion (see expand_peers_while_starved()): when it started, since when the peers we had
@@ -1061,6 +1064,7 @@ namespace graphene { namespace net {
       void record_refused_block(const std::shared_ptr<full_block_type>& full_block);
       bool is_past_unchecked_block_rate(peer_connection* peer, fc::time_point now);
       bool stalled_head_resync_due(peer_connection* peer);
+      bool far_ahead_resync_due(peer_connection* peer, uint32_t advertised_block_num);
       uint32_t highest_block_number_known_for_peer(const peer_connection& peer);
       void restart_sync_if_head_stalled();
       void record_block_delivered_by(peer_connection* peer);
@@ -5703,10 +5707,17 @@ namespace graphene { namespace net {
             case block_id_classification::implausible_future:
               if (stalled_head_resync_due(originating_peer))
               {
-                wlog("peer ${endpoint} advertised block ${hash} far past our head, and our head has not advanced for "
-                     "${seconds}s: we have probably fallen behind, restarting sync with them",
+                wlog("peer ${endpoint} advertised block ${hash} far past our head, and no peer's block has advanced our "
+                     "head for ${seconds}s: we have probably fallen behind, restarting sync with them",
                      ("endpoint", originating_peer->get_remote_endpoint())("hash", item_hash)
-                     ("seconds", (fc::time_point::now() - _last_head_advance_time).to_seconds()));
+                     ("seconds", (fc::time_point::now() - _last_head_advance_by_peer_time).to_seconds()));
+                start_synchronizing_with_peer(originating_peer->shared_from_this());
+              }
+              else if (far_ahead_resync_due(originating_peer, _delegate->get_block_number(item_hash)))
+              {
+                wlog("peer ${endpoint} keeps advertising blocks far past our head, the last ${hash}: it is probably on a "
+                     "longer branch, restarting sync with them",
+                     ("endpoint", originating_peer->get_remote_endpoint())("hash", item_hash));
                 start_synchronizing_with_peer(originating_peer->shared_from_this());
               }
               else
@@ -6094,6 +6105,8 @@ namespace graphene { namespace net {
       const uint32_t head_block_num = _delegate->get_block_number(_delegate->get_head_block_id());
       if (head_block_num > _cached_head_block_num)
       {
+        if (_cached_head_block_num == 0)
+          _last_head_advance_by_peer_time = fc::time_point::now();
         _cached_head_block_num = head_block_num;
         _last_head_advance_time = fc::time_point::now();
       }
@@ -6162,24 +6175,49 @@ namespace graphene { namespace net {
 
     // Decide whether an implausible_future advertisement from this peer should restart sync
     // with it instead of being dropped.  The far-future filter is right when our head is
-    // moving; when it has been stuck for GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and a peer is
+    // moving; when no peer's block has moved it for GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and a peer is
     // still telling us about blocks past the grace window, we have most likely fallen behind
     // (a chain-thread stall of 2+ minutes at 3 s blocks is enough) and the filter would
-    // otherwise drop every advert until a new peer connected.  Rate-limited per peer so a
+    // otherwise drop every advert until a new peer connected.  Our own blocks don't count: a producer on a shorter
+    // branch moves its head with them.  Rate-limited per peer so a
     // peer fabricating far-future ids costs us one synopsis exchange per interval at most.
     bool node_impl::stalled_head_resync_due(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      if (_cached_head_block_num == 0 || _last_head_advance_time == fc::time_point())
+      if (_cached_head_block_num == 0 || _last_head_advance_by_peer_time == fc::time_point())
         return false; // no head observed yet; startup sync handles that
       const fc::time_point now = fc::time_point::now();
-      if (now - _last_head_advance_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
+      if (now - _last_head_advance_by_peer_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return false; // head is moving (or only momentarily behind), the filter's assumption holds
       if (peer->we_need_sync_items_from_peer)
         return false; // a sync with this peer is already under way; let it finish
       if (now - peer->last_stalled_head_resync_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return false; // already restarted with this peer recently
       peer->last_stalled_head_resync_time = now;
+      return true;
+    }
+
+    // Decide whether an implausible_future advertisement of block @p advertised_block_num from this peer should restart
+    // sync with it, whether our head moves or not: once it advertised GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC
+    // such blocks, each of a higher number than the last, it is most likely on a longer branch than ours that its answer
+    // to a synopsis didn't offer us (it found us in sync then).  At most once per GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC per
+    // peer, so a peer fabricating ever higher ids costs us one synopsis exchange per interval at most
+    bool node_impl::far_ahead_resync_due(peer_connection* peer, uint32_t advertised_block_num)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (advertised_block_num <= peer->highest_far_ahead_block_advertised)
+        return false; // no block of a branch growing past ours
+      peer->highest_far_ahead_block_advertised = advertised_block_num;
+      if (++peer->far_ahead_blocks_advertised < GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC)
+        return false;
+      if (peer->we_need_sync_items_from_peer)
+        return false; // a sync with this peer is already under way; let it finish
+      const fc::time_point now = fc::time_point::now();
+      if (peer->last_far_ahead_resync_time != fc::time_point() &&
+          now - peer->last_far_ahead_resync_time < fc::seconds(GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC))
+        return false;
+      peer->last_far_ahead_resync_time = now;
+      peer->far_ahead_blocks_advertised = 0;
       return true;
     }
 
@@ -6199,8 +6237,9 @@ namespace graphene { namespace net {
     // stalled_head_resync_due() restarts sync only on a far-future advertisement, but a peer that has
     // seen our synopsis and knows we are behind advertises nothing to us: it waits for our requests.
     // If sync with such peers stopped (e.g. it was set up while the chain was stalled and could not
-    // accept blocks), nothing else asks them again.  So once our head has not advanced for
-    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and nothing we asked for is outstanding, restart sync with
+    // accept blocks), nothing else asks them again.  So once no peer's block has advanced our head for
+    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC (our own blocks don't count, see _last_head_advance_by_peer_time)
+    // and nothing we asked for is outstanding, restart sync with
     // every active peer that may be ahead of us, at most once per that interval per peer.  A peer
     // whose head we know to be at or below ours is left alone, so an in-sync node on a quiet chain
     // doesn't restart sync over and over, and so is one on a fork we can't switch to (on_unreachable_fork)
@@ -6210,10 +6249,10 @@ namespace graphene { namespace net {
       if (_active_connections.empty())
         return;
       refresh_cached_chain_state();
-      if (_cached_head_block_num == 0 || _last_head_advance_time == fc::time_point())
+      if (_cached_head_block_num == 0 || _last_head_advance_by_peer_time == fc::time_point())
         return; // no head observed yet; startup sync handles that
       const fc::time_point now = fc::time_point::now();
-      if (now - _last_head_advance_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
+      if (now - _last_head_advance_by_peer_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return;
       // blocks still being handed to the chain mean it is busy (or stalled itself): asking peers for
       // more can't help until it takes them
@@ -6231,8 +6270,8 @@ namespace graphene { namespace net {
       }
       if (peers_to_resync.empty())
         return;
-      wlog("restarting sync: head stalled for ${seconds}s with ${count} peers",
-           ("seconds", (now - _last_head_advance_time).to_seconds())("count", peers_to_resync.size()));
+      wlog("restarting sync: no peer's block advanced our head for ${seconds}s, with ${count} peers",
+           ("seconds", (now - _last_head_advance_by_peer_time).to_seconds())("count", peers_to_resync.size()));
       // sync blocks already received are pushed once a peer's new list of ids reaches them
       // (on_blockchain_item_ids_inventory_message()): the restarted sync won't fetch them again
       for (const peer_connection_ptr& peer : peers_to_resync)
@@ -6820,7 +6859,10 @@ namespace graphene { namespace net {
           // a block only stored on a shorter fork (or not at all) was not validated, so it isn't recorded as accepted
           // (later copies are still recognized as known through has_item())
           if (validated)
+          {
             _most_recent_blocks_accepted.push_back(block_id);
+            _last_head_advance_by_peer_time = fc::time_point::now();
+          }
           refresh_cached_chain_state();
 
           client_accepted_block = true;
@@ -7430,6 +7472,7 @@ namespace graphene { namespace net {
           // demotion nor makes the peer a source
           if (result != block_handling_result::ignored)
           {
+            _last_head_advance_by_peer_time = fc::time_point::now();
             record_block_delivered_by(originating_peer);
             record_requested_delivery(originating_peer);
             record_item_shown_available(item_id(block_message_type, block_id), originating_peer->node_public_key);
