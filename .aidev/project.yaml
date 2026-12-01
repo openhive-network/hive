@@ -76,21 +76,28 @@ sandbox:
 # the 5M block-log fixtures and the fork/colony jobs stay in GitLab CI.
 verification:
   # quick, canary and coverage declare their memory, as `full` does: the build's
-  # ninja runs one job per 2 GB the container leaves it (.aidev/build-jobs.sh),
-  # and a price learnt from the slot's own runs feeds on itself. A build capped
-  # at 2.5 GB runs one job and peaks near 2 GB, which keeps the cap there: quick
-  # built in ~580 s at a 99.8% cache hit rate (#998). 24 GB is ~12 jobs (76 s warm),
-  # and a cold build fits it too. After the build, chain-smoke and plugin-api run at
-  # the same time (one test process each), ~87 s rather than 19 + 86 s one after the
-  # other; the container's sampled peak stayed under 0.6 GB either way (steem-9,
-  # warm build, 2026-11-25), so the 24 GB stands. A list of one suite, as
-  # `baseline`'s, because only a suite entry declares `memory`.
+  # ninja runs one job per HIVE_BUILD_JOB_MEMORY_MB the container leaves it
+  # (.aidev/build-jobs.sh), and a price learnt from the slot's own runs feeds on
+  # itself. A build capped at 2.5 GB runs one job and peaks near 2 GB, which keeps
+  # the cap there: quick built in ~580 s at a 99.8% cache hit rate (#998). Under
+  # 24 GB, 2 GB a job is ~12 jobs (76 s warm), but several heavy chain_test units at
+  # once then went over the cap and were OOM-killed (#1263's quick gate and canary,
+  # 2026-12-01); 2.5 GB a job is 9 jobs, and a cold build (no compiler cache) of the
+  # three slots' shared build step peaked at 19.6 GiB (cgroup memory.peak; 18.4 GiB
+  # anonymous) in 931 s (steem-3, 2026-12-01), so the 24 GB stands with that per-job
+  # figure. That cold build is over quick's 900 s timeout; quick fits it only with
+  # the shared compiler cache.
+  # After the build, chain-smoke and plugin-api run at the same time (one test
+  # process each), ~87 s rather than 19 + 86 s one after the other; the container's
+  # sampled peak stayed under 0.6 GB either way (steem-9, warm build, 2026-11-25).
+  # A list of one suite, as `baseline`'s, because only a suite entry declares `memory`.
   quick:
     suites:
       - name: default
         adapter: command
         args: [".aidev/run-checks.sh", "quick", "p2p-load", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/quick/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         timeout: 900  # the quick cap; the slot takes ~3-5 min
         memory: 24g
   full:
@@ -175,6 +182,7 @@ verification:
         adapter: command
         args: [".aidev/run-checks.sh", "canary", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/canary/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         timeout: 1500
         memory: 24g
   # No C++ coverage build: AIDEV runs `coverage` only in the post-implementation
@@ -185,6 +193,7 @@ verification:
         adapter: command
         args: [".aidev/run-checks.sh", "coverage", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/coverage/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         memory: 24g
 
 # Adaptive per-unit test timeouts (docs/operations/adaptive-timeouts.md in aidev):
