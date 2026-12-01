@@ -59,9 +59,15 @@ produced meanwhile.
 - **Replay** (fully self-verified): stop the 1.28.8 node and start 1.28.10 with `--force-replay`. It rebuilds the
   state from your block log and then syncs. The node is down for the whole replay, which takes much longer than a
   snapshot load.
-- **Load a published 1.28.10 snapshot**: download the official 1.28.10 snapshot (<location to be added at release>)
-  into `<snapshot-root-dir>/<name>`, stop the 1.28.8 node and start 1.28.10 with `--load-snapshot=<name>`. Your
-  existing block log must reach at least the snapshot's block. The node then syncs the rest. A downloaded snapshot is
+- **Load a published 1.28.10 snapshot**: download
+  `https://gtg.openhive.network/get/snapshot/exchange/hive-1.28.10-<YYYYMMDD>-exchange.tgz`. In the same directory,
+  `latest-1.28.10.tgz` is the newest snapshot of 1.28.10, `SHA256SUMS` covers every file (check the download with
+  `sha256sum -c --ignore-missing SHA256SUMS`) and `example-exchange-config.ini` is the configuration the snapshot was
+  made with. The archive unpacks into a directory of the same name: unpack it into `<snapshot-root-dir>`, stop the
+  1.28.8 node and start 1.28.10 with `--load-snapshot=hive-1.28.10-<YYYYMMDD>-exchange`. The snapshot is made by the
+  release binary in that exchange configuration: an exchange whose tracked accounts are in it uses it as is; seed,
+  witness and broadcaster nodes remove the plugins they do not need. Your existing block log must reach at least the
+  snapshot's block. The node then syncs the rest. A downloaded snapshot is
   state you did not compute yourself: 1.28.10 checks its invariants when it loads it, but an operator who wants a
   fully self-verified node should replay instead. Restart later without `--load-snapshot`.
 
@@ -179,6 +185,10 @@ attacker must also bring that node the honest blocks of the longer branch itself
 goes back to its last irreversible block and syncs the longer branch, as long as it reaches at least one peer on
 that branch. Watch for a node whose last irreversible block stops moving while the network's moves on.
 
+Also without such blocks, a block producer on the shorter side can stay on its own branch after a split heals, as in
+earlier releases. After a split, a producer whose last irreversible block stops moving while the network's moves on
+should restart its node; it then syncs the longer branch.
+
 ## node_config.json keeps only what the operator set
 
 `node_config.json` in the p2p data directory used to hold the whole p2p configuration of the build that first wrote
@@ -245,7 +255,8 @@ seconds; 1.28.9-rc2 behaves the same.
 ## Going back to 1.28.8 or 1.28.9-rc2
 
 Do not start 1.28.8 or 1.28.9-rc2 on state that 1.28.10 created: it cannot use it. 1.28.9-rc2 refuses it and exits
-with code 78; 1.28.8 stops at an assertion and exits with code 255. To go back, give the old build state of its own:
+with code 78; 1.28.8 stops at an assertion and exits with code 255. Neither changes the state or the block log, so
+1.28.10 opens them normally afterwards. To go back, give the old build state of its own:
 
 - to 1.28.9-rc2: load the snapshot kept from before the upgrade (`hived -d <data-dir> --load-snapshot=pre-1.28.10`),
   or a snapshot written by 1.28.10;
