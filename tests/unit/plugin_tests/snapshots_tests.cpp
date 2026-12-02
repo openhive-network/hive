@@ -36,6 +36,7 @@
 #include <iterator>
 #include <map>
 #include <string_view>
+#include <tuple>
 
 using namespace hive::chain;
 using namespace hive::protocol;
@@ -675,6 +676,79 @@ BOOST_AUTO_TEST_CASE( comment_and_witness_lookup_after_snapshot_load )
   FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot" );
+
+    const std::string snapshot_root_dir = "comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot";
+    clear_snapshot( snapshot_root_dir );
+
+    start_node_with_all_witnesses( *this );
+    ACTORS( DEFAULT_VESTING, (alice)(bob)(carol) );
+    generate_block();
+    post_comment( "alice", "first", "title", "body", "test", alice_private_key );
+    post_comment( "bob", "second", "title", "body", "test", bob_private_key );
+    generate_block();
+    // votes alternate between the posts, so id order differs from the (comment, voter) order of the container
+    const std::vector< std::tuple< std::string, std::string, std::string, fc::ecc::private_key > > votes{
+      { "bob", "second", "carol", carol_private_key }, { "alice", "first", "carol", carol_private_key },
+      { "bob", "second", "alice", alice_private_key }, { "alice", "first", "bob", bob_private_key },
+      { "bob", "second", "bob", bob_private_key }, { "alice", "first", "alice", alice_private_key } };
+    for( const auto& [ author, permlink, voter, key ] : votes )
+    {
+      vote( author, permlink, voter, HIVE_100_PERCENT, key );
+      generate_block();
+    }
+    const uint32_t creation_block_num = db()->head_block_num();
+    // the dump restarts the node, which drops reversible blocks, so the votes have to become irreversible first
+    while( db()->get_last_irreversible_block_num() < creation_block_num )
+      generate_block();
+
+    using vote_fields = std::tuple< size_t, comment_id_type, account_id_type, uint64_t, int64_t, int16_t, fc::time_point_sec >;
+    const auto votes_in_id_order = [this]()
+    {
+      std::vector< vote_fields > fields;
+      for( const comment_vote_object& v : db()->get_index< comment_vote_index >().objects_by_id() )
+        fields.emplace_back( v.get_id(), v.get_comment(), v.get_voter(), v.get_weight(), v.get_rshares(), v.get_vote_percent(), v.get_last_update() );
+      return fields;
+    };
+    const std::vector< vote_fields > votes_before_dump = votes_in_id_order();
+    BOOST_REQUIRE_EQUAL( votes_before_dump.size(), votes.size() );
+    BOOST_REQUIRE( std::is_sorted( votes_before_dump.begin(), votes_before_dump.end(),
+      []( const vote_fields& a, const vote_fields& b ) { return std::get< 0 >( a ) < std::get< 0 >( b ); } ) );
+    std::vector< size_t > ids_in_container_order;
+    for( const comment_vote_object& v : db()->get_index< comment_vote_index >().indices() )
+      ids_in_container_order.push_back( v.get_id() );
+    BOOST_REQUIRE( !std::is_sorted( ids_in_container_order.begin(), ids_in_container_order.end() ) );
+    const auto next_vote_id = db()->get_index< comment_vote_index >().get_next_id();
+
+    dump_snapshot( snapshot_root_dir );
+    load_snapshot( snapshot_root_dir );
+
+    BOOST_REQUIRE( votes_in_id_order() == votes_before_dump );
+    BOOST_REQUIRE( db()->get_index< comment_vote_index >().get_next_id() == next_vote_id );
+    for( const auto& fields : votes_before_dump )
+    {
+      const comment_vote_object* v = db()->find< comment_vote_object >( comment_vote_object::id_type( std::get< 0 >( fields ) ) );
+      BOOST_REQUIRE( v != nullptr );
+      const auto& by_comment_voter_idx = db()->get_index< comment_vote_index, by_comment_voter >();
+      BOOST_REQUIRE( &*by_comment_voter_idx.find( boost::make_tuple( std::get< 1 >( fields ), std::get< 2 >( fields ) ) ) == v );
+    }
+
+    // a vote cast on the loaded state takes the next id
+    ACTORS( DEFAULT_VESTING, (dave) );
+    generate_block();
+    vote( "alice", "first", "dave", HIVE_100_PERCENT, dave_private_key );
+    const comment_vote_object* new_vote = db()->find< comment_vote_object >( comment_vote_object::id_type( next_vote_id ) );
+    BOOST_REQUIRE( new_vote != nullptr );
+    BOOST_REQUIRE( new_vote->get_voter() == db()->get_account( "dave" ).get_id() );
+    generate_block();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE( layout_only_snapshot_is_checked_by_memory_layout )
 {
   try
@@ -1108,14 +1182,16 @@ BOOST_AUTO_TEST_CASE( state_with_an_index_of_another_size_is_refused )
       storage.open( state_dir() );
       auto& segment_manager = *storage.get_segment_manager();
       BOOST_REQUIRE( segment_manager.destroy< running_account_index >( index_name.c_str() ) );
-      chainbase::record_container_layout< other_account_index >( segment_manager, index_name );
+      chainbase::record_container_layout< other_account_index, other_account_index::id_table_type >( segment_manager, index_name );
       segment_manager.construct< other_account_index >( index_name.c_str() )( other_account_multi_index::allocator_type( &segment_manager ) );
       storage.close();
     }
 
     check_startup_refused( *this, [&]() { postponed_init(); },
-      { "The layout of " + index_name + " in `shared_memory_file` {size: " + std::to_string( sizeof( other_account_index ) ),
-        "differs from the one of the running build {size: " + std::to_string( sizeof( running_account_index ) ) } );
+      { "The layout of " + index_name + " in `shared_memory_file` {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( other_account_index ) + sizeof( other_account_index::id_table_type ) ),
+        "differs from the one of the running build {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( running_account_index ) + sizeof( running_account_index::id_table_type ) ) } );
   }
   FC_LOG_AND_RETHROW()
 }

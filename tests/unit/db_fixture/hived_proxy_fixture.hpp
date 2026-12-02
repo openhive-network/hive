@@ -162,6 +162,13 @@ public:
     fixture->post_comment(author, permlink, title, body, category, post_key);
   }
 
+  void vote( const fc::string& author, const fc::string& permlink, const fc::string& voter, int16_t weight,
+             const fc::ecc::private_key& key )
+  {
+    FC_ASSERT(fixture);
+    fixture->vote(author, permlink, voter, weight, key);
+  }
+
   void account_update( const fc::string& account, const fc::ecc::public_key& memo_key, const fc::string& metadata,
                        fc::optional<authority> owner, fc::optional<authority> active, fc::optional<authority> posting,
                        const fc::ecc::private_key& key )

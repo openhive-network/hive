@@ -74,21 +74,28 @@ sandbox:
 # the 5M block-log fixtures and the fork/colony jobs stay in GitLab CI.
 verification:
   # quick, canary and coverage declare their memory, as `full` does: the build's
-  # ninja runs one job per 2 GB the container leaves it (.aidev/build-jobs.sh),
-  # and a price learnt from the slot's own runs feeds on itself. A build capped
-  # at 2.5 GB runs one job and peaks near 2 GB, which keeps the cap there: quick
-  # built in ~580 s at a 99.8% cache hit rate (#998). 24 GB is ~12 jobs (76 s warm),
-  # and a cold build fits it too. After the build, chain-smoke and plugin-api run at
-  # the same time (one test process each), ~87 s rather than 19 + 86 s one after the
-  # other; the container's sampled peak stayed under 0.6 GB either way (steem-9,
-  # warm build, 2026-11-25), so the 24 GB stands. A list of one suite, as
-  # `baseline`'s, because only a suite entry declares `memory`.
+  # ninja runs one job per HIVE_BUILD_JOB_MEMORY_MB the container leaves it
+  # (.aidev/build-jobs.sh), and a price learnt from the slot's own runs feeds on
+  # itself. A build capped at 2.5 GB runs one job and peaks near 2 GB, which keeps
+  # the cap there: quick built in ~580 s at a 99.8% cache hit rate (#998). Under
+  # 24 GB, 2 GB a job is ~12 jobs (76 s warm), but several heavy chain_test units at
+  # once then went over the cap and were OOM-killed (#1263's quick gate and canary,
+  # 2026-12-01); 2.5 GB a job is 9 jobs, and a cold build (no compiler cache) of the
+  # three slots' shared build step peaked at 19.6 GiB (cgroup memory.peak; 18.4 GiB
+  # anonymous) in 931 s (steem-3, 2026-12-01), so the 24 GB stands with that per-job
+  # figure. That cold build is over quick's 900 s timeout; quick fits it only with
+  # the shared compiler cache.
+  # After the build, chain-smoke and plugin-api run at the same time (one test
+  # process each), ~87 s rather than 19 + 86 s one after the other; the container's
+  # sampled peak stayed under 0.6 GB either way (steem-9, warm build, 2026-11-25).
+  # A list of one suite, as `baseline`'s, because only a suite entry declares `memory`.
   quick:
     suites:
       - name: default
         adapter: command
         args: [".aidev/run-checks.sh", "quick", "p2p-load", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/quick/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         timeout: 900  # the quick cap; the slot takes ~3-5 min
         memory: 24g
   full:
@@ -141,9 +148,15 @@ verification:
       # patterns), after `default`, when the diff changes the wallet's API surface or
       # the patterns (.aidev/wallet-patterns-select.sh); see .aidev/README.md. A
       # suite's container keeps no other suite's build, so it builds its own testnet
-      # hived, cli_wallet and get_dev_key from the compiler cache `default`'s build
-      # filled (~4 min, then ~1 min of tests, on steem-5). That cache is reached
-      # through the stack's relay, so the suite cannot be `concurrent` (which takes
+      # hived, cli_wallet and get_dev_key: 795 of their 801 compiles are `default`'s,
+      # which its build has just put in the compiler cache, and the other 6 (the
+      # wallet library and the three programs' mains) take 65 s cold at 6 jobs,
+      # peaking at 7.4 GB. With 797 of 801 hits the build took 180 s and the step
+      # 251 s with its ~1 min of tests (steem-3, 2026-12-01); fully warm, ~150 s
+      # (steem-5, steem-2, 2026-11-25). It builds no shared_memory_file_util,
+      # which `default` never compiles: alone 602 s and 11.9 GB cold, it timed the
+      # suite out after a header change (#1269). That cache is reached through the
+      # stack's relay, so the suite cannot be `concurrent` (which takes
       # `stack: false`), and its 900 s and `default`'s ~10 min (capped at 1500 s)
       # come out of run_full_tests' 2400 s one after the other. Skipped, not failed,
       # in an image without the test-tools environment (.aidev/runtime/Dockerfile).
@@ -152,6 +165,7 @@ verification:
         args: [".aidev/run-checks.sh", "full-wallet-patterns", "wallet-patterns"]
         artifacts: ["test-results/full-wallet-patterns/"]
         select: [".aidev/wallet-patterns-select.sh"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 6 jobs under 16g, as `default` prices them
         timeout: 900
         memory: 16g
   baseline:
@@ -173,6 +187,7 @@ verification:
         adapter: command
         args: [".aidev/run-checks.sh", "canary", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/canary/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         timeout: 1500
         memory: 24g
   # No C++ coverage build: AIDEV runs `coverage` only in the post-implementation
@@ -183,6 +198,7 @@ verification:
         adapter: command
         args: [".aidev/run-checks.sh", "coverage", "build", "chain-smoke,plugin-api"]
         artifacts: ["test-results/coverage/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
         memory: 24g
 
 # Adaptive per-unit test timeouts (docs/operations/adaptive-timeouts.md in aidev):

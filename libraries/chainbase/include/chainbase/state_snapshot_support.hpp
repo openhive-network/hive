@@ -200,36 +200,26 @@ public:
 
   void dump(id_type index_next_id) const
     {
-    dump_index(index_next_id, _index.indices());
+    dump_index(index_next_id, _index.indices(), _index.objects_by_id());
     }
 
 private:
-  template <class MultiIndexType>
+  /// Objects are dumped in id order through the id table, so a container does not need an ordered by_id index.
+  typedef typename GenericIndexType::id_table_type id_table_type;
+
   class dumper_data final : public snapshot_writer::worker_data
   {
   public:
-    dumper_data(const MultiIndexType& multiIndex, const snapshot_writer::worker* worker, const std::string& indexDescription) :
-      _data_source(multiIndex),
+    dumper_data(const id_table_type& objects, const snapshot_writer::worker* worker, const std::string& indexDescription) :
+      _data_source(objects),
       _indexDescription(indexDescription)
     {
       auto iterationRange = worker->get_processing_range();
       _startId = iterationRange.first;
       _endId = iterationRange.second;
 
-      const auto& byIdIdx = multiIndex.template get<by_id>();
-
-      typedef typename MultiIndexType::value_type::id_type id_type;
-
-      _start = byIdIdx.lower_bound(id_type(iterationRange.first));
-      _end   = byIdIdx.upper_bound(id_type(iterationRange.second));
-
-      if(_start != _end && _start != byIdIdx.end())
-      {
-        const auto& object = *_start;
-        size_t id = object.get_id();
-        if(id > iterationRange.second)
-          _start = _end;
-      }
+      _end   = objects.lower_bound(iterationRange.second + 1);
+      _start = _startId <= _endId ? objects.lower_bound(iterationRange.first) : _end;
     }
 
     virtual ~dumper_data() = default;
@@ -242,20 +232,7 @@ private:
         return;
         }
 
-      const auto& byIdIdx = _data_source.template get<by_id>();
-
-      size_t firstObjectId = _start->get_id();
-      if(_end != byIdIdx.end())
-        {
-        size_t endObjectId = _end->get_id();
-        ilog("Writing items <${f}, ${l}) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
-          ("e", _endId)("s", _indexDescription)("f", firstObjectId)("l", endObjectId));
-        }
-      else
-        {
-        ilog("Writing items <${f}, container-end) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
-          ("e", _endId)("s", _indexDescription)("f", firstObjectId));
-        }
+      log_written_range();
 
       const uint32_t max_cache_size = worker->get_serialized_object_cache_max_size();
 
@@ -299,20 +276,7 @@ private:
         return;
         }
 
-      const auto& byIdIdx = _data_source.template get<by_id>();
-
-      size_t firstObjectId = _start->get_id();
-      if(_end != byIdIdx.end())
-        {
-        size_t endObjectId = _end->get_id();
-        ilog("Writing items <${f}, ${l}) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
-          ("e", _endId)("s", _indexDescription)("f", firstObjectId)("l", endObjectId));
-        }
-      else
-        {
-        ilog("Writing items <${f}, container-end) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
-          ("e", _endId)("s", _indexDescription)("f", firstObjectId));
-        }
+      log_written_range();
 
       snapshot_writer::worker::serialized_object_cache serializedCache;
       uint8_t i = 0;
@@ -347,9 +311,24 @@ private:
     }
 
   private:
+    void log_written_range() const
+      {
+      size_t firstObjectId = _start->get_id();
+      if(_end != _data_source.end())
+        {
+        size_t endObjectId = _end->get_id();
+        ilog("Writing items <${f}, ${l}) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
+          ("e", _endId)("s", _indexDescription)("f", firstObjectId)("l", endObjectId));
+        }
+      else
+        {
+        ilog("Writing items <${f}, container-end) found for range <${b}, ${e}) from index ${s}", ("b", _startId)
+          ("e", _endId)("s", _indexDescription)("f", firstObjectId));
+        }
+      }
 
-    typedef typename MultiIndexType::iterator iterator;
-    const MultiIndexType& _data_source;
+    typedef typename id_table_type::const_iterator iterator;
+    const id_table_type& _data_source;
     iterator _start;
     iterator _end;
     size_t _startId;
@@ -359,9 +338,9 @@ private:
   };
 
   template <class MultiIndexType>
-  void dump_index(id_type index_next_id, const MultiIndexType& index) const
+  void dump_index(id_type index_next_id, const MultiIndexType& index, const id_table_type& objects) const
   {
-    typedef dumper_data< MultiIndexType> dumper_t;
+    typedef dumper_data dumper_t;
 
     std::string indexName = this->template get_index_name<MultiIndexType>();
     const snapshot_writer::conversion_t conversion_type = _writer.get_conversion_type();
@@ -378,12 +357,11 @@ private:
 
     size_t firstId = 0;
     size_t lastId = 0;
-    const auto& byIdIdx = index.template get<by_id>();
 
-    if(byIdIdx.empty() == false)
+    if(index.empty() == false)
       {
-      firstId = byIdIdx.begin()->get_id();
-      lastId = byIdIdx.rbegin()->get_id();
+      firstId = objects.begin()->get_id();
+      lastId = objects.back()->get_id();
       }
 
     auto workers = _writer.prepare(indexName, firstId, lastId, index.size(), index_next_id, converter);
@@ -392,7 +370,7 @@ private:
 
     for(auto* w : workers)
     {
-      workerData.emplace_back(std::make_unique<dumper_t>(index, w, indexName));
+      workerData.emplace_back(std::make_unique<dumper_t>(objects, w, indexName));
       w->associate_data(*workerData.back());
     }
 

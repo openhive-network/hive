@@ -44,7 +44,7 @@ is the same text.
 | `plugin-tests` | all of `plugin_test` (CI's `plugin_test_api` + `plugin_test_witness` + `plugin_test_p2p_protocol`) in parallel: the suites other than `witness_tests` and `p2p_protocol_tests` as one process, each case of those two as its own |
 | `integration` | off unless `HIVE_AIDEV_INTEGRATION=1`; the `tests/integration` scripts the diff selects, each against a hived image built from the checkout (below) |
 | `hived-testnet`, `hived-mainnet` | `hived`, `cli_wallet` and `shared_memory_file_util` with CI's arguments, into `<report dir>/bin` (what `integration` builds an image from; its `hived-*` suites' directories are not declared artefacts) |
-| `wallet-patterns` | the cli_wallet Python pattern tests (CI's `python_pattern_testnet_tests`) against the testnet `hived`, `cli_wallet` and `get_dev_key` it builds as `hived-testnet` does (below) |
+| `wallet-patterns` | the cli_wallet Python pattern tests (CI's `python_pattern_testnet_tests`) against the testnet `hived`, `cli_wallet` and `get_dev_key` it builds with `hived-testnet`'s arguments (below) |
 | `hiveio-api` | when the diff changes the openapi documentation or the generator: generate the hiveio_api package, run the generator tests and build the wheel (CI's `hiveio_api_package`, offline; below) |
 | `p2p-load` | when the diff changes the p2p load harness (`tests/python/functional/p2p_load`): its tests that need no hived (`-m "not testnet"`), in the image's test-tools environment |
 | `p2p-relay` | when the diff reaches p2p, the network code or the transaction size limits: `plugin_test --run_test=p2p_relay_tests`, large transactions relayed across three hived nodes (below) |
@@ -108,12 +108,19 @@ worker per `HIVE_TEST_JOBS`, junit in
   shapes the wallet prints) or the patterns; else it prints the paths that selected
   it. `.aidev/tests/wallet_patterns_select_test.sh` tests it in a scratch repository.
 - **Its own build.** A suite's container keeps nothing of another's, so the step
-  builds `hived`, `cli_wallet` and `get_dev_key` (the `hived-testnet` targets and
-  the key tool, with CI's testnet cmake arguments and the same `/home/hived` paths)
-  and finds `default`'s objects in the compiler cache (380 of 429 compiles hit on
-  steem-5: ~4 min, then ~1 min of tests). It needs the stack's relay for that
-  cache, so it runs after `default` rather than `concurrent`ly; its 900 s timeout
-  and `default`'s 1500 s share `run_full_tests`' 2400 s.
+  builds `hived`, `cli_wallet` and `get_dev_key` (with CI's testnet cmake arguments
+  and the same `/home/hived` paths). 795 of their 801 compiles are `default`'s,
+  which `default`'s build has just put in the compiler cache however cold it found
+  it; the other 6 (the wallet library and the three programs' mains) take 65 s
+  cold at 6 jobs, the container peaking at 7.4 GB. With 797 of 801 hits the build
+  took 180 s and the step 251 s with its ~1 min of tests (steem-3, 2026-12-01);
+  fully warm, ~150 s (2026-11-25). The log's `build:`
+  lines give the job count and the build's wall time. It builds no
+  `shared_memory_file_util` (`hived-testnet` does): `default` never compiles it,
+  so after a header change it compiled alone for 602 s at 11.9 GB and timed the
+  suite out (#1269). It needs the stack's relay for that cache, so it runs after
+  `default` rather than `concurrent`ly; its 900 s timeout and `default`'s 1500 s
+  share `run_full_tests`' 2400 s.
 - **The test-tools environment is the image's.** The suite has no network, so
   `.aidev/runtime/Dockerfile` installs, into `/opt/test-tools-venv`, the main group
   of `tests/python/hive-local-tools/poetry.lock` (test-tools, wax, beekeepy,

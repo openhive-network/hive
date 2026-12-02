@@ -4,11 +4,10 @@
 namespace hive { namespace chain {
 
   struct by_comment_voter {};
+  /// No ordered by_id index: a vote is created and erased often, and lookups by id and snapshots go through the id table
   typedef multi_index_container<
     comment_vote_object,
     indexed_by<
-      ordered_unique< tag< by_id >,
-        const_mem_fun< comment_vote_object, comment_vote_object::id_type, &comment_vote_object::get_id > >,
       ordered_unique< tag< by_comment_voter >,
         composite_key< comment_vote_object,
           const_mem_fun< comment_vote_object, comment_id_type, &comment_vote_object::get_comment>,

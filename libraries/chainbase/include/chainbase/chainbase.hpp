@@ -22,6 +22,7 @@
 
 #include <chainbase/allocators.hpp>
 #include <chainbase/container_layout.hpp>
+#include <chainbase/id_table.hpp>
 #include <chainbase/index_key_snapshot.hpp>
 #include <chainbase/state_snapshot_support.hpp>
 #include <chainbase/util/object.hpp>
@@ -261,6 +262,8 @@ namespace chainbase {
   /**
     *  The value_type stored in the multiindex container must have a integer field accessible through
     *  constant function 'get_id'.  This will be the primary key and it will be assigned and managed by generic_index.
+    *  Lookups by id and walks in id order (objects_by_id(), snapshots) go through the id table, so the container needs
+    *  an ordered by_id index only when its users search or iterate it directly.
     *
     *  Additionally, the constructor for value_type must take an allocator
     */
@@ -278,6 +281,8 @@ namespace chainbase {
       typedef typename index_type::value_type                       value_type;
       typedef typename value_type::id_type                          id_type;
       typedef allocator< generic_index >                            allocator_type;
+      /// Kept next to the container and recorded with it (see database::add_index_helper).
+      typedef chainbase::id_table< value_type >                     id_table_type;
 
     private:
       typedef index_keys::index_key_snapshot< value_type, index_type > key_snapshot;
@@ -310,6 +315,7 @@ namespace chainbase {
         _shared_undo_object_allocator( a ),
         _shared_undo_id_allocator( a ),
         _indices( a, p ),
+        _by_id( typename id_table_type::allocator_type( get_allocator_helper_t<value_type>::get_generic_allocator(a) ) ),
         _size_of_value_type( sizeof(value_type) ),
         _size_of_this(sizeof(*this)) {}
 
@@ -319,6 +325,7 @@ namespace chainbase {
         _shared_undo_object_allocator( a ),
         _shared_undo_id_allocator( a ),
         _indices( a ),
+        _by_id( typename id_table_type::allocator_type( get_allocator_helper_t<value_type>::get_generic_allocator(a) ) ),
         _size_of_value_type( sizeof(value_type) ),
         _size_of_this(sizeof(*this)) {}
 
@@ -347,6 +354,7 @@ namespace chainbase {
             "could not insert object, most likely a uniqueness constraint was violated inside index holding types: " + get_type_name()));
         }
 
+        insert_by_id( insert_result.first );
         ++_next_id;
         on_create( *insert_result.first );
         if constexpr( value_type::has_dynamic_alloc_t::value )
@@ -376,6 +384,7 @@ namespace chainbase {
           CHAINBASE_THROW_EXCEPTION(std::logic_error(msg));
           }
 
+        insert_by_id( insert_result.first );
         ++_next_id;
 
         on_create(*insert_result.first);
@@ -385,6 +394,7 @@ namespace chainbase {
       template<typename Modifier>
       void modify( const value_type& obj, Modifier&& m ) {
         on_modify( obj );
+        const id_type id = obj.get_id();
 
         fc::exception_ptr fc_exception_ptr;
         std::exception_ptr std_exception_ptr;
@@ -429,6 +439,10 @@ namespace chainbase {
             new_size = obj.get_dynamic_alloc();
         }
 
+        // Boost erases an element it cannot re-index
+        if( !ok )
+          _by_id.erase( id );
+
         if(fc_exception_ptr)
           fc_exception_ptr->dynamic_rethrow_exception();
         else if(std_exception_ptr)
@@ -452,6 +466,7 @@ namespace chainbase {
         if constexpr( value_type::has_dynamic_alloc_t::value )
           size = obj.get_dynamic_alloc();
         on_remove( obj );
+        _by_id.erase( obj.get_id() );
         _indices.erase( _indices.iterator_to( obj ) );
         if constexpr( value_type::has_dynamic_alloc_t::value )
           _item_additional_allocation -= size;
@@ -467,6 +482,7 @@ namespace chainbase {
         if constexpr( value_type::has_dynamic_alloc_t::value )
           size = objI->get_dynamic_alloc();
         on_remove( *objI );
+        _by_id.erase( objI->get_id() );
         const auto ret = idx.erase(objI);
         if constexpr( value_type::has_dynamic_alloc_t::value )
           _item_additional_allocation -= size;
@@ -481,6 +497,7 @@ namespace chainbase {
         size_t size = 0;
         if constexpr( value_type::has_dynamic_alloc_t::value )
           size = obj.get_dynamic_alloc();
+        _by_id.erase( obj.get_id() );
         _indices.erase( _indices.iterator_to( obj ) );
         if constexpr( value_type::has_dynamic_alloc_t::value )
           _item_additional_allocation -= size;
@@ -502,6 +519,7 @@ namespace chainbase {
             size_t size = 0;
             if constexpr( value_type::has_dynamic_alloc_t::value )
               size = objectI->get_dynamic_alloc();
+            _by_id.erase( objectI->get_id() );
             auto successor = idx.erase(objectI);
             FC_ASSERT(successor == nextI);
             if constexpr( value_type::has_dynamic_alloc_t::value )
@@ -516,11 +534,33 @@ namespace chainbase {
         }
       }
 
+      /// The object with the given id, found in constant time, or nullptr when there is none.
+      const value_type* find_by_id( id_type id )const
+      {
+        return _by_id.find( id );
+      }
+
+      /// Every object of the index in id order, whether or not the container has an ordered by_id index.
+      const id_table_type& objects_by_id()const
+      {
+        return _by_id;
+      }
+
+      size_t get_id_table_allocation()const
+      {
+        return _by_id.allocated_memory();
+      }
+
       template<typename CompatibleKey>
       const value_type* find( CompatibleKey&& key )const {
-        auto itr = _indices.find( std::forward<CompatibleKey>( key ) );
-        if( itr != _indices.end() ) return &*itr;
-        return nullptr;
+        if constexpr( std::is_convertible_v< std::decay_t< CompatibleKey >, id_type > )
+          return find_by_id( key );
+        else
+        {
+          auto itr = _indices.find( std::forward<CompatibleKey>( key ) );
+          if( itr != _indices.end() ) return &*itr;
+          return nullptr;
+        }
       }
 
       template<typename CompatibleKey>
@@ -530,12 +570,14 @@ namespace chainbase {
         return *ptr;
       }
 
+      /// Changes that add or remove elements must go through generic_index, which keeps the id table up to date.
       index_type& mutable_indices() { return _indices; }
 
       const index_type& indices()const { return _indices; }
 
       void clear()
       {
+        _by_id.clear();
         _indices.clear();
         _item_additional_allocation = 0;
       }
@@ -578,9 +620,11 @@ namespace chainbase {
           bool ok = false;
           size_t old_size = 0;
           size_t new_size = 0;
-          auto itr = _indices.find( item.second.get_id() );
-          if( itr != _indices.end() )
+          const value_type* current = _by_id.find( item.second.get_id() );
+          if( current != nullptr )
           {
+            auto itr = _indices.iterator_to( *current );
+            const id_type id = current->get_id();
             if constexpr( value_type::has_dynamic_alloc_t::value )
             {
               old_size = itr->get_dynamic_alloc();
@@ -590,12 +634,17 @@ namespace chainbase {
             {
               v = std::move( item.second );
             } );
+            if( !ok )
+              _by_id.erase( id );
           }
           else
           {
             if constexpr( value_type::has_dynamic_alloc_t::value )
               new_size = item.second.get_dynamic_alloc();
-            ok = _indices.emplace( std::move( item.second ) ).second;
+            auto insert_result = _indices.emplace( std::move( item.second ) );
+            ok = insert_result.second;
+            if( ok )
+              insert_by_id( insert_result.first );
           }
 
           if( !ok )
@@ -610,9 +659,9 @@ namespace chainbase {
 
         for( const auto& id : head.new_ids )
         {
-          auto position = _indices.find(id);
+          const value_type* object = _by_id.find( id );
 
-          if(position == _indices.end())
+          if(object == nullptr)
           {
             CHAINBASE_THROW_EXCEPTION(std::logic_error("unable to find object with id: " +
               std::to_string(id) + "in the index holding types: " + get_type_name()));
@@ -620,8 +669,9 @@ namespace chainbase {
 
           size_t size = 0;
           if constexpr( value_type::has_dynamic_alloc_t::value )
-            size = position->get_dynamic_alloc();
-          _indices.erase( position );
+            size = object->get_dynamic_alloc();
+          _by_id.erase( id );
+          _indices.erase( _indices.iterator_to( *object ) );
           if constexpr( value_type::has_dynamic_alloc_t::value )
             _item_additional_allocation -= size;
         }
@@ -632,7 +682,10 @@ namespace chainbase {
           size_t new_size = 0;
           if constexpr( value_type::has_dynamic_alloc_t::value )
             new_size = item.second.get_dynamic_alloc();
-          bool ok = _indices.emplace( std::move( item.second ) ).second;
+          auto insert_result = _indices.emplace( std::move( item.second ) );
+          bool ok = insert_result.second;
+          if( ok )
+            insert_by_id( insert_result.first );
           if( !ok )
           {
             CHAINBASE_THROW_EXCEPTION(std::logic_error(
@@ -897,6 +950,21 @@ namespace chainbase {
     private:
       bool enabled()const { return _stack.size(); }
 
+      /// Records the element just added to _indices in the id table, taking it out of _indices again when the table
+      /// cannot grow, so that both always hold the same elements.
+      void insert_by_id( typename index_type::iterator element )
+      {
+        try
+        {
+          _by_id.insert( element->get_id(), *element );
+        }
+        catch( ... )
+        {
+          _indices.erase( element );
+          throw;
+        }
+      }
+
       void on_modify( const value_type& v )
       {
         if( !enabled() ) return;
@@ -961,6 +1029,8 @@ namespace chainbase {
       size_t                          _item_additional_allocation = 0;
       id_type                         _next_id = id_type(0);
       index_type                      _indices;
+      /// Every element of _indices by its id, updated wherever an element is added to or erased from _indices.
+      id_table_type                   _by_id;
       uint32_t                        _size_of_value_type = 0;
       uint32_t                        _size_of_this = 0;
   };
@@ -999,6 +1069,7 @@ namespace chainbase {
         helpers::index_statistic_info stats = provider.gather_statistics(_base.indices(), true); //only static
         stats._item_additional_allocation = _base.get_item_additional_allocation();
         //*/
+        stats._additional_container_allocation += _base.get_id_table_allocation();
         return stats;
       }
 
@@ -1324,10 +1395,16 @@ namespace chainbase {
       {
         CHAINBASE_REQUIRE_READ_LOCK("find", ObjectType);
         typedef typename get_index_type< ObjectType >::type index_type;
-        const auto& idx = get_index< index_type >().indicies().template get< IndexedByType >();
-        auto itr = idx.find( std::forward< CompatibleKey >( key ) );
-        if( itr == idx.end() ) return nullptr;
-        return &*itr;
+        if constexpr( std::is_same_v< IndexedByType, by_id > &&
+          std::is_convertible_v< std::decay_t< CompatibleKey >, typename generic_index< index_type >::id_type > )
+          return get_index< index_type >().find_by_id( key );
+        else
+        {
+          const auto& idx = get_index< index_type >().indicies().template get< IndexedByType >();
+          auto itr = idx.find( std::forward< CompatibleKey >( key ) );
+          if( itr == idx.end() ) return nullptr;
+          return &*itr;
+        }
       }
 
       template< typename ObjectType >
@@ -1335,10 +1412,7 @@ namespace chainbase {
       {
         CHAINBASE_REQUIRE_READ_LOCK("find", ObjectType);
         typedef typename get_index_type< ObjectType >::type index_type;
-        const auto& idx = get_index< index_type >().indices();
-        auto itr = idx.find( key );
-        if( itr == idx.end() ) return nullptr;
-        return &*itr;
+        return get_index< index_type >().find_by_id( key );
       }
 
       template< typename ObjectType, typename IndexedByType, typename CompatibleKey >
@@ -1530,7 +1604,7 @@ namespace chainbase {
           CHAINBASE_THROW_EXCEPTION( std::logic_error( type_name + "::type_id is already in use" ) );
         }
         // the layout is checked first: a typed find of a container laid out differently asserts in debug builds
-        const bool layout_is_recorded = verify_container_layout< index_type >( *_segment_manager, type_name );
+        const bool layout_is_recorded = verify_container_layout< index_type, typename index_type::id_table_type >( *_segment_manager, type_name );
         index_type* idx_ptr = layout_is_recorded ? _segment_manager->find< index_type >( type_name.c_str() ).first : nullptr;
         if( !idx_ptr )
         {
@@ -1540,7 +1614,7 @@ namespace chainbase {
           if( _at_least_one_index_is_created_now && _at_least_one_index_was_created_earlier )
             CHAINBASE_THROW_EXCEPTION( index_set_mismatch( "The index " + type_name + " is not stored in `shared_memory_file`, but indexes added "
               "before it are: the first open of the state was interrupted, or a build that adds other indexes created it. A replay (or a snapshot load) is needed." ) );
-          record_container_layout< index_type >( *_segment_manager, type_name );
+          record_container_layout< index_type, typename index_type::id_table_type >( *_segment_manager, type_name );
           idx_ptr = _segment_manager->construct< index_type >( type_name.c_str() )( index_alloc( _segment_manager ) );
         }
         else
