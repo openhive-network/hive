@@ -706,7 +706,8 @@ BOOST_AUTO_TEST_CASE( relaxed_limit_scans_a_bounded_number_of_candidates )
   BOOST_CHECK_EQUAL( count_on_host( selected, late ), 1u );
 }
 
-/// Endpoints learned from a peer: public ones from anyone; loopback ones from a loopback peer only; private and
+/// Endpoints learned from a peer: public ones from anyone; loopback ones from a peer at a loopback or the unspecified
+/// address only (a peer dialed at 0.0.0.0 or :: is on this machine); private and
 /// link-local ones from a private or link-local peer only; IPv4-mapped forms of both judged as the IPv4 address
 BOOST_AUTO_TEST_CASE( exchanged_addresses )
 {
@@ -717,6 +718,8 @@ BOOST_AUTO_TEST_CASE( exchanged_addresses )
   const fc::ip::address public_peer = address( "198.51.100.1" );
   const fc::ip::address public_ipv6_peer = address( "2001:db8::1" );
   const fc::ip::address loopback_peer = address( "127.0.0.1" );
+  const fc::ip::address unspecified_peer = address( "0.0.0.0" );
+  const fc::ip::address unspecified_ipv6_peer = address( "::" );
   const fc::ip::address private_peer = address( "10.1.2.3" );
   const fc::ip::address private_ipv6_peer = address( "fd00::1" );
 
@@ -730,6 +733,9 @@ BOOST_AUTO_TEST_CASE( exchanged_addresses )
     BOOST_CHECK_MESSAGE( !takes( loopback, public_ipv6_peer ), loopback );
     BOOST_CHECK_MESSAGE( !takes( loopback, private_peer ), loopback );
     BOOST_CHECK_MESSAGE( takes( loopback, loopback_peer ), loopback );
+    BOOST_CHECK_MESSAGE( takes( loopback, unspecified_peer ), loopback );
+    BOOST_CHECK_MESSAGE( takes( loopback, unspecified_ipv6_peer ), loopback );
+    BOOST_CHECK_MESSAGE( takes( loopback, address( "::ffff:0.0.0.0" ) ), loopback );
   }
   for( const char* local : { "10.0.0.5", "172.16.0.5", "192.168.1.5", "169.254.0.5", "fd00::5", "fe80::5", "::ffff:192.168.1.5" } )
   {
@@ -737,7 +743,10 @@ BOOST_AUTO_TEST_CASE( exchanged_addresses )
     BOOST_CHECK_MESSAGE( takes( local, private_peer ), local );
     BOOST_CHECK_MESSAGE( takes( local, private_ipv6_peer ), local );
     BOOST_CHECK_MESSAGE( !takes( local, loopback_peer ), local );
+    BOOST_CHECK_MESSAGE( !takes( local, unspecified_peer ), local );
   }
+  // only the unspecified address itself is this machine, not the rest of 0.0.0.0/8
+  BOOST_CHECK( !takes( "127.0.0.1", address( "0.1.2.3" ) ) );
   // a peer at an IPv4-mapped address is the IPv4 peer
   BOOST_CHECK( takes( "127.0.0.2", address( "::ffff:127.0.0.1" ) ) );
   BOOST_CHECK( takes( "10.0.0.5", address( "::ffff:10.1.2.3" ) ) );

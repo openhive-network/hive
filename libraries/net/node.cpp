@@ -11876,8 +11876,10 @@ namespace graphene { namespace net {
           return false;
       }
     }
+    // a peer dialed at the unspecified address is on this machine, as one dialed at loopback is
+    const bool from_unspecified = from == (from.is_ipv4() ? fc::ip::address(uint32_t(0)) : fc::ip::address(fc::ip::ipv6_address()));
     if (exchanged.is_loopback_address())
-      return from.is_loopback_address();
+      return from.is_loopback_address() || from_unspecified;
     if (exchanged.is_private_address())
       return from.is_private_address();
     return true;
