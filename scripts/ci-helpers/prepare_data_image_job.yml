@@ -270,6 +270,7 @@ include:
   extends: .docker_image_builder_job
   tags:
     - fastest
+    - $RUNNER_TRUST
 
   variables:
     SUBMODULE_DIR: "$CI_PROJECT_DIR"

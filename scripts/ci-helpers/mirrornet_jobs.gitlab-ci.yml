@@ -18,6 +18,7 @@ include:
   resource_group: mirrornet-job
   tags:
     - mirrornet-runner
+    - $RUNNER_TRUST
 
 .mirrornet-job:
   extends: .mirrornet-job_base
