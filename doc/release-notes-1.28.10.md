@@ -185,9 +185,8 @@ attacker must also bring that node the honest blocks of the longer branch itself
 goes back to its last irreversible block and syncs the longer branch, as long as it reaches at least one peer on
 that branch. Watch for a node whose last irreversible block stops moving while the network's moves on.
 
-Also without such blocks, a block producer on the shorter side can stay on its own branch after a split heals, as in
-earlier releases. After a split, a producer whose last irreversible block stops moving while the network's moves on
-should restart its node; it then syncs the longer branch.
+If, after a split heals, a block producer's last irreversible block stops moving while the network's moves on,
+restart its node; it then syncs the longer branch.
 
 ## node_config.json keeps only what the operator set
 
