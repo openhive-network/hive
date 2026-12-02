@@ -1743,9 +1743,10 @@ namespace graphene { namespace net {
    * port 0, an unspecified, multicast, 0.0.0.0/8, 100.64.0.0/10 or 240.0.0.0/4 address, an IPv4-compatible one
    * (::a.b.c.d), nor a NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32) or ISATAP address
    * whose embedded IPv4 address is loopback, private or one of those.  A loopback address only from a peer at a
-   * loopback or the unspecified address (0.0.0.0 or ::, which dialing reaches this machine at), a private or link-local one only from a peer at a private or link-local address: such an
-   * address names a machine on the relaying peer's own network, and from a peer elsewhere it would only have us dial
-   * into ours.  Any other address is taken.
+   * loopback or the unspecified address (0.0.0.0 or ::, which dialing reaches this machine at), a private or
+   * link-local one only from a peer at a private or link-local address: such an address names a machine on the
+   * relaying peer's own network, and from a peer elsewhere it would only have us dial into ours.  Any other address
+   * is taken.
    */
   bool accepts_exchanged_address(const fc::ip::endpoint& endpoint, const fc::ip::address& relayed_from);
 
