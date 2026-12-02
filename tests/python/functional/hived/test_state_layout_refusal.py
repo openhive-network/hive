@@ -20,7 +20,8 @@ STARTUP_REFUSED_EXIT_CODE: Final[int] = 78
 
 # The record of the account index's layout, a named object in shared_memory.bin. Boost.Interprocess stores a named
 # object's value, then the length of its name (uint16), then the name with its terminating zero. The value is
-# {uint64 size, uint64 type name hash}. All numbers are little-endian on x86-64.
+# {uint64 size, uint64 type name hash}, the size summing those of the index and its id table. All numbers are
+# little-endian on x86-64.
 LAYOUT_RECORD_NAME: Final[bytes] = b"hive::chain::account_object::layout"
 LAYOUT_RECORD_SIZE: Final[int] = 16
 NAME_LENGTH_SIZE: Final[int] = 2
@@ -186,12 +187,15 @@ def test_hived_refuses_state_with_another_layout_with_exit_code_78() -> None:
     recorded_size = enlarge_recorded_account_index_size(state_file)
     state_before = file_hash(state_file)
 
+    # the account index is recorded together with its id table, so the size is labelled as a sum
+    recorded_layout = f"{{sum of the sizes of the container and its members: {recorded_size},"
+
     # refused on every start, without touching the state, until it is rebuilt
     for _ in range(2):
         exit_code, output = run_hived(data_dir)
         assert exit_code == STARTUP_REFUSED_EXIT_CODE, excerpt(output)
         for expected in (
-            f"The layout of hive::chain::account_object in `shared_memory_file` {{size: {recorded_size},",
+            f"The layout of hive::chain::account_object in `shared_memory_file` {recorded_layout}",
             "differs from the one of the running build",
             "Start hived with --load-snapshot=<snapshot> to replace it with a snapshot",
             "or with --force-replay to rebuild it from the block log.",
