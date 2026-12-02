@@ -233,7 +233,7 @@
  * failed), but at most once per GRAPHENE_NET_CONNECT_LOOP_MINIMUM_INTERVAL_MS: a peer that accepts the
  * handshake and drops us is due again at once and triggers the loop each time, so the interval bounds how
  * often such a peer is redialed (one whose address pair is still held by our previous connection waits
- * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC).
+ * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC, then GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC).
  * Without a trigger it runs again GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC after an iteration, for
  * state changes that do not trigger it (a peer's retry delay expiring).
  * Basis: reasoned.
@@ -401,11 +401,21 @@
 #define GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT             25
 /**
  * How long the connect loop leaves a peer alone after dialing it failed because our previous connection to it still
- * holds the local and remote address/port pair: the time a closed TCP connection lingers in TIME_WAIT on Linux.  The
- * peer's record counts no failure for it.
+ * holds the local and remote address/port pair, once GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES dials after
+ * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC found it still in use: the time a closed TCP connection lingers in
+ * TIME_WAIT on Linux.  The peer's record counts no failure for it.
  * Basis: reasoned.
  */
 #define GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC         60
+/**
+ * How long the connect loop leaves such a peer alone after each of the first
+ * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES dials in a row that found the address pair in use.  The pair is
+ * often held only while our own connection to the peer is still being torn down (the peer is redialed as soon as it
+ * closes), and on loopback Linux's default tcp_tw_reuse lets a new outgoing connection take a TIME_WAIT pair after 1 s.
+ * Basis: reasoned.
+ */
+#define GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC   2
+#define GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES     3
 /**
  * How often, at most, a node refusing hellos for the per-host limit warns that most of its inbound connections come
  * from the refused peer's host, which is what a proxy rewriting source addresses looks like.

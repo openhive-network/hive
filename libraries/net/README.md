@@ -631,8 +631,11 @@ altogether (20 dialed plus the peers dialing in), and a dual-stack peer refused 
 The reserved address family share (`reserved_address_family_percent`) counts the connections the node dialed only;
 past it, candidates of either family are dialed in the peer database's order, with no preference for one. A dial that
 fails because our previous connection to the peer still holds the address pair (`Cannot assign requested address`)
-counts as no failure, and the peer is left alone for `LOCAL_ENDPOINT_IN_USE_RETRY_SEC` (60 s) instead of redialed
-every pass.
+counts as no failure. The pair is often held only while our own connection to the peer is still closing, so the peer
+is redialed after `LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC` (2 s), up to `LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES` (3) times in
+a row; once those find the pair still in use, it is left alone for `LOCAL_ENDPOINT_IN_USE_RETRY_SEC` (60 s) at a time
+instead of redialed every pass. A dial to it that connects or fails otherwise, or 60 s without such a failure after its
+hold ended, starts the short retries over.
 
 Setting `maximum_connections_per_host` (option or `p2p-parameters`) without `relax_per_host_limit` makes the cap
 hard, as before the switch existed; set both to get a relaxed cap of another size.
@@ -771,7 +774,9 @@ without the `GRAPHENE_NET_` prefix inside expressions. The unvalidated values ar
 | `GRAPHENE_NET_DEFAULT_RESERVED_ADDRESS_FAMILY_PERCENT` | `25` | % of desired | default reserved_address_family_percent | unvalidated |
 | `GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP` | `2` | connections | dialed connections per network group while other groups have candidates | reasoned |
 | `GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT` | `25` | % of maximum | accepted inbound connections one network group may hold for an inbound hello, more when too few groups exist | reasoned: 50 of the default 200 |
-| `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC` | `60` | s | wait before redialing a peer whose address pair is still in use | reasoned: Linux TIME_WAIT |
+| `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC` | `60` | s | wait before redialing a peer whose address pair is still in use after the short retries | reasoned: Linux TIME_WAIT |
+| `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC` | `2` | s | wait before redialing a peer whose address pair was in use, for the first failures in a row | reasoned: our closing connection frees the pair within moments; loopback tcp_tw_reuse after 1 s |
+| `GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES` | `3` | dials | failures in a row with the short wait before the long one applies | reasoned |
 | `GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC` | `600` | s | log rate | n/a |
 | `GRAPHENE_NET_HOST_LIMIT_RELAXED_LOG_INTERVAL_SEC` | `600` | s | log rate | n/a |

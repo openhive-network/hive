@@ -25,6 +25,7 @@ using graphene::net::handshaking_inbound_connection;
 using graphene::net::host_limited_connection;
 using graphene::net::inbound_connections_share_host;
 using graphene::net::is_in_any_subnet;
+using graphene::net::local_endpoint_in_use_holds;
 using graphene::net::select_connection_candidates;
 using graphene::net::select_connection_over_host_limit;
 using graphene::net::select_handshaking_connection_to_close;
@@ -919,6 +920,64 @@ BOOST_AUTO_TEST_CASE( handshaking_connection_to_close )
                                                        { address( "2001:db8:3::1" ), at( 4 ) } } );
   BOOST_REQUIRE( selected );
   BOOST_CHECK_EQUAL( *selected, 2u );
+}
+
+
+BOOST_AUTO_TEST_CASE( address_pair_in_use_retried_soon_then_held )
+{
+  const fc::ip::endpoint peer = endpoint( "127.0.0.1", 2001 );
+  const fc::ip::endpoint other = endpoint( "127.0.0.1", 2002 );
+  const fc::microseconds short_hold = fc::seconds( GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC );
+  const fc::microseconds long_hold = fc::seconds( GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC );
+  BOOST_REQUIRE( short_hold < long_hold );
+  local_endpoint_in_use_holds holds;
+  fc::time_point now = fc::time_point( fc::seconds( 1000000 ) );
+  BOOST_CHECK( !holds.is_held( peer, now ) );
+  BOOST_CHECK( holds.next_release( now ) == fc::time_point::maximum() );
+
+  // the first failures in a row hold the peer only briefly: it is a candidate again once the short hold ends
+  for( uint32_t failure = 1; failure <= GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES; ++failure )
+  {
+    BOOST_CHECK( holds.record( peer, now ) == short_hold );
+    BOOST_CHECK( holds.is_held( peer, now ) );
+    BOOST_CHECK( holds.is_held( peer, now + short_hold - fc::milliseconds( 1 ) ) );
+    BOOST_CHECK( !holds.is_held( other, now ) );
+    BOOST_CHECK( holds.next_release( now ) == now + short_hold );
+    now += short_hold;
+    holds.expire( now );
+    BOOST_CHECK( !holds.is_held( peer, now ) );
+    BOOST_CHECK( holds.next_release( now ) == fc::time_point::maximum() );
+  }
+
+  // once the short retries found the pair still in use, the peer is held for the long interval, every time
+  for( int failure = 0; failure < 2; ++failure )
+  {
+    BOOST_CHECK( holds.record( peer, now ) == long_hold );
+    holds.expire( now + short_hold );
+    BOOST_CHECK( holds.is_held( peer, now + short_hold ) );
+    BOOST_CHECK( holds.is_held( peer, now + long_hold - fc::milliseconds( 1 ) ) );
+    BOOST_CHECK( holds.next_release( now ) == now + long_hold );
+    now += long_hold;
+    BOOST_CHECK( !holds.is_held( peer, now ) );
+  }
+
+  // a dial that connected (or failed otherwise) starts the count over
+  holds.forget( peer );
+  BOOST_CHECK( holds.record( peer, now ) == short_hold );
+
+  // as does a long quiet spell after the last hold ended
+  for( uint32_t failure = 1; failure < GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES; ++failure )
+    BOOST_CHECK( holds.record( peer, now ) == short_hold );
+  BOOST_CHECK( holds.record( peer, now ) == long_hold );
+  holds.expire( now + long_hold + long_hold - fc::milliseconds( 1 ) );
+  BOOST_CHECK( holds.record( peer, now ) == long_hold );
+  now += long_hold + long_hold;
+  holds.expire( now );
+  BOOST_CHECK( holds.record( peer, now ) == short_hold );
+
+  // the earliest running hold is the next release
+  BOOST_CHECK( holds.record( other, now - fc::seconds( 1 ) ) == short_hold );
+  BOOST_CHECK( holds.next_release( now ) == now - fc::seconds( 1 ) + short_hold );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

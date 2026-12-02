@@ -53,6 +53,7 @@
 #include <functional>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1603,6 +1604,36 @@ namespace graphene { namespace net {
    * TIME_WAIT).  That is a condition of this host, not a failure of the remote peer.
    */
   bool is_local_endpoint_in_use_error(const fc::exception& connect_error);
+
+  /**
+   * The peers the connect loop leaves alone because dialing them failed with the address pair in use
+   * (is_local_endpoint_in_use_error()).  Each of the first GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES such
+   * failures in a row holds the peer for GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC, every later one for
+   * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC.  The count starts over once the peer is forgotten: a dial to it
+   * connected or failed otherwise, or GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC passed after its hold ended without
+   * another such failure.  All calls in time order, from one thread.
+   */
+  class local_endpoint_in_use_holds
+  {
+  public:
+    /// Records a dial to @p endpoint that failed at @p now with the address pair in use; returns how long it is held
+    fc::microseconds record(const fc::ip::endpoint& endpoint, fc::time_point now);
+    void forget(const fc::ip::endpoint& endpoint);
+    /// Whether the connect loop must leave @p endpoint alone at @p now
+    bool is_held(const fc::ip::endpoint& endpoint, fc::time_point now) const;
+    /// The earliest end of a hold still running at @p now, fc::time_point::maximum() for none
+    fc::time_point next_release(fc::time_point now) const;
+    /// Forgets the peers whose hold ended GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC or more before @p now
+    void expire(fc::time_point now);
+
+  private:
+    struct hold
+    {
+      fc::time_point until;
+      uint32_t failures = 0;
+    };
+    std::map<fc::ip::endpoint, hold> _holds;
+  };
 
   /**
    * The host a connection to @p address counts against for the per-host connection limit: an IPv4

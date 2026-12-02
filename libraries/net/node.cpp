@@ -490,9 +490,8 @@ namespace graphene { namespace net {
       /// the connection dial_new_host_for_connection_over_host_limit() started: only it, once active, closes a
       /// connection over the per-host limit
       std::weak_ptr<peer_connection> _host_limit_give_way_dial;
-      /// peers whose dial failed because our previous connection to them still holds the address pair, and until when
-      /// the connect loop leaves them alone (GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC)
-      std::map<fc::ip::endpoint, fc::time_point> _local_endpoint_in_use_until;
+      /// peers whose dial failed because our previous connection to them still holds the address pair
+      local_endpoint_in_use_holds _local_endpoint_in_use_holds;
 
       peer_database             _potential_peer_db;
       coalescing_loop_trigger   _connect_loop_trigger;
@@ -1698,8 +1697,11 @@ namespace graphene { namespace net {
         }
         // either we have connected to enough nodes, or we don't have any good candidates to connect to
         // right now: wait for something to change, or for retry delays to expire
+        // (a peer held for its address pair is due again when its hold ends, which may come sooner)
+        const fc::time_point now = fc::time_point::now();
         _connect_loop_trigger.wait(fc::milliseconds(GRAPHENE_NET_CONNECT_LOOP_MINIMUM_INTERVAL_MS),
-                                   fc::time_point::now() + fc::seconds(GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC));
+                                   std::min(now + fc::seconds(GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC),
+                                            _local_endpoint_in_use_holds.next_release(now)));
       }// while(!canceled)
     }
 
@@ -1709,8 +1711,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       std::vector<connection_candidate> candidates;
       const fc::time_point now = fc::time_point::now();
-      for (auto iter = _local_endpoint_in_use_until.begin(); iter != _local_endpoint_in_use_until.end();)
-        iter = iter->second <= now ? _local_endpoint_in_use_until.erase(iter) : std::next(iter);
+      _local_endpoint_in_use_holds.expire(now);
       for (peer_database::iterator iter = _potential_peer_db.begin(); iter != _potential_peer_db.end(); ++iter)
       {
         dlog("potential peer to connect to: ${iter}",("iter",*iter));
@@ -1731,7 +1732,7 @@ namespace graphene { namespace net {
 
         if (!is_connection_to_endpoint_in_progress(iter->endpoint) &&
             is_due_for_connection_attempt(*iter, delay_until_retry, now) &&
-            _local_endpoint_in_use_until.count(iter->endpoint) == 0 &&
+            !_local_endpoint_in_use_holds.is_held(iter->endpoint, now) &&
             !replaced_peer_backoff_end(node_id_t(), iter->endpoint) &&
             !is_endpoint_of_connected_node(iter->endpoint))
           candidates.push_back(connection_candidate{iter->endpoint,
@@ -9173,15 +9174,17 @@ namespace graphene { namespace net {
           local_endpoint && is_local_endpoint_in_use_error(*connect_failed_exception))
       {
         // our previous connection to this endpoint still holds the address/port pair in the kernel
-        // (e.g. TIME_WAIT after we closed it); the peer did nothing wrong, so its record keeps its
-        // failure history, and the connect loop leaves it alone until that pair is free again rather than
-        // redialing it every pass
+        // (still closing, or TIME_WAIT after we closed it); the peer did nothing wrong, so its record keeps its
+        // failure history, and the connect loop leaves it alone rather than redialing it every pass: briefly at
+        // first, as the pair is often held only while our connection is torn down, and as long as a TIME_WAIT
+        // lasts once the short retries found it still in use
+        const fc::microseconds hold = _local_endpoint_in_use_holds.record(remote_endpoint, fc::time_point::now());
         ilog("could not connect to ${peer} from ${local}: our previous connection to it still holds that address pair, will retry in ${secs}s",
-             ("peer", remote_endpoint)("local", *local_endpoint)("secs", GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC));
-        _local_endpoint_in_use_until[remote_endpoint] = fc::time_point::now() + fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC);
+             ("peer", remote_endpoint)("local", *local_endpoint)("secs", hold.to_seconds()));
       }
       else if (connect_failed_exception && !new_peer->performing_firewall_check())
       {
+        _local_endpoint_in_use_holds.forget(remote_endpoint);
         // connection failed.  record that in our database
         potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
         updated_peer_record.last_connection_disposition = last_connection_failed;
@@ -9243,6 +9246,7 @@ namespace graphene { namespace net {
       else
       {
         // connection was successful and we want to stay connected
+        _local_endpoint_in_use_holds.forget(remote_endpoint);
         fc::ip::endpoint local_endpoint = *new_peer->get_local_endpoint();
         new_peer->inbound_address = local_endpoint.get_address();
         new_peer->inbound_port = _node_configuration.accept_incoming_connections ? _actual_listening_endpoint.port() : 0;
@@ -11788,6 +11792,43 @@ namespace graphene { namespace net {
         return true;
     }
     return false;
+  }
+
+  fc::microseconds local_endpoint_in_use_holds::record(const fc::ip::endpoint& endpoint, fc::time_point now)
+  {
+    hold& entry = _holds[endpoint];
+    ++entry.failures;
+    const fc::microseconds delay = entry.failures <= GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES ?
+                                     fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC) :
+                                     fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC);
+    entry.until = now + delay;
+    return delay;
+  }
+
+  void local_endpoint_in_use_holds::forget(const fc::ip::endpoint& endpoint)
+  {
+    _holds.erase(endpoint);
+  }
+
+  bool local_endpoint_in_use_holds::is_held(const fc::ip::endpoint& endpoint, fc::time_point now) const
+  {
+    const auto iter = _holds.find(endpoint);
+    return iter != _holds.end() && iter->second.until > now;
+  }
+
+  fc::time_point local_endpoint_in_use_holds::next_release(fc::time_point now) const
+  {
+    fc::time_point earliest = fc::time_point::maximum();
+    for (const auto& entry : _holds)
+      if (entry.second.until > now)
+        earliest = std::min(earliest, entry.second.until);
+    return earliest;
+  }
+
+  void local_endpoint_in_use_holds::expire(fc::time_point now)
+  {
+    for (auto iter = _holds.begin(); iter != _holds.end();)
+      iter = iter->second.until + fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC) <= now ? _holds.erase(iter) : std::next(iter);
   }
 
   // connection_host_of() with an IPv6 prefix of @p ipv6_prefix_bytes
