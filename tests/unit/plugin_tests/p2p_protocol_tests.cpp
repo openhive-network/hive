@@ -1139,6 +1139,38 @@ BOOST_AUTO_TEST_CASE( different_chain_test )
   } );
 }
 
+/// A dialed peer whose hello is refused as different_chain has its record counted as rejected, one failed attempt and
+/// one failed dial, the close counting nothing more; refusing an inbound connection's hello changes no record
+BOOST_AUTO_TEST_CASE( different_chain_refusal_counts_a_rejected_dial_test )
+{
+  start_node();
+  run( [&]()
+  {
+    const chain_id_type another_chain( fc::sha256::hash( std::string( "another chain" ) ) );
+
+    const std::string records_before = fc::json::to_string( p2p().get_potential_peers() );
+    auto inbound = make_peer( "inbound peer on another chain" );
+    inbound->hello().chain_id = another_chain;
+    inbound->connect( node_endpoint() );
+    require_rejected( *inbound, rejection_reason_code::different_chain );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+    BOOST_CHECK_EQUAL( fc::json::to_string( p2p().get_potential_peers() ), records_before );
+
+    auto dialed = make_peer( "dialed peer on another chain" );
+    dialed->hello().chain_id = another_chain;
+    const fc::ip::endpoint endpoint = dialed->listen();
+    p2p().add_node( endpoint );
+    BOOST_REQUIRE_MESSAGE( wait_until( [&]() { return dialed->connected(); }, fc::seconds( 30 ) ), "the node did not dial the peer" );
+    BOOST_REQUIRE( dialed->wait_closed( reply_timeout ) );
+    BOOST_REQUIRE( wait_until( [&]() { return number_of_connections() == 0; }, reply_timeout ) );
+    const fc::optional< potential_peer_record > record = record_of( p2p(), endpoint );
+    BOOST_REQUIRE( record );
+    BOOST_CHECK( record->last_connection_disposition == last_connection_rejected );
+    BOOST_CHECK_EQUAL( record->number_of_failed_connection_attempts, 1u );
+    BOOST_CHECK_EQUAL( record->number_of_failed_dials_since_verified, 1u );
+  } );
+}
+
 /// A7: the node id a hello carries is not signed and names no node: a hello carrying the node's own node id with a key
 /// other than the node's is accepted. A hello carrying the node's key and a node id of its own comes from a node that
 /// shares the key and is refused (see node_sharing_the_key_refused_not_taken_for_self_test); only a dial that reaches

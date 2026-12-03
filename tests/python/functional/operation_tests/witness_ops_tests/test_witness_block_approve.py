@@ -22,7 +22,11 @@ def test_try_to_sign_witness_block_approve_operation_by_non_witness(
 
     with pytest.raises(ErrorInResponseError) as error:
         alice.witness_block_approve(block_id=INCORRECT_VALUE_OF_BLOCK_ID)
-    assert "Missing Witness Authority" in str(error.value), "Error message other than expected."
+    # a fast-confirm without one signature is refused for its shape before its authority is checked
+    assert any(
+        message in str(error.value)
+        for message in ("Missing Witness Authority", "A fast-confirm takes one operation, one signature")
+    ), "Error message other than expected."
     alice.assert_rc_current_mana_was_unchanged()
 
 
