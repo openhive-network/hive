@@ -4291,6 +4291,10 @@ namespace graphene { namespace net {
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::different_chain,
                                              "Your client is running a different chain id");
+            // a peer we dialed is on another chain: count it as rejected so its retry backoff grows.  Its own
+            // connection_rejected usually arrives after we started closing and is then never handled
+            if (originating_peer->direction == peer_connection_direction::outbound)
+              count_failed_connection_attempt(originating_peer, last_connection_rejected, std::numeric_limits<uint32_t>::max());
             // for this type of message, we're immediately disconnecting this peer, instead of trying to
             // allowing her to ask us for peers (any of our peers will be on the same chain as us, so there's no
             // benefit of sharing them)
