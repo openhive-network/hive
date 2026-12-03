@@ -24,10 +24,10 @@ using graphene::net::is_relay_sample;
 using graphene::net::is_transaction_fetching_gated;
 using graphene::net::item_id;
 using graphene::net::message_hash_type;
+using graphene::net::next_fetch_pass;
 using graphene::net::p2p_statistics;
 using graphene::net::pending_transaction_pool_size;
 using graphene::net::transaction_fetch_gate;
-using graphene::net::transaction_fetch_gate_threshold;
 using graphene::net::trx_message_type;
 
 namespace {
@@ -58,6 +58,7 @@ struct fetching_peer
 {
   fetch_candidate_queue candidates;
   size_t requested = 0;
+  uint64_t accepted = 0; ///< the rank of its turns, as the node ranks them by the deliveries the chain accepted
 };
 
 /// One pass of choosing transactions to request from @p peers (in connection order) as the node's fetch loop
@@ -85,7 +86,7 @@ std::vector<message_hash_type> fetch_pass( std::vector<fetching_peer>& peers, fe
   }
   std::vector<bool> done( listed.size(), false );
   std::vector<size_t> taken( listed.size(), 0 );
-  order.take_turns( listed.size(), [&]( size_t turn )
+  order.take_turns( listed.size(), [&]( size_t turn ) { return listed[ turn ]->accepted; }, [&]( size_t turn )
   {
     if( done[ turn ] )
       return false;
@@ -162,7 +163,7 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
 
   statistics.withholding.not_available_answers = 5;
   statistics.withholding.busy_answers = 6;
-  statistics.withholding.late_block_copies = 2;
+  statistics.block_fetching.late_block_copies = 2;
   statistics.withholding.strikes = 3;
   statistics.withholding.disconnects = 1;
 
@@ -175,6 +176,16 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   statistics.record_completion( fc::microseconds( 4999 ) );
   statistics.record_completion( fc::microseconds( 5000 ) );
 
+  statistics.record_not_relayed();
+  statistics.record_not_relayed();
+
+  // closed for 2 s, then from 20 s on, past the report
+  statistics.record_gate( true, start + fc::seconds( 1 ) );
+  statistics.record_gate( true, start + fc::seconds( 2 ) );
+  statistics.record_gate( false, start + fc::seconds( 3 ) );
+  statistics.record_gate( false, start + fc::seconds( 10 ) );
+  statistics.record_gate( true, start + fc::seconds( 20 ) );
+
   statistics.record_write( 3, 300 );
   statistics.record_write( 1, 100 );
 
@@ -183,7 +194,7 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   statistics.record_transaction_request( 4, 10 );        // fewer were advertised than the byte cap allows
   statistics.record_transaction_request( limit, limit ); // the per-peer limit bound it, not the byte cap
 
-  const fc::variant_object report = statistics.take_report( start + fc::seconds( 30 ), 5, 7, { 40000, 90000 }, {} );
+  const fc::variant_object report = statistics.take_report( start + fc::seconds( 30 ), 5, 7, { 40000, 30000 }, {} );
 
   BOOST_CHECK_EQUAL( report_uint( report, "fetch", "wakes" ), 4u );
   BOOST_CHECK_EQUAL( report_uint( report, "fetch", "candidates_examined" ), 10u );
@@ -196,6 +207,7 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   BOOST_CHECK( report["transaction_fetch_gate"].get_object()["gated"].as_bool() );
   BOOST_CHECK_EQUAL( report_uint( report, "transaction_fetch_gate", "gated_wakes" ), 3u );
   BOOST_CHECK_EQUAL( report_uint( report, "transaction_fetch_gate", "bounded_wakes" ), 4u );
+  BOOST_CHECK_EQUAL( report_uint( report, "transaction_fetch_gate", "gated_us" ), uint64_t( fc::seconds( 12 ).count() ) );
 
   BOOST_CHECK_EQUAL( report_uint( report, "handoff", "submissions" ), 3u );
   BOOST_CHECK_EQUAL( report_uint( report, "handoff", "completions" ), 4u );
@@ -204,6 +216,7 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   BOOST_CHECK_CLOSE( report_double( report, "handoff", "mean_in_flight" ), 3.0, 0.001 );
   BOOST_CHECK_EQUAL( report_uint( report, "handoff", "limit_waits" ), 1u );
   BOOST_CHECK_EQUAL( report_uint( report, "handoff", "limit_wait_us" ), 300u );
+  BOOST_CHECK_EQUAL( report_uint( report, "handoff", "not_relayed" ), 2u );
   const fc::variant_object& latency = report["handoff"].get_object()["completion_latency"].get_object();
   BOOST_CHECK_EQUAL( latency["lt100us"].as_uint64(), 1u );
   BOOST_CHECK_EQUAL( latency["lt250us"].as_uint64(), 1u );
@@ -224,17 +237,20 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
 
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "not_available_answers" ), 5u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "busy_answers" ), 6u );
-  BOOST_CHECK_EQUAL( report_uint( report, "withholding", "late_block_copies" ), 2u );
+  BOOST_CHECK( !report["withholding"].get_object().contains( "late_block_copies" ) );
+  BOOST_CHECK_EQUAL( report_uint( report, "block_fetching", "late_block_copies" ), 2u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "strikes" ), 3u );
   BOOST_CHECK_EQUAL( report_uint( report, "withholding", "disconnects" ), 1u );
 
   // the next period starts empty, from the time of the last report
-  const fc::variant_object next = statistics.take_report( start + fc::seconds( 60 ), 0, 0, { 20000, 90000 }, {} );
+  const fc::variant_object next = statistics.take_report( start + fc::seconds( 60 ), 0, 0, { 20000, 30000 }, {} );
   BOOST_CHECK_EQUAL( next["seconds"].as_int64(), 30 );
   for( const char* key : { "wakes", "candidates_examined", "items_requested", "scheduling_us" } )
     BOOST_CHECK_EQUAL( report_uint( next, "fetch", key ), 0u );
-  for( const char* key : { "submissions", "completions", "max_in_flight", "limit_waits", "limit_wait_us" } )
+  for( const char* key : { "submissions", "completions", "max_in_flight", "limit_waits", "limit_wait_us", "not_relayed" } )
     BOOST_CHECK_EQUAL( report_uint( next, "handoff", key ), 0u );
+  // the gate stayed closed through the whole next period
+  BOOST_CHECK_EQUAL( report_uint( next, "transaction_fetch_gate", "gated_us" ), uint64_t( fc::seconds( 30 ).count() ) );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_fetch_gate", "gated_wakes" ), 0u );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_fetch_gate", "bounded_wakes" ), 0u );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_fetch_gate", "pending_bytes" ), 20000u );
@@ -246,8 +262,9 @@ BOOST_AUTO_TEST_CASE( report_covers_one_period_and_resets_the_counters )
   BOOST_CHECK_EQUAL( report_double( next, "send", "messages_per_write" ), 0.0 );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_requests", "requests" ), 0u );
   BOOST_CHECK_EQUAL( report_uint( next, "transaction_requests", "byte_cap_bound" ), 0u );
-  for( const char* key : { "not_available_answers", "busy_answers", "late_block_copies", "strikes", "disconnects" } )
+  for( const char* key : { "not_available_answers", "busy_answers", "strikes", "disconnects" } )
     BOOST_CHECK_EQUAL( report_uint( next, "withholding", key ), 0u );
+  BOOST_CHECK_EQUAL( report_uint( next, "block_fetching", "late_block_copies" ), 0u );
 }
 
 /// The report gives how the period's transaction requests were spread over the active peers, counting those
@@ -256,7 +273,7 @@ BOOST_AUTO_TEST_CASE( report_gives_the_spread_of_transaction_requests_over_peers
 {
   p2p_statistics statistics;
   const fc::time_point start = fc::time_point::now();
-  const pending_transaction_pool_size pool{ 0, 90000 };
+  const pending_transaction_pool_size pool{ 0, 30000 };
 
   const fc::variant_object odd = statistics.take_report( start + fc::seconds( 30 ), 0, 0, pool, { 40, 0, 7, 300, 12 } );
   const fc::variant_object& spread = odd["transaction_requests"].get_object()["per_peer"].get_object();
@@ -279,28 +296,17 @@ BOOST_AUTO_TEST_CASE( report_gives_the_spread_of_transaction_requests_over_peers
     BOOST_CHECK_EQUAL( none["transaction_requests"].get_object()["per_peer"].get_object()[key].as_uint64(), 0u );
 }
 
-/// The node gates transaction fetching once its pending pool holds more than a third of max-mempool-size, however
-/// small that is, and never with max-mempool-size 0
-BOOST_AUTO_TEST_CASE( transaction_fetching_is_gated_above_a_third_of_the_mempool_limit )
+/// The node gates transaction fetching once its pending pool holds more than the gate threshold, however small that
+/// is, and never with a threshold of 0
+BOOST_AUTO_TEST_CASE( transaction_fetching_is_gated_above_its_threshold )
 {
-  const uint64_t max_mempool_size = 100 * 1024 * 1024;
-  const uint64_t threshold = transaction_fetch_gate_threshold( max_mempool_size );
-  BOOST_CHECK_EQUAL( threshold, max_mempool_size / 3 );
-
-  BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ 0, max_mempool_size } ) );
-  BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ threshold, max_mempool_size } ) );
-  BOOST_CHECK( is_transaction_fetching_gated( pending_transaction_pool_size{ threshold + 1, max_mempool_size } ) );
-  BOOST_CHECK( is_transaction_fetching_gated( pending_transaction_pool_size{ max_mempool_size, max_mempool_size } ) );
-
-  BOOST_CHECK_EQUAL( transaction_fetch_gate_threshold( 0 ), 0u );
+  const uint64_t threshold = 30000;
+  BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ 0, threshold } ) );
+  BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ threshold, threshold } ) );
+  BOOST_CHECK( is_transaction_fetching_gated( pending_transaction_pool_size{ threshold + 1, threshold } ) );
   BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ 1024 * 1024, 0 } ) );
-
-  for( const uint64_t tiny : { uint64_t( 1 ), uint64_t( 2 ) } )
-  {
-    BOOST_CHECK_EQUAL( transaction_fetch_gate_threshold( tiny ), 1u );
-    BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ 1, tiny } ) );
-    BOOST_CHECK( is_transaction_fetching_gated( pending_transaction_pool_size{ 2, tiny } ) );
-  }
+  BOOST_CHECK( !is_transaction_fetching_gated( pending_transaction_pool_size{ 1, 1 } ) );
+  BOOST_CHECK( is_transaction_fetching_gated( pending_transaction_pool_size{ 2, 1 } ) );
 }
 
 /// The closed gate lets a pass request only its minimum of transactions in all, and counts as holding transactions
@@ -308,9 +314,9 @@ BOOST_AUTO_TEST_CASE( transaction_fetching_is_gated_above_a_third_of_the_mempool
 /// open gate passes every window through and holds nothing back
 BOOST_AUTO_TEST_CASE( the_gate_holds_back_only_transactions_that_would_have_been_requested )
 {
-  const uint64_t max_mempool_size = 90000;
-  const pending_transaction_pool_size over{ 40000, max_mempool_size };
-  const pending_transaction_pool_size under{ 20000, max_mempool_size };
+  const uint64_t threshold = 30000;
+  const pending_transaction_pool_size over{ 40000, threshold };
+  const pending_transaction_pool_size under{ 20000, threshold };
 
   transaction_fetch_gate closed( over, 0, 1 );
   BOOST_CHECK( closed.closed() );
@@ -358,8 +364,7 @@ BOOST_AUTO_TEST_CASE( the_gate_holds_back_only_transactions_that_would_have_been
 /// going past it by at most one transaction; the transactions it then withholds count as bounded, not gated
 BOOST_AUTO_TEST_CASE( a_pass_requests_no_more_than_the_headroom_below_the_threshold )
 {
-  const uint64_t max_mempool_size = 90000; // threshold 30000
-  const pending_transaction_pool_size under{ 20000, max_mempool_size };
+  const pending_transaction_pool_size under{ 20000, 30000 };
 
   transaction_fetch_gate gate( under, 6000, 0 ); // headroom 4000; a pass whose minimum isn't due
   BOOST_CHECK( !gate.closed() );
@@ -399,7 +404,7 @@ BOOST_AUTO_TEST_CASE( a_pass_requests_no_more_than_the_headroom_below_the_thresh
   BOOST_CHECK( !taken.held_back() );
   BOOST_CHECK( taken.requested_minimum() );
 
-  // with max-mempool-size 0 there is no gate and no bound
+  // with a threshold of 0 there is no gate and no bound
   transaction_fetch_gate disabled( pending_transaction_pool_size{ 1024 * 1024, 0 }, 1024 * 1024 );
   BOOST_CHECK_EQUAL( disabled.transactions_to_request( 400, candidates ), 400u );
   disabled.record_request( 1024 * 1024 );
@@ -412,7 +417,7 @@ BOOST_AUTO_TEST_CASE( a_pass_requests_no_more_than_the_headroom_below_the_thresh
 /// connection order; a peer without candidates is passed over
 BOOST_AUTO_TEST_CASE( a_tight_headroom_rotates_over_the_peers_from_pass_to_pass )
 {
-  const pending_transaction_pool_size under{ 20000, 90000 }; // threshold 30000
+  const pending_transaction_pool_size under{ 20000, 30000 };
   std::vector<fetching_peer> peers( 5 );
   std::set<message_hash_type> wanted;
   uint32_t next_transaction = 0;
@@ -450,7 +455,7 @@ BOOST_AUTO_TEST_CASE( a_tight_headroom_rotates_over_the_peers_from_pass_to_pass 
 /// nothing, so the pass is not counted as bounded; one with a candidate still to fetch is
 BOOST_AUTO_TEST_CASE( only_transactions_still_to_fetch_count_as_bounded )
 {
-  const pending_transaction_pool_size under{ 20000, 90000 }; // threshold 30000
+  const pending_transaction_pool_size under{ 20000, 30000 };
   const item_id shared = transaction( 1 );
   const item_id own = transaction( 2 );
 
@@ -494,7 +499,7 @@ BOOST_AUTO_TEST_CASE( only_transactions_still_to_fetch_count_as_bounded )
 /// advertised by one peer among flooding ones is requested within as many passes as there are peers
 BOOST_AUTO_TEST_CASE( a_closed_gate_requests_its_minimum_per_pass_from_the_peers_in_turn )
 {
-  const pending_transaction_pool_size over{ 40000, 90000 }; // threshold 30000
+  const pending_transaction_pool_size over{ 40000, 30000 };
   std::vector<fetching_peer> peers( 4 );
   std::set<message_hash_type> wanted;
   uint32_t next_transaction = 0;
@@ -530,15 +535,48 @@ BOOST_AUTO_TEST_CASE( a_closed_gate_requests_its_minimum_per_pass_from_the_peers
   BOOST_CHECK( !wanted.count( fast_confirm ) );
 }
 
+/// The turns of each round go to the peers by rank first (the node ranks them by how many of their deliveries the
+/// chain accepted), then in rotation: a minimum smaller than the listed peers goes to the ranked ones before any other
+BOOST_AUTO_TEST_CASE( turns_go_by_rank_before_rotation )
+{
+  const pending_transaction_pool_size over{ 40000, 30000 };
+  std::vector<fetching_peer> peers( 5 );
+  peers[ 3 ].accepted = 5;
+  peers[ 1 ].accepted = 1;
+  std::set<message_hash_type> wanted;
+  uint32_t next_transaction = 0;
+  for( fetching_peer& peer : peers )
+    for( int j = 0; j < 5; ++j )
+    {
+      const item_id item = transaction( next_transaction++ );
+      peer.candidates.push( item, queued_at, fc::time_point() );
+      wanted.insert( item.item_hash );
+    }
+
+  fetch_turn_order order;
+  std::vector<std::vector<size_t>> requested_after_pass;
+  for( int pass = 0; pass < 3; ++pass )
+  {
+    transaction_fetch_gate gate( over, 0, 3 );
+    fetch_pass( peers, order, gate, wanted, 200 );
+    std::vector<size_t> requested;
+    for( const fetching_peer& peer : peers )
+      requested.push_back( peer.requested );
+    requested_after_pass.push_back( requested );
+  }
+  // peer 3, peer 1, then the unranked ones in rotation: peer 0, then (after peer 0, the last taker) peer 2, peer 4
+  const std::vector<std::vector<size_t>> expected{ { 1, 1, 0, 1, 0 }, { 1, 2, 1, 2, 0 }, { 1, 3, 1, 3, 1 } };
+  BOOST_CHECK( requested_after_pass == expected );
+}
+
 /// An empty pool doesn't stop fetching however many bytes are estimated to be on their way: with more estimated
 /// in flight than the threshold, as many busy peers at the initial transaction size estimate make it, each pass
 /// still requests its minimum, and only that
 BOOST_AUTO_TEST_CASE( an_empty_pool_keeps_fetching_whatever_is_estimated_on_its_way )
 {
-  const uint64_t max_mempool_size = 10 * 1024 * 1024;
-  const pending_transaction_pool_size empty{ 0, max_mempool_size };
+  const pending_transaction_pool_size empty{ 0, 3 * 1024 * 1024 };
   const uint64_t estimated_on_their_way = 8 * uint64_t( GRAPHENE_NET_MAX_TRANSACTION_BYTES_IN_FLIGHT_PER_PEER );
-  BOOST_REQUIRE_GT( estimated_on_their_way, transaction_fetch_gate_threshold( max_mempool_size ) );
+  BOOST_REQUIRE_GT( estimated_on_their_way, empty.gate_threshold_bytes );
 
   const uint32_t minimum = GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH;
   std::vector<fetching_peer> peers( 3 );
@@ -580,7 +618,7 @@ BOOST_AUTO_TEST_CASE( an_empty_pool_keeps_fetching_whatever_is_estimated_on_its_
 /// flooded transactions is requested in the first pass, before the backlog is (an open gate takes the oldest first)
 BOOST_AUTO_TEST_CASE( the_minimum_takes_a_fast_confirm_behind_a_backlog_on_the_same_peer_first )
 {
-  const pending_transaction_pool_size over{ 40000, 90000 }; // threshold 30000
+  const pending_transaction_pool_size over{ 40000, 30000 };
   const size_t backlog = 10 * GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH;
   std::vector<fetching_peer> peers( 1 );
   std::set<message_hash_type> wanted;
@@ -607,7 +645,7 @@ BOOST_AUTO_TEST_CASE( the_minimum_takes_a_fast_confirm_behind_a_backlog_on_the_s
   BOOST_CHECK( not_due.held_back() );
 
   // an open gate takes the oldest first (with headroom enough for all of them)
-  const pending_transaction_pool_size under{ 0, 900000 };
+  const pending_transaction_pool_size under{ 0, 300000 };
   transaction_fetch_gate open( under, 0 );
   const std::vector<message_hash_type> rest = fetch_pass( peers, order, open, wanted, 200 );
   BOOST_REQUIRE_EQUAL( rest.size(), backlog + 1 - GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH );
@@ -622,8 +660,8 @@ BOOST_AUTO_TEST_CASE( the_minimum_is_given_once_per_interval )
   const fc::time_point start = fc::time_point::from_iso_string( "2026-11-20T00:00:00" );
   const fc::microseconds interval = fc::milliseconds( GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS );
   const size_t minimum = GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH;
-  const pending_transaction_pool_size over{ 40000, 90000 };
-  const pending_transaction_pool_size under{ 0, 90000 };
+  const pending_transaction_pool_size over{ 40000, 30000 };
+  const pending_transaction_pool_size under{ 0, 30000 };
   fetch_minimum_schedule schedule( interval );
 
   BOOST_CHECK_EQUAL( schedule.minimum_for_pass( start ), minimum );
@@ -641,13 +679,20 @@ BOOST_AUTO_TEST_CASE( the_minimum_is_given_once_per_interval )
     BOOST_CHECK( schedule.record_pass( gate, pass_start ) == start + interval );
   }
 
-  // due again; an open gate with headroom requests nothing of its minimum, so the next pass is still due
+  // due again; an open gate with headroom requests nothing of its minimum, so the next pass is still due, at once
   const fc::time_point due = start + interval;
   BOOST_CHECK_EQUAL( schedule.minimum_for_pass( due ), minimum );
   transaction_fetch_gate open( under, 0, schedule.minimum_for_pass( due ) );
   open.record_request( 200 );
-  BOOST_CHECK( schedule.record_pass( open, due ) == due + interval );
+  BOOST_CHECK( schedule.record_pass( open, due ) == due );
   BOOST_CHECK_EQUAL( schedule.minimum_for_pass( due + fc::milliseconds( 5 ) ), minimum );
+
+  // a closed gate that was due and found nothing to request leaves it due as well, so the loop waits no interval
+  const fc::time_point idle = due + fc::milliseconds( 5 );
+  transaction_fetch_gate nothing_to_fetch( over, 0, schedule.minimum_for_pass( idle ) );
+  BOOST_CHECK( schedule.record_pass( nothing_to_fetch, idle ) <= idle );
+  BOOST_CHECK( next_fetch_pass( nothing_to_fetch, idle, fc::milliseconds( 5 ), fc::time_point::maximum(),
+                                schedule.record_pass( nothing_to_fetch, idle ) ).minimum_interval == fc::milliseconds( 5 ) );
 }
 
 /// While the gate withholds transactions the expiry warning comes at most once per interval, with the sum since the
@@ -684,7 +729,7 @@ BOOST_AUTO_TEST_CASE( expiry_warnings_are_rate_limited_while_the_headroom_bounds
   const fc::time_point start = fc::time_point::from_iso_string( "2026-11-20T00:00:00" );
   const fc::microseconds interval = fc::seconds( 30 );
   fetch_expiry_warning_limiter limiter( interval );
-  const pending_transaction_pool_size under{ 20000, 90000 }; // threshold 30000
+  const pending_transaction_pool_size under{ 20000, 30000 };
 
   std::vector<size_t> warnings;
   // 90 s of passes 100 ms apart, each expiring 3 items; every tenth pass has headroom enough for what it requests

@@ -47,10 +47,13 @@
 #include <boost/multi_index/sequenced_index.hpp>
 #include <boost/multi_index/tag.hpp>
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -94,37 +97,57 @@ namespace graphene { namespace net {
   {
     applied,        ///< the block extended our current chain
     switched_forks, ///< the block made us switch to the fork it is on
-    ignored         ///< the block was stored on a shorter fork without being validated
+    ignored,        ///< the block was stored on a shorter fork without being validated
+    /// the block was stored without its producer checked, as it doesn't link yet or a rule of the check of blocks of
+    /// other branches that depends on the state doesn't let it pass, or dropped: it is not relayed, and it says nothing
+    /// about the peer
+    kept_unchecked,
+    /// the block was not stored, and is not to be fetched again: its producer signature didn't match on our head, it
+    /// completed a branch we don't switch to, or its branch can't be switched to.  It is not relayed, and it says
+    /// nothing about the peer
+    refused,
+    /// as refused, as it can't be valid on the branch it is on (a signature no key is recovered from, an unknown
+    /// witness, a slot not after its parent's, another witness's slot in the first two schedule groups after the
+    /// fork point): a live copy says nothing about the peer, which may have relayed it unchecked, while a peer that
+    /// delivered it for sync listed it as part of its chain and is banned (GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC)
+    refused_producer
   };
 
   /**
    * Called exactly once, from the thread that validated it, when a transaction handed over by
    * node_delegate::submit_transaction() has been validated.  @p error is null if the transaction was accepted.
+   * @p relay says whether an accepted transaction is to be advertised to the other peers: the client accepts some
+   * it would rather not spread, such as one its pending pool is about to drop.  Either way the node counts an
+   * accepted transaction as received, so it doesn't fetch it again.  @p ignored says the client neither accepted nor
+   * refused it (a fast-confirm that changes nothing): the node doesn't relay it or fetch it again, and doesn't count
+   * it as a delivery of the peer that sent it.
    * It must not block.
    */
-  typedef std::function<void(const fc::exception_ptr& error)> transaction_validated_callback;
+  typedef std::function<void(const fc::exception_ptr& error, bool relay, bool ignored)> transaction_validated_callback;
 
-  /// The client's pending transaction pool: how many bytes of transactions it holds and the most it may hold
+  /**
+   * Called by the client with a transaction it accepted earlier without relaying it (transaction_validated_callback),
+   * once it no longer holds it: @p released once it wants it relayed, and the node then advertises it to its peers;
+   * not released once it dropped it without relaying it (it was included in a block, expired, failed or was trimmed),
+   * and the node then stops keeping its inventory record for its release.  It may be called from any thread, also
+   * after the node closed, and does not block.
+   */
+  typedef std::function<void(const std::shared_ptr<full_transaction_type>& full_transaction, bool released)> transaction_release_callback;
+
+  /// The client's pending transaction pool: how many bytes of transactions it holds and the transaction fetch gate's threshold
   struct pending_transaction_pool_size
   {
     uint64_t pending_bytes = 0;
-    uint64_t max_bytes = 0;     ///< max-mempool-size
+    uint64_t gate_threshold_bytes = 0; ///< no gate when 0, the default (p2p-transaction-fetch-gate-threshold)
   };
 
   /**
-   * The pending pool size above which the node requests no more than GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH
-   * transactions per GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS: a third of @p max_bytes, which leaves the rest of the pool for API submissions, fork
-   * switches and replies already on their way, and at least 1.  0 when @p max_bytes is 0: the pool then keeps only
-   * what fits in the reapply window, so it needs no gate.
-   *
-   * The pool counts transactions from every source.  API submissions are not limited by max-mempool-size (only
-   * the reapply after a block drops what exceeds it), so while API inflow keeps the pool above the threshold
-   * after every block the node fetches, and so relays, only that minimum of transactions from its peers, for as
-   * long as that inflow lasts.  Blocks are fetched as always, and the node's own transactions are still broadcast.
+   * Whether @p pool holds more than its gate threshold, so that the node requests only the minimum of transactions per
+   * pass.  The pool counts transactions from every source.  API submissions are not limited by max-mempool-size (only
+   * the reapply after a block drops what exceeds it), so while API inflow keeps the pool above the threshold after
+   * every block the node fetches, and so relays, only that minimum of transactions from its peers, for as long as
+   * that inflow lasts.  Blocks are fetched as always, and the node's own transactions are still broadcast.
    */
-  uint64_t transaction_fetch_gate_threshold(uint64_t max_bytes);
-
-  /// Whether @p pool holds more than transaction_fetch_gate_threshold(), so that the node requests only the minimum of transactions per pass
   bool is_transaction_fetching_gated(const pending_transaction_pool_size& pool);
 
   /**
@@ -142,6 +165,10 @@ namespace graphene { namespace net {
    * it can't tell apart before fetching them, such as fast-confirms, keep flowing however full the pool is, and the
    * bytes estimated to be on their way can't hold an empty pool at no fetching at all.  fetch_minimum_schedule says
    * which passes get a minimum.
+   *
+   * One peer's share of the headroom is bounded too (peer_share()): within the headroom a peer is asked for another
+   * transaction only while the bytes expected of what is outstanding with it are below that share, so a few peers
+   * can't hold all of it.
    */
   class transaction_fetch_gate
   {
@@ -188,6 +215,14 @@ namespace graphene { namespace net {
     /// Counts a transaction of @p expected_bytes requested in this pass against the headroom and the minimum
     void record_request(uint64_t expected_bytes);
 
+    /**
+     * The bytes of transactions expected to be outstanding with one peer below which it may be asked for another
+     * transaction within the headroom: GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER of the threshold,
+     * at least 1, so a peer with nothing outstanding can always take one; no limit (the maximum) when the gate is
+     * disabled.  The minimum is not bounded by it.
+     */
+    uint64_t peer_share() const { return _peer_share; }
+
     bool closed() const { return _closed; }
     /// whether the closed gate withheld any transactions in this pass
     bool held_back() const { return _held_back; }
@@ -203,6 +238,7 @@ namespace graphene { namespace net {
 
     bool _closed;
     uint64_t _headroom; ///< no limit (the maximum) when the gate is disabled
+    uint64_t _peer_share;
     size_t _minimum;
     size_t _requested = 0;
     bool _held_back = false;
@@ -230,9 +266,10 @@ namespace graphene { namespace net {
 
     /**
      * Records the pass that began at @p pass_start with @p gate, and returns when the next pass whose gate gets a
-     * minimum is due: @p interval after this pass if it was due one (whether it requested any or not, so a gate
-     * that withholds is checked again no sooner than that), otherwise @p interval after the last pass that
-     * requested some.
+     * minimum is due: @p interval after the last pass that requested some of its minimum.  A pass that was due one
+     * and requested none leaves the next pass due at once, so a transaction advertised to an idle gated node right
+     * after it waits for no interval.  A gate that withholds has requested its minimum, so it is checked again no
+     * sooner than an interval later.
      */
     fc::time_point record_pass(const transaction_fetch_gate& gate, fc::time_point pass_start);
 
@@ -291,8 +328,16 @@ namespace graphene { namespace net {
 
          /**
           *  If delegate has the item, the network has no need to fetch it.
+          *  The node asks only about blocks, from its own thread, so the answer must not wait for the chain's lock;
+          *  for any other item type the delegate may answer false.
           */
          virtual bool has_item( const net::item_id& id ) = 0;
+
+         /**
+          *  Whether the delegate has the block @p block_id, but without its producer checked
+          *  (block_handling_result::kept_unchecked), so it is not advertised.  Answered as has_item() is.
+          */
+         virtual bool is_unchecked_block( const item_hash_t& block_id ) = 0;
 
          /**
           *  @brief Called when a new block comes in from the network
@@ -312,13 +357,16 @@ namespace graphene { namespace net {
           *  @brief Called when a new transaction comes in from the network; hands it over for validation
           *         without waiting for the result
           *
-          *  Transactions are validated in the order they are submitted.  Once one is validated, @p on_validated
-          *  is called; if it reports no error, the transaction is safe to broadcast on.
+          *  Transactions are validated in the order they are submitted, but for fast-confirms, which the client may
+          *  validate ahead of the others.  Once one is validated, @p on_validated is called; if it reports no error,
+          *  the transaction is safe to broadcast on.  @p originating_peer is the node key of the peer that delivered it,
+          *  which its hello proved (not the node id the hello carries, which is not signed)
           *
           *  @throws exception if the transaction can't be submitted (e.g. the client is shutting down);
           *          @p on_validated is not called then
           */
          virtual void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                                         const node_id_t& originating_peer,
                                          transaction_validated_callback on_validated) = 0;
 
          /**
@@ -411,6 +459,14 @@ namespace graphene { namespace net {
          /** returns the size of the pending transaction pool. Called from the p2p thread often, so it must not block:
           * it returns the size as last published by the client, never a size from the middle of applying a block */
          virtual pending_transaction_pool_size get_pending_transaction_pool_size() const = 0;
+
+         /** returns the size of the largest transaction the chain accepts now (the voted maximum block size less 256), 0
+          * while it is not known. Called from the p2p thread, so it must not block */
+         virtual uint32_t get_maximum_transaction_size() const = 0;
+
+         /** called once the delegate is set, with the function through which the client releases or drops the
+          * transactions it held (transaction_release_callback) */
+         virtual void set_transaction_release_callback(transaction_release_callback release) = 0;
 
          virtual uint32_t estimate_last_known_fork_from_git_revision_timestamp(uint32_t unix_timestamp) const = 0;
 
@@ -512,6 +568,16 @@ namespace graphene { namespace net {
         virtual void broadcast(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
 
         /**
+         *  As broadcast(), but returns at once instead of waiting for the node's thread, for callers that must not
+         *  wait for it (the chain's writer thread, which the node's thread may be waiting for).  The node broadcasts
+         *  the blocks and transactions handed over this way later, on its thread, in the order they were handed over;
+         *  those handed over once close() has begun are dropped.  Thread-safe, but not to be called while the node
+         *  is being destroyed.
+         */
+        void broadcast_without_waiting(const std::shared_ptr<full_block_type>& full_block);
+        void broadcast_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
+
+        /**
          *  Node starts the process of fetching all items after item_id of the
          *  given item_type.   During this process messages are not broadcast.
          */
@@ -573,7 +639,8 @@ namespace graphene { namespace net {
 
   /**
    * Whether a hello from @p peer_node_id must be rejected as a duplicate when this node, @p my_node_id,
-   * already holds another connection to that node id (or the id is our own).
+   * already holds another connection to the node with the hello's key.  Which node it is the key tells;
+   * the ids only order the two ends, as released nodes order them.
    *
    * Of two nodes that open several connections to each other at once (a dual-stack seed dialed on
    * both address families, or both nodes dialing each other), only the one with the lower node id
@@ -618,7 +685,7 @@ namespace graphene { namespace net {
 
   /**
    * The strikes a peer holds for answering item_not_available (or item_busy_message without deferring its replies)
-   * for items it advertised and we asked it for.  A block copy that is late or slow is no strike: it only lowers the
+   * for items it advertised and we asked it for, once another peer delivered the item (see unavailable_answers).  A block copy that is late or slow is no strike: it only lowers the
    * peer's block-fetching priority (see peer_connection::is_block_fetching_deprioritized()), and a request the peer
    * never answers ends the connection at its timeout (see requested_items::timed_out()).  Answers within
    * GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC of the last one that counted are no new strike, each strike is forgotten GRAPHENE_NET_UNAVAILABLE_ITEM_STRIKE_DECAY_SEC
@@ -631,8 +698,10 @@ namespace graphene { namespace net {
   public:
     /// Records an answer at @p now; returns whether it was a new strike
     bool record(fc::time_point now);
-    /// the peer delivered an item we asked it for
-    void clear();
+    /// the peer delivered an item we asked it for at @p now
+    void clear(fc::time_point now);
+    /// when clear() was last called: an answer given before then is no strike, the delivery came after it
+    fc::time_point last_cleared() const { return _last_cleared; }
     /// the strikes not yet forgotten at @p now
     uint32_t count(fc::time_point now) const;
     bool exhausted(fc::time_point now) const { return count(now) >= GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES; }
@@ -640,6 +709,99 @@ namespace graphene { namespace net {
   private:
     /// when each strike not yet forgotten was made, oldest first; strikes are a demotion apart, so few are kept
     std::deque<fc::time_point> _strike_times;
+    fc::time_point _last_cleared;
+  };
+
+  /**
+   * The long fetch_blockchain_item_ids synopses (more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids) a peer sent,
+   * each forgotten GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC after it came.  The connection ends past
+   * GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES, so few are kept.  All calls in time order, from one thread.
+   */
+  class long_synopses
+  {
+  public:
+    /// Records one received at @p now; returns how many are not yet forgotten, this one included
+    uint32_t record(fc::time_point now);
+
+  private:
+    /// when each one not yet forgotten came, oldest first
+    std::deque<fc::time_point> _times;
+  };
+
+  /**
+   * A running average of how long a peer took to deliver the blocks we asked it for during normal operation, from when
+   * the request was written to when the copy completed.  Each copy counts one part in
+   * GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT, the first one all of it.  For every
+   * GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC without a new copy it moves halfway towards a neutral value the caller
+   * gives (the median of the connected proven peers' averages, see median_block_delivery_time()), so a peer measured
+   * once is taken for a typical one in time, not for a fast one.  All calls in time order
+   */
+  class block_delivery_average
+  {
+  public:
+    /// a copy completed @p delivery_time after its request, at @p now; it counts against the average at @p now
+    void record(fc::microseconds delivery_time, fc::time_point now, std::optional<fc::microseconds> neutral);
+    /// the average at @p now, decayed towards @p neutral (not at all without one); none while no copy was recorded
+    std::optional<fc::microseconds> average(fc::time_point now, std::optional<fc::microseconds> neutral) const;
+    /// the average as of the last copy, none while no copy was recorded
+    std::optional<fc::microseconds> recorded() const;
+
+  private:
+    fc::microseconds _average;
+    fc::time_point _updated;
+  };
+
+  /// The median of @p averages (the mean of the middle two for an even count), none for none
+  std::optional<fc::microseconds> median_block_delivery_time(std::vector<fc::microseconds> averages);
+
+  /**
+   * Whether a peer whose block delivery average is @p delivery_time is a slow block source next to the fastest connected
+   * proven peer that is not deprioritized, whose average is @p fastest: more than GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR
+   * times it plus GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS
+   */
+  bool is_slow_block_source(fc::microseconds delivery_time, fc::microseconds fastest);
+
+  /**
+   * The item_not_available answers peers gave for items they advertised, waiting to be judged: one is a strike only
+   * if another peer delivers the item and the chain accepts it within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC of
+   * the answer (see GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC); an answer for an item nobody delivers is forgotten
+   * then.  At most GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS are kept, the oldest forgotten first.  All calls in
+   * time order, from one thread.
+   */
+  class unavailable_answers
+  {
+  public:
+    struct answer
+    {
+      node_id_t peer;
+      fc::time_point answered;
+    };
+
+    /// @p peer answered item_not_available for @p item at @p now
+    void record(const item_id& item, const node_id_t& peer, fc::time_point now);
+    /// @p item was delivered and accepted at @p now: removes and returns the answers given for it that are not yet
+    /// forgotten, oldest first
+    std::vector<answer> take(const item_id& item, fc::time_point now);
+    size_t size() const { return _answers.size(); }
+
+  private:
+    void expire(fc::time_point now);
+
+    struct entry
+    {
+      item_id item;
+      answer given;
+    };
+    struct by_item{};
+    struct by_age{};
+    typedef boost::multi_index_container<
+      entry,
+      boost::multi_index::indexed_by<
+        boost::multi_index::sequenced<boost::multi_index::tag<by_age>>,
+        boost::multi_index::hashed_non_unique<boost::multi_index::tag<by_item>,
+                                              boost::multi_index::member<entry, item_id, &entry::item>,
+                                              p2p_item_hash>>> entry_set_type;
+    entry_set_type _answers;
   };
 
   /**
@@ -938,8 +1100,9 @@ namespace graphene { namespace net {
    * start with the first listed peer after the one that took the last transaction of an earlier pass, wrapping
    * round.  So when the headroom (transaction_fetch_gate) is worth only a few transactions per pass it reaches
    * every peer with candidates over successive passes, instead of always the first ones in connection order.
-   * Peers are identified by address only; a peer that disconnected is never visited, and the turns then start
-   * with the first listed peer.
+   * Each round goes by rank first (see take_turns()), so the peers whose deliveries the chain accepted are not
+   * outnumbered by others that only advertise.  Peers are identified by address only; a peer that disconnected is
+   * never visited, and the turns then start with the first listed peer.
    */
   class fetch_turn_order
   {
@@ -957,21 +1120,31 @@ namespace graphene { namespace net {
 
     /**
      * Runs the turns of the @p listed peers: @p take_turn (called as `bool(size_t)` with the index of a listed
-     * peer) lets that peer take one item and returns whether it took one.  Ends the pass's listing.
+     * peer) lets that peer take one item and returns whether it took one.  In each round the peers of a higher
+     * @p rank (called once per listed peer as `uint64_t(size_t)`) take their turns before those of a lower one, and
+     * peers of one rank in the rotation described above.  Ends the pass's listing.
      */
-    template<typename TakeTurn>
-    void take_turns(size_t listed, TakeTurn&& take_turn)
+    template<typename Rank, typename TakeTurn>
+    void take_turns(size_t listed, Rank&& rank, TakeTurn&& take_turn)
     {
       if (_after_taker)
         _first_turn = listed;
       const size_t first = listed > 0 ? _first_turn % listed : 0;
       _first_turn = 0;
       _after_taker = false;
+      std::vector<uint64_t> ranks(listed);
+      std::vector<size_t> turns(listed);
+      for (size_t turn = 0; turn < listed; ++turn)
+      {
+        ranks[turn] = rank(turn);
+        turns[turn] = (first + turn) % listed;
+      }
+      std::stable_sort(turns.begin(), turns.end(), [&](size_t a, size_t b) { return ranks[a] > ranks[b]; });
       for (bool item_taken = true; item_taken;)
       {
         item_taken = false;
-        for (size_t turn = 0; turn < listed; ++turn)
-          item_taken |= take_turn((first + turn) % listed);
+        for (size_t turn : turns)
+          item_taken |= take_turn(turn);
       }
     }
 
@@ -985,9 +1158,10 @@ namespace graphene { namespace net {
   };
 
   /**
-   * A peer's recent mean transaction size, from the transactions it sent us, and how many transactions one
-   * request may ask it for so the expected reply stays within GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH.
-   * Until the peer sends a transaction its mean is taken to be GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE.
+   * A peer's recent mean transaction size, from the transactions it sent us that the chain accepted, and how many
+   * transactions one request may ask it for so the expected reply stays within GRAPHENE_NET_MAX_TRANSACTION_BYTES_PER_FETCH.
+   * Until the peer sends a transaction its mean is taken to be GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE, a
+   * starting guess, so a first request can bring back more than that limit if the peer's transactions are larger.
    * A transaction larger than the mean moves it a quarter of the way, a smaller one a sixteenth, so a burst of
    * large transactions shrinks the next request quickly and requests grow back over a few round trips.
    */
@@ -996,7 +1170,9 @@ namespace graphene { namespace net {
   public:
     transaction_size_estimate();
 
-    void record(size_t transaction_size);
+    /// Records a transaction of @p transaction_size bytes, counted as at most @p largest_transaction_size (the largest
+    /// the chain accepts), so the mean never exceeds it
+    void record(size_t transaction_size, size_t largest_transaction_size = std::numeric_limits<size_t>::max());
     size_t mean() const { return _mean; }
     /// whether record() was called: until then mean() is only the initial assumption
     bool recorded() const { return _recorded; }
@@ -1028,8 +1204,8 @@ namespace graphene { namespace net {
    * time it was requested.  Counts the transactions among them, so the fetch loop sees at once how much of the
    * peer's transaction window is taken and whether a block is outstanding, and keeps when the peer last delivered
    * a transaction we asked for, which is what an outstanding transaction's timeout is measured from (see timed_out()).
-   * A block request also has a deadline (see block_request_deadline()), the time the request was written to the
-   * peer's socket, once it was (see record_block_requests_written()).
+   * A block request also has a deadline (see block_request_deadline()), which runs from the time the request was
+   * written to the peer's socket (see record_block_requests_written()).
    */
   class requested_items
   {
@@ -1040,17 +1216,24 @@ namespace graphene { namespace net {
     /// @p block_deadline is that of a block request, measured from @p requested
     void insert(const item_id& item, fc::time_point requested, fc::microseconds block_deadline = fc::microseconds());
     void erase(const_iterator iter);
+    void clear();
     /// the deadline @p item, a block requested and not yet erased, was requested with
     fc::microseconds block_deadline(const item_id& item) const;
     /// the requests for blocks requested at or before @p queued, a request for them queued then, were written to the
     /// peer's socket at @p written; those already written keep their time
     void record_block_requests_written(fc::time_point queued, fc::time_point written);
     /**
-     * When the request for @p item, a block requested and not yet erased, was written to the peer's socket, or when
-     * it was requested while it is not written yet.  A block request's deadline runs from then, so the time the
-     * request waited in our own send queue doesn't count against the peer
+     * When the request for @p item, a block requested and not yet erased, was written to the peer's socket; none while
+     * it waits in our own send queue (or is not requested).  A block request's deadline runs from then, so the time
+     * the request waited in our send queue doesn't count against the peer
      */
-    fc::time_point block_request_sent(const item_id& item) const;
+    std::optional<fc::time_point> block_request_sent(const item_id& item) const;
+    /**
+     * The block requested first among those whose request was written to the peer's socket and not yet erased (the
+     * first of a request for several, as they were inserted), if any: the one a block message arriving from the peer
+     * answers, as the peer answers our requests in order
+     */
+    std::optional<item_id> oldest_written_block_request() const;
     const_iterator find(const item_id& item) const { return _items.find(item); }
     const_iterator begin() const { return _items.begin(); }
     const_iterator end() const { return _items.end(); }
@@ -1080,9 +1263,12 @@ namespace graphene { namespace net {
       fc::microseconds deadline;
       /// when the request was written to the socket; fc::time_point() until it is
       fc::time_point written;
+      /// the order the blocks were requested in
+      uint64_t sequence = 0;
     };
     map_type _items;
     std::unordered_map<item_id, block_request, p2p_item_hash> _block_requests;
+    uint64_t _next_block_request_sequence = 0;
     size_t _transactions = 0;
     fc::time_point _last_transaction_delivery;
   };
@@ -1099,7 +1285,9 @@ namespace graphene { namespace net {
    *
    * A record expires once the inventory window has passed since a peer was last recorded in it (a peer's
    * knowledge outlives its own advertisement by however much later the last other peer was recorded).
-   * Records are kept in that order, so expire() looks only at the expired ones.  All calls from one thread.
+   * Records are kept in that order, so expire() looks only at the expired ones.  A record on hold() does not
+   * expire until its hold ends, so a transaction the client holds for longer than the window is still not
+   * advertised back to the peers that advertised it to us when it is released.  All calls from one thread.
    */
   class transaction_inventory
   {
@@ -1131,6 +1319,8 @@ namespace graphene { namespace net {
       // Word kinds * w + kind holds the bits of slots 64 * w to 64 * w + 63
       mutable boost::container::small_vector<uint64_t, kinds> bits;
       mutable fc::time_point_sec last_recorded;
+      // see hold(); fc::time_point_sec() when not held
+      mutable fc::time_point_sec held_until;
     };
 
     slot_type acquire_slot();
@@ -1155,6 +1345,20 @@ namespace graphene { namespace net {
     /// advertised it instead, so it no longer counts against the peer's limit of advertisements to us
     /// but we still don't advertise it back
     void mark_received(const item_hash_t& item);
+    /// Keeps the record of @p item, if there is one, from expiring until end_hold() or cancel_hold() or, at the latest,
+    /// until the window has passed since @p expiration (when the transaction expires) or since
+    /// GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC after @p now, whichever is earlier, so the record of one that is never
+    /// released goes too
+    void hold(const item_hash_t& item, fc::time_point_sec expiration, fc::time_point_sec now);
+    /// Ends the hold on the record of @p item, if there is one, keeping it as if a peer had been recorded in it at
+    /// @p now, so it still says who advertised it to us when its transaction is advertised
+    void end_hold(const item_hash_t& item, fc::time_point_sec now);
+    /// Ends the hold on the record of @p item, if there is one, whose transaction will not be advertised: the record
+    /// expires a window after a peer was last recorded in it, as if it had never been held
+    void cancel_hold(const item_hash_t& item);
+    /// We have @p item and the peer in @p slot has it too: we don't advertise it to them, and it doesn't count against
+    /// their limit of advertisements to us.  Only an existing record is marked, and it is not made newer
+    void mark_peer_has(slot_type slot, const item_hash_t& item);
 
     /// Forgets the records nobody was recorded in since before @p oldest_to_keep
     void expire(fc::time_point_sec oldest_to_keep);
@@ -1162,6 +1366,8 @@ namespace graphene { namespace net {
     uint32_t advertised_to_us_count(slot_type slot) const;
     uint32_t advertised_to_peer_count(slot_type slot) const;
     size_t size() const { return _records.size(); }
+    /// how many records are held (hold() without end_hold() or cancel_hold() yet), expired holds included until expire()
+    size_t held_count() const { return _held_count; }
 
   private:
     struct slot_state
@@ -1183,9 +1389,11 @@ namespace graphene { namespace net {
     bool set_bit_and_record_time(const record& item_record, slot_type slot, unsigned kind, fc::time_point_sec now);
     void record_time(const record& item_record, fc::time_point_sec now);
     void reset_bit(const record& item_record, slot_type slot, unsigned kind);
+    void cancel_hold(const record& item_record);
 
     record_set_type _records;
     std::vector<slot_state> _slots;
+    size_t _held_count = 0;
   };
 
   /**
@@ -1205,6 +1413,7 @@ namespace graphene { namespace net {
       uint64_t items_expired = 0;
       uint64_t transactions_gated = 0; ///< wakes in which the gate (transaction_fetch_gate::held_back()) kept transactions from being requested
       uint64_t transactions_bounded = 0; ///< wakes in which the gate's headroom (transaction_fetch_gate::bounded()) kept transactions from being requested
+      fc::microseconds gated_time; ///< how long the gate was closed (transaction_fetch_gate::closed()), see record_gate()
       fc::microseconds scheduling_time;
     };
 
@@ -1221,6 +1430,8 @@ namespace graphene { namespace net {
       std::array<uint64_t, completion_latency_bounds_us.size() + 1> completion_latency{}; ///< submit -> client result
       uint64_t limit_waits = 0;   ///< times the transactions in flight reached maximum_transactions_in_flight, so fetching stopped
       fc::microseconds limit_wait_time; ///< how long fetching stayed stopped so, all those times together
+      uint64_t not_relayed = 0;   ///< transactions the client accepted but said not to relay (transaction_validated_callback)
+      uint64_t released = 0;      ///< transactions the client later released for relaying (transaction_release_callback)
     };
 
     /// peer_connection socket writes
@@ -1244,18 +1455,29 @@ namespace graphene { namespace net {
     {
       uint64_t not_available_answers = 0; ///< item_not_available for items the peer advertised and we asked it for
       uint64_t busy_answers = 0;          ///< item_busy_message for transactions we asked for: no strike
-      uint64_t late_block_copies = 0;     ///< block copies past their request's deadline: no strike, see node_impl::record_late_block_copy()
       uint64_t strikes = 0;
       uint64_t disconnects = 0;           ///< peers disconnected for reaching GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES
     };
 
+    /// how block copies we asked for during normal operation arrived
+    struct block_fetching_counts
+    {
+      uint64_t late_block_copies = 0; ///< copies that completed past their request's deadline, see node_impl::record_late_block_copy()
+    };
+
     fetch_scheduling fetch;
     withholding_counts withholding;
+    block_fetching_counts block_fetching;
 
     /// @p in_flight counts the submitted transaction
     void record_submission(uint32_t in_flight);
     void record_limit_wait(fc::microseconds waited);
     void record_completion(fc::microseconds latency);
+    void record_not_relayed();
+    void record_released(size_t transactions);
+    /// Records whether the transaction fetch gate of the pass that began at @p now was closed; the time from a pass
+    /// whose gate was closed until the next pass (or report) counts towards fetch_scheduling::gated_time
+    void record_gate(bool closed, fc::time_point now);
     void record_write(size_t messages, size_t bytes);
     /// @p max_transactions is the most the request could ask for: the per-peer limit, or less when the byte cap is lower
     void record_transaction_request(size_t transactions, size_t max_transactions);
@@ -1276,6 +1498,7 @@ namespace graphene { namespace net {
 
   private:
     fc::time_point _period_start = fc::time_point::now();
+    std::optional<fc::time_point> _gate_closed_since;
     transaction_handoff _handoff;
     send_batching _sending;
     request_sizing _requests;
@@ -1297,6 +1520,9 @@ namespace graphene { namespace net {
     bool can_take_request = false; ///< we may send the peer another request now
     bool idle = false;             ///< peer_connection::idle_block_source()
     bool delivered = false;        ///< peer_connection::delivered_block
+    /// the peer's running average block delivery time (peer_connection::block_delivery_time), none while unmeasured
+    std::optional<fc::microseconds> delivery_time;
+    bool slow = false;             ///< is_slow_block_source() for delivery_time
   };
 
   /**
@@ -1306,18 +1532,23 @@ namespace graphene { namespace net {
    * block waits for it.  Among the others that can take a request, a peer that delivered us a block before is asked
    * first: one that never did may advertise blocks only to be asked for them and withhold them.  Then an idle one is
    * asked before a busy one, whose replies to our transaction requests the peer would send ahead of the block; a peer
-   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  The first
-   * one ranked so wins.  The returned index is always that of a candidate that can take a request.
+   * that doesn't advertise transactions to us counts as busy (see peer_connection::idle_block_source()).  Speed ranks
+   * before idleness: of the peers alike in having delivered a block, a measured one that is not slow is asked first,
+   * then an unmeasured one, then a slow one; of those alike in that, an idle one first, then the one with the lowest
+   * delivery_time; the first one ranked so wins.  When every candidate is deprioritized, they are ranked the same way
+   * among themselves.  The returned index is always that of a candidate that can take a request.
    */
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates);
 
   /**
-   * The deadline of a request for a block during normal operation when @p earlier_requests requests for it are
-   * outstanding with other peers: GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the first, doubled for each later one.
-   * Once every outstanding request is past its deadline, measured from when it was sent, the block is asked of
-   * another advertiser (up to GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests)
+   * The deadline of a request for a block during normal operation when @p earlier_requests requests for it, younger
+   * than the request timeout, are outstanding with other peers: GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS for the
+   * first, GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS for the second, doubled for each later one, but no longer than
+   * @p request_timeout (active_ignored_request_timeout).
+   * Once every such request is past its deadline, measured from when it was written, the block is asked of another
+   * advertiser (up to GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK requests)
    */
-  fc::microseconds block_request_deadline(uint32_t earlier_requests);
+  fc::microseconds block_request_deadline(uint32_t earlier_requests, fc::microseconds request_timeout);
 
   /// What we know about an item a peer just advertised to us; the peer is recorded as having it in any case
   struct advertised_item_status
@@ -1375,10 +1606,41 @@ namespace graphene { namespace net {
   bool is_local_endpoint_in_use_error(const fc::exception& connect_error);
 
   /**
+   * The peers the connect loop leaves alone because dialing them failed with the address pair in use
+   * (is_local_endpoint_in_use_error()).  Each of the first GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES such
+   * failures in a row holds the peer for GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC, every later one for
+   * GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC.  The count starts over once the peer is forgotten: a dial to it
+   * connected or failed otherwise, or GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC passed after its hold ended without
+   * another such failure.  All calls in time order, from one thread.
+   */
+  class local_endpoint_in_use_holds
+  {
+  public:
+    /// Records a dial to @p endpoint that failed at @p now with the address pair in use; returns how long it is held
+    fc::microseconds record(const fc::ip::endpoint& endpoint, fc::time_point now);
+    void forget(const fc::ip::endpoint& endpoint);
+    /// Whether the connect loop must leave @p endpoint alone at @p now
+    bool is_held(const fc::ip::endpoint& endpoint, fc::time_point now) const;
+    /// The earliest end of a hold still running at @p now, fc::time_point::maximum() for none
+    fc::time_point next_release(fc::time_point now) const;
+    /// Forgets the peers whose hold ended GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC or more before @p now
+    void expire(fc::time_point now);
+
+  private:
+    struct hold
+    {
+      fc::time_point until;
+      uint32_t failures = 0;
+    };
+    std::map<fc::ip::endpoint, hold> _holds;
+  };
+
+  /**
    * The host a connection to @p address counts against for the per-host connection limit: an IPv4
-   * address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps), or the /64 prefix of
-   * an IPv6 address, the block one machine is normally given.  ::1 and link-local addresses (fe80::/10),
-   * which every machine on a link has its own of in the same /64, stay the full address.
+   * address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps), or the
+   * GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH (48) prefix of an IPv6 address, the block one customer is normally
+   * given.  ::1 and link-local addresses (fe80::/10), which every machine on a link has its own of in the same
+   * prefix, stay the full address.
    * fc::ip::address keeps no scope id, so the same link-local address seen on two links is one host.
    */
   fc::ip::address connection_host_of(const fc::ip::address& address);
@@ -1391,6 +1653,16 @@ namespace graphene { namespace net {
    */
   bool exceeds_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
                                     uint32_t maximum_connections_per_host);
+
+  /**
+   * Whether one more handshaking inbound connection from @p address would exceed
+   * @p maximum_handshaking_connections_per_host (GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST, more than 0),
+   * given the remote addresses of those held (@p handshaking_addresses, not including the new one).  They are counted
+   * as connection_host_of() counts them, but with an IPv6 prefix of GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH
+   * (64): each machine's own block, not the /48 the per-host limit takes for one host.
+   */
+  bool exceeds_handshaking_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& handshaking_addresses,
+                                                uint32_t maximum_handshaking_connections_per_host);
 
   /// An address block, e.g. 10.0.0.0/8 or 2001:db8::/32; one address is a block of its full length
   struct address_subnet
@@ -1422,7 +1694,18 @@ namespace graphene { namespace net {
   struct connection_candidate
   {
     fc::ip::endpoint endpoint;
-    bool exempt_from_host_limit = false; ///< a seed or add-node target or an exempt address: dialed whatever its host holds already
+    /// a seed or add-node target or an exempt address: dialed whatever its host holds already, outside the group limit
+    bool exempt_from_host_limit = false;
+  };
+
+  /// A connection held, as the per-host and network group limits see it
+  struct host_limited_connection
+  {
+    fc::ip::address address;
+    /// a seed or add-node target or an exempt address: counts against its host, but is never over the limit, and is
+    /// outside the network group limits
+    bool exempt = false;
+    bool outbound = false; ///< we dialed it
   };
 
   struct connection_selection_limits
@@ -1431,19 +1714,26 @@ namespace graphene { namespace net {
     uint32_t desired_connections = 0;             ///< the reserved family share is a percentage of these
     uint32_t maximum_connections_per_host = 0;    ///< 0 for no limit
     uint32_t reserved_address_family_percent = 0; ///< capped at 50
+    /// outbound connections to one network group while other groups have candidates (see select_connection_candidates); 0 for no limit
+    uint32_t outbound_connections_per_group = 0;
     /// the per-host limit is the default one, not set by the operator: slots no candidate under it can fill go to the others
     bool relax_connections_per_host = false;
   };
 
   /**
-   * Which of @p candidates (in peer database order) to dial, in dialing order.  @p held_addresses are the
-   * remote addresses of the connections held already, active and handshaking.
+   * Which of @p candidates (in peer database order) to dial, in dialing order.  @p held are the connections held
+   * already, active and handshaking.
    *
    * No candidate is picked whose host would then exceed the per-host limit (exceeds_connections_per_host),
    * unless it is exempt; an exempt connection still counts against its host's limit for the others.  Each
-   * family is first given candidates until it holds its reserved share of the desired connections, or runs
-   * out of candidates; the remaining slots go to IPv6 candidates first, then IPv4 ones.  So with candidates of
-   * both families, neither is shut out by the other filling the slots first.  With relax_connections_per_host, the
+   * family is first given candidates until it holds its reserved share of the desired connections in outbound
+   * connections, or runs out of candidates; the remaining slots go to the candidates of either family in database
+   * order.  So with candidates of both families, neither is shut out by the other filling the slots first, and
+   * neither is preferred past its share.  With outbound_connections_per_group, no candidate is picked whose network
+   * group (connection_network_group_of) would then hold more outbound connections than that while a candidate of
+   * a group holding fewer can be picked: once none can, each group holding the fewest gets one more, and so on.
+   * Exempt candidates, loopback addresses and exempt held connections are outside that rule.  With
+   * relax_connections_per_host, the
    * slots still free after that go to the candidates the per-host limit left out, one step at a time: at step
    * limit + 1, then limit + 2, ..., each host holding fewer than the step gets one more connection, the host then
    * holding the fewest first (the first in database order among equals).  The steps stop at
@@ -1451,7 +1741,7 @@ namespace graphene { namespace net {
    * GRAPHENE_NET_MAX_RELAXED_CANDIDATES_PER_PASS candidates left out take part in the steps.
    */
   std::vector<fc::ip::endpoint> select_connection_candidates(const std::vector<connection_candidate>& candidates,
-                                                             const std::vector<fc::ip::address>& held_addresses,
+                                                             const std::vector<host_limited_connection>& held,
                                                              const connection_selection_limits& limits);
 
   /**
@@ -1470,20 +1760,26 @@ namespace graphene { namespace net {
    * relaxed.  @p accepted_addresses are the remote addresses of the connections whose hello we accepted.  Only while
    * they are fewer than @p desired_connections, and only while the peer's host, counting the hello, holds no more
    * than its share of them, ceil(@p desired_connections / hosts with accepted connections, the hello's included),
-   * nor more than half of them.  So a node behind a NAT or on a shared /64 can reach us with more than the limit,
-   * but one host dialing a restarted node first doesn't fill its slots.
+   * nor more than half of them.  So a node behind a NAT or on a shared /48 can reach us with more than the limit,
+   * but one host dialing a restarted node first doesn't fill its slots.  While a peer expansion runs, the caller
+   * passes its target as @p desired_connections.
    */
   bool accepts_inbound_hello_over_host_limit(const fc::ip::address& address, const std::vector<fc::ip::address>& accepted_addresses,
                                              uint32_t desired_connections);
 
   /**
-   * Whether an address a peer at @p relayed_from sent us in an address message goes into the peer database.  A public
-   * address does.  A loopback one only from a peer at a loopback address, and a private or link-local one only from a
-   * peer that is not at a public address itself: such an address names a machine on the relaying peer's own network,
-   * and from a peer elsewhere it would only have us dial into ours (where the per-host limit does not hold for
-   * loopback by default).  Multicast and unspecified addresses never do.
+   * Whether @p endpoint, which a peer at @p relayed_from gave us, is one we take: from an address message, as the
+   * endpoint its hello says it listens at, as the endpoint of a firewall check, or (with @p relayed_from its own
+   * address) as a record of peers.json.  IPv4-mapped forms of both are judged as the IPv4 address they map.  Never
+   * port 0, an unspecified, multicast, 0.0.0.0/8, 100.64.0.0/10 or 240.0.0.0/4 address, an IPv4-compatible one
+   * (::a.b.c.d), nor a NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32) or ISATAP address
+   * whose embedded IPv4 address is loopback, private or one of those.  A loopback address only from a peer at a
+   * loopback or the unspecified address (0.0.0.0 or ::, which dialing reaches this machine at), a private or
+   * link-local one only from a peer at a private or link-local address: such an address names a machine on the
+   * relaying peer's own network, and from a peer elsewhere it would only have us dial into ours.  Any other address
+   * is taken.
    */
-  bool accepts_exchanged_address(const fc::ip::address& address, const fc::ip::address& relayed_from);
+  bool accepts_exchanged_address(const fc::ip::endpoint& endpoint, const fc::ip::address& relayed_from);
 
   /// How a set of connections spreads over hosts (connection_host_of) and address families
   struct connection_spread
@@ -1495,13 +1791,6 @@ namespace graphene { namespace net {
 
   connection_spread get_connection_spread(const std::vector<fc::ip::address>& addresses);
 
-  /// A connection held, as the per-host limit sees it
-  struct host_limited_connection
-  {
-    fc::ip::address address;
-    bool exempt = false; ///< a seed or add-node target or an exempt address: counts against its host, but is never over the limit
-  };
-
   /**
    * Which of @p connections (its index) to close so that a connection to a host under the per-host limit can take its
    * slot, or none: a connection that is not exempt, on a host holding more than @p maximum_connections_per_host
@@ -1511,16 +1800,16 @@ namespace graphene { namespace net {
   fc::optional<size_t> select_connection_over_host_limit(const std::vector<host_limited_connection>& connections,
                                                          uint32_t maximum_connections_per_host);
 
-  /// What the idle-peer sweep knows about one active peer
-  struct idle_peer_candidate
+  /// What the silent-peer sweep knows about one active peer
+  struct silent_peer_candidate
   {
     /// when the peer last gave us what the sweep counts (an exchange of items, a delivered block); earlier the longer idle
     fc::time_point last_useful_data_time;
     bool exempt = false; ///< never picked
   };
 
-  /// The node-wide state the idle-peer sweep judges peers in
-  struct idle_peer_sweep
+  /// The node-wide state the silent-peer sweep judges peers in
+  struct silent_peer_sweep
   {
     fc::time_point now;
     fc::microseconds window;  ///< how long a peer may give nothing; 0 picks nobody
@@ -1530,19 +1819,22 @@ namespace graphene { namespace net {
   /**
    * Which of @p peers (their indices) to disconnect as idle, the longest idle first.  A peer is idle when it is not
    * exempt and gave us nothing for longer than the window, and no more are picked than leave sweep.kept_at_least of
-   * all @p peers.  The silent-peer sweep of a node in sync passes peer_connection::last_item_exchange_time as
-   * last_useful_data_time; ending a peer expansion passes the last block each peer delivered (none for a peer that
-   * delivered none), and exempts the peers it doesn't close: those taken up for it once one of them delivered, the
-   * peers we had otherwise.
+   * all @p peers.  The silent-peer sweep of a node in sync passes the later of peer_connection::last_item_exchange_time
+   * and the time our head became current as last_useful_data_time, and exempts the peers the operator configured;
+   * ending a peer expansion passes the last block each peer delivered (none for a peer that delivered none), and
+   * exempts the peers it doesn't close: when peers it dialed delivered, those that connected during it, peers we wait
+   * for sync blocks from or that sync from us, peers that advertised a block pushed during it and the peers the
+   * operator configured; otherwise every peer but those it dialed.
    */
-  std::vector<size_t> select_idle_peers_to_disconnect(const std::vector<idle_peer_candidate>& peers,
-                                                      const idle_peer_sweep& sweep);
+  std::vector<size_t> select_silent_peers_to_disconnect(const std::vector<silent_peer_candidate>& peers,
+                                                        const silent_peer_sweep& sweep);
 
   /// What the inactive connections check does with a connection still handshaking
   enum class handshaking_connection_verdict
   {
     keep,
     past_deadline, ///< still handshaking GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC after it started, whatever it sent: closed
+    no_key,        ///< an inbound connection whose key exchange took GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC: closed
     inactive       ///< neither side sent a message for peer_inactivity_timeout: closed
   };
 
@@ -1552,11 +1844,74 @@ namespace graphene { namespace net {
     fc::time_point initiated;
     fc::time_point last_message_received;
     fc::time_point last_message_sent;
+    bool awaiting_key = false; ///< an inbound connection whose key exchange hasn't completed
   };
 
-  /// The verdict on @p connection at @p now; the deadline is checked first
+  /// The verdict on @p connection at @p now: the deadline is checked first, then the key exchange, then inactivity
   handshaking_connection_verdict judge_handshaking_connection(const handshaking_connection_state& connection, fc::time_point now,
-                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline);
+                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline,
+                                                             fc::microseconds key_exchange_timeout);
+
+  /**
+   * The network group a connection from @p address belongs to when handshaking inbound connections give way to a new
+   * one: the /16 of an IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address it maps) and the /32 of an
+   * IPv6 one, the blocks a provider is normally given, so that one provider's addresses are one group however many
+   * hosts they are.  The network group limits (GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP,
+   * GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT) count connections by it too
+   */
+  fc::ip::address connection_network_group_of(const fc::ip::address& address);
+
+  /// How many inbound connections whose hello we accepted one network group may hold for an inbound hello to be
+  /// accepted: GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT of @p maximum_connections, rounded up
+  uint32_t get_maximum_connections_per_group(uint32_t maximum_connections);
+
+  /**
+   * get_maximum_connections_per_group(@p maximum_connections), or more when @p addresses (those of the connections
+   * held and of the candidates to dial, and the one asking, that count against the group limits) span fewer network
+   * groups (connection_network_group_of()) than it takes to fill @p maximum_connections under it: then
+   * @p maximum_connections divided by the groups they span, rounded up, so the groups there are can fill the slots.
+   * @p addresses are looked at only until enough groups are found
+   */
+  uint32_t get_relaxed_connections_per_group(const std::vector<fc::ip::address>& addresses, uint32_t maximum_connections);
+
+  /**
+   * Whether one more connection to @p address would exceed @p maximum_connections_per_group, given the remote addresses
+   * of the connections that count against the group limits (@p held_addresses, not including the new one).  Nothing is
+   * when @p maximum_connections_per_group is 0.  Exemptions (address_subnet, loopback, seeds) are the caller's to apply.
+   */
+  bool exceeds_connections_per_group(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
+                                     uint32_t maximum_connections_per_group);
+
+  /// What the node-wide limit on handshaking inbound connections knows about one it holds
+  struct handshaking_inbound_connection
+  {
+    fc::ip::address address;
+    fc::time_point initiated;
+    bool hello_received = false; ///< the peer sent its hello: never closed to make room
+  };
+
+  /**
+   * Which of @p connections (its index) to close so that a new inbound connection can be taken on when they are at
+   * GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS, or none when every one of them has sent its hello.  Of those
+   * that haven't, the network group (connection_network_group_of()) with the most of them goes first (with as many,
+   * the one holding the oldest), and of that group the oldest (the first in @p connections among equals).  Key
+   * exchange and time or address requests are not counted for a connection; only its hello is.
+   */
+  fc::optional<size_t> select_handshaking_connection_to_close(const std::vector<handshaking_inbound_connection>& connections);
+
+  /// How the accept loop reports that accepting connections fails
+  struct accept_failure_log
+  {
+    fc::time_point last_logged;       ///< when a failure was last logged; the epoch before the first
+    uint32_t unlogged_failures = 0;   ///< the failures since then
+  };
+
+  /**
+   * Counts a failed accept at @p now in @p log and returns how many failures to log now: this one and those not logged
+   * before it for the first failure and for the first one @p interval after the last logged, 0 for the others.  Whether
+   * it logs or not, the accept loop waits GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS before it accepts again.
+   */
+  uint32_t record_accept_failure(accept_failure_log& log, fc::time_point now, fc::microseconds interval);
 
   /**
    * What the inactive connections check does with an active connection.  The reasons are ranked: they are checked in
@@ -1615,11 +1970,12 @@ namespace graphene { namespace net {
 
   /**
    * How many transactions a fetch pass may ask a peer for: the room in its window (@p window_room,
-   * transaction_size_estimate::transactions_to_request()), or none while the peer's transaction fetching is
-   * inhibited (it said it was busy, or it withheld an item) or @p in_flight transactions received from peers wait for
-   * validation, at least @p in_flight_cap of them (node_configuration::maximum_transactions_in_flight, 0 for no cap).
-   * At the cap only the replies already requested still arrive, so the cap bounds the transactions waiting for
-   * validation by itself and the peers' windows, and never stops a peer's blocks
+   * transaction_size_estimate::transactions_to_request()), but no more than the room below @p in_flight_cap
+   * (node_configuration::maximum_transactions_in_flight, 0 for no cap) left by the @p in_flight transactions counted
+   * against it, and none while the peer's transaction fetching is inhibited (it said it was busy, or it withheld an
+   * item).  The fetch pass counts against the cap the transactions waiting for validation, those requested and not
+   * yet received and those it requested before this peer's turn, so the transactions waiting for validation never
+   * exceed the cap; it never stops a peer's blocks
    */
   size_t transaction_fetch_window(bool inhibited, uint32_t in_flight, uint32_t in_flight_cap, size_t window_room);
 

@@ -1,11 +1,13 @@
 #include <hive/chain/full_transaction.hpp>
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/rc/resource_user.hpp>
+#include <hive/protocol/config.hpp>
 #include <hive/protocol/exceptions.hpp>
 #include <hive/protocol/hardfork.hpp>
 #include <hive/protocol/transaction_util.hpp>
 #include <boost/scope_exit.hpp>
 #include <boost/lockfree/queue.hpp>
+#include <algorithm>
 #include <mutex>
 
 namespace fc {
@@ -25,6 +27,7 @@ std::atomic<uint32_t> non_cached_get_required_authorities_calls = {0};
 
 /* static */ std::atomic<uint32_t> full_transaction_type::number_of_instances_created = {0};
 /* static */ std::atomic<uint32_t> full_transaction_type::number_of_instances_destroyed = {0};
+/* static */ std::atomic<uint64_t> full_transaction_type::number_of_signatures_recovered = {0};
 
 full_transaction_type::full_transaction_type()
 {
@@ -144,9 +147,12 @@ void full_transaction_type::compute_signature_keys() const
       try
       {
         for (const hive::protocol::signature_type& signature : get_transaction().signatures)
+        {
+          number_of_signatures_recovered.fetch_add(1, std::memory_order_relaxed);
           HIVE_ASSERT(new_signature_info.signature_keys.insert(fc::ecc::public_key(signature, new_signature_info.sig_digest)).second,
                       hive::protocol::tx_duplicate_sig,
                       "Duplicate signature detected");
+        }
       }
       FC_RETHROW_EXCEPTIONS(error, "")
     }
@@ -428,21 +434,75 @@ void full_transaction_type::sign_transaction(const std::vector<hive::protocol::p
   full_transaction_ptr full_transaction = std::make_shared<full_transaction_type>();
   full_transaction->storage = standalone_transaction_info();
 
-  // copy the serialized transaction into the full_transaction's buffer
+  // unpack the serialized transaction first, then keep only the bytes it was unpacked from: whatever follows them is
+  // not part of the transaction (nor of its message hash), so it is neither stored nor sent on
   standalone_transaction_info& transaction_info = std::get<standalone_transaction_info>(full_transaction->storage);
   transaction_info.transaction = std::make_unique<hive::protocol::signed_transaction>();
-  transaction_info.serialization_buffer.raw_size = size;
-  transaction_info.serialization_buffer.raw_bytes.reset(new char[size]);
-  memcpy(transaction_info.serialization_buffer.raw_bytes.get(), raw_data, size);
-
-  // then unpack the serialized transaction
-  fc::datastream<char*> datastream(transaction_info.serialization_buffer.raw_bytes.get(), transaction_info.serialization_buffer.raw_size);
-  full_transaction->serialized_transaction.begin = transaction_info.serialization_buffer.raw_bytes.get();
+  fc::datastream<const char*> datastream(raw_data, size);
   fc::raw::unpack(datastream, *(hive::protocol::transaction*)transaction_info.transaction.get());
-  full_transaction->serialized_transaction.transaction_end = transaction_info.serialization_buffer.raw_bytes.get() + datastream.tellp();
+  const size_t transaction_end = datastream.tellp();
   fc::raw::unpack(datastream, transaction_info.transaction->signatures);
-  full_transaction->serialized_transaction.signed_transaction_end = transaction_info.serialization_buffer.raw_bytes.get() + datastream.tellp();
+  const size_t signed_transaction_end = datastream.tellp();
+
+  transaction_info.serialization_buffer.raw_size = signed_transaction_end;
+  transaction_info.serialization_buffer.raw_bytes.reset(new char[signed_transaction_end]);
+  memcpy(transaction_info.serialization_buffer.raw_bytes.get(), raw_data, signed_transaction_end);
+  full_transaction->serialized_transaction.begin = transaction_info.serialization_buffer.raw_bytes.get();
+  full_transaction->serialized_transaction.transaction_end = full_transaction->serialized_transaction.begin + transaction_end;
+  full_transaction->serialized_transaction.signed_transaction_end = full_transaction->serialized_transaction.begin + signed_transaction_end;
   return use_transaction_cache ? full_transaction_cache::get_instance().add_to_cache(full_transaction) : full_transaction;
+}
+
+bool holds_block_approval(const signed_transaction& transaction)
+{
+  return std::any_of(transaction.operations.begin(), transaction.operations.end(), [](const hive::protocol::operation& op) {
+    return op.which() == hive::protocol::operation::tag<hive::protocol::witness_block_approve_operation>::value;
+  });
+}
+
+bool has_acceptable_fast_confirm_shape(const full_transaction_type& full_transaction)
+{
+  const signed_transaction& transaction = full_transaction.get_transaction();
+  return !holds_block_approval(transaction) ||
+         (transaction.operations.size() == 1 && transaction.signatures.size() == 1 &&
+          full_transaction.get_transaction_size() <= max_fast_confirm_transaction_size);
+}
+
+void require_acceptable_fast_confirm_shape(const full_transaction_type& full_transaction)
+{
+  const signed_transaction& transaction = full_transaction.get_transaction();
+  // only the counts and the size: an exception carrying the transaction would be as large as it is
+  FC_ASSERT(has_acceptable_fast_confirm_shape(full_transaction),
+            "A fast-confirm takes one operation, one signature and at most ${max} bytes; this one has ${operations} operations, "
+            "${signatures} signatures and ${size} bytes",
+            ("max", max_fast_confirm_transaction_size)("operations", transaction.operations.size())
+            ("signatures", transaction.signatures.size())("size", full_transaction.get_transaction_size()));
+}
+
+size_t max_pending_transaction_signatures(const full_transaction_type& full_transaction)
+{
+  const hive::protocol::required_authorities_type& required = full_transaction.get_required_authorities();
+  const size_t authorities = required.required_posting.size() + required.required_active.size() +
+                             required.required_owner.size() + required.other.size() + HIVE_MAX_SIG_CHECK_ACCOUNTS;
+  return authorities * HIVE_MAX_AUTHORITY_MEMBERSHIP + required.required_witness.size();
+}
+
+bool has_acceptable_pending_signature_count(const full_transaction_type& full_transaction)
+{
+  // the bound is never below HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP, so only a transaction with
+  // more signatures has its required authorities counted
+  const size_t signatures = full_transaction.get_transaction().signatures.size();
+  return signatures <= size_t(HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP ||
+         signatures <= max_pending_transaction_signatures(full_transaction);
+}
+
+void require_acceptable_pending_signature_count(const full_transaction_type& full_transaction)
+{
+  // only the counts: an exception carrying the transaction would be as large as it is
+  FC_ASSERT(has_acceptable_pending_signature_count(full_transaction),
+            "A transaction not in a block takes at most ${max} signatures for the authorities it requires; this one has ${signatures}",
+            ("max", max_pending_transaction_signatures(full_transaction))
+            ("signatures", full_transaction.get_transaction().signatures.size()));
 }
 
 // tl;dr Over the lifetime of the hive blockchain, we have had three different rules for how to validate

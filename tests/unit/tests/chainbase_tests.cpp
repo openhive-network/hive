@@ -1,16 +1,21 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chainbase/chainbase.hpp>
+#include <chainbase/chainbase.inl>
+#include <chainbase/container_layout.hpp>
 #include <chainbase/huge_pages.hpp>
 #include <chainbase/index_key_snapshot.hpp>
 
 #include <hive/utilities/tempdir.hpp>
 
 #include <fc/filesystem.hpp>
+#include <fc/io/raw.hpp>
 #include <fc/log/logger_config.hpp>
+#include <fc/reflect/reflect.hpp>
 
 #include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/hashed_index.hpp>
+#include <boost/multi_index/identity.hpp>
 #include <boost/multi_index/mem_fun.hpp>
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
@@ -21,8 +26,11 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -142,6 +150,314 @@ using string_keyed_item_index = bmi::multi_index_container<
     bmi::ordered_unique< bmi::member< string_keyed_item, std::string, &string_keyed_item::name > >
   >
 >;
+
+class layout_item : public chainbase::object< 0, layout_item >
+{
+  CHAINBASE_OBJECT( layout_item );
+
+public:
+  CHAINBASE_DEFAULT_CONSTRUCTOR( layout_item )
+
+  uint64_t key = 0;
+};
+
+using layout_item_index = bmi::multi_index_container<
+  layout_item,
+  bmi::indexed_by<
+    bmi::ordered_unique< bmi::tag< chainbase::by_id >, bmi::const_mem_fun< layout_item, layout_item::id_type, &layout_item::get_id > >
+  >,
+  chainbase::multi_index_allocator< layout_item >
+>;
+
+class other_layout_item : public chainbase::object< 1, other_layout_item >
+{
+  CHAINBASE_OBJECT( other_layout_item );
+
+public:
+  CHAINBASE_DEFAULT_CONSTRUCTOR( other_layout_item )
+};
+
+using other_layout_item_index = bmi::multi_index_container<
+  other_layout_item,
+  bmi::indexed_by<
+    bmi::ordered_unique< bmi::tag< chainbase::by_id >, bmi::const_mem_fun< other_layout_item, other_layout_item::id_type, &other_layout_item::get_id > >
+  >,
+  chainbase::multi_index_allocator< other_layout_item >
+>;
+
+class unique_key_item : public chainbase::object< 2, unique_key_item >
+{
+  CHAINBASE_OBJECT( unique_key_item );
+
+public:
+  CHAINBASE_DEFAULT_CONSTRUCTOR( unique_key_item )
+
+  uint64_t key = 0;
+};
+
+struct by_key;
+
+using unique_key_item_index = bmi::multi_index_container<
+  unique_key_item,
+  bmi::indexed_by<
+    bmi::ordered_unique< bmi::tag< chainbase::by_id >, bmi::const_mem_fun< unique_key_item, unique_key_item::id_type, &unique_key_item::get_id > >,
+    bmi::ordered_unique< bmi::tag< by_key >, bmi::member< unique_key_item, uint64_t, &unique_key_item::key > >
+  >,
+  chainbase::multi_index_allocator< unique_key_item >
+>;
+
+class unordered_item : public chainbase::object< 3, unordered_item >
+{
+  CHAINBASE_OBJECT( unordered_item );
+
+public:
+  CHAINBASE_DEFAULT_CONSTRUCTOR( unordered_item )
+
+  uint64_t key = 0;
+};
+
+// no ordered by_id index, as comment votes have
+using unordered_item_index = bmi::multi_index_container<
+  unordered_item,
+  bmi::indexed_by<
+    bmi::ordered_non_unique< bmi::tag< by_key >, bmi::member< unordered_item, uint64_t, &unordered_item::key > >
+  >,
+  chainbase::multi_index_allocator< unordered_item >
+>;
+
+struct keyed_hash
+{
+  size_t operator()( uint64_t key ) const { return std::hash< uint64_t >()( key ^ seed ); }
+  uint64_t seed = 0;
+};
+
+// the same objects in a container laid out differently, stored under the same name
+using hashed_layout_item_index = bmi::multi_index_container<
+  layout_item,
+  bmi::indexed_by<
+    bmi::ordered_unique< bmi::tag< chainbase::by_id >, bmi::const_mem_fun< layout_item, layout_item::id_type, &layout_item::get_id > >,
+    bmi::hashed_unique< bmi::member< layout_item, uint64_t, &layout_item::key >, keyed_hash >
+  >,
+  chainbase::multi_index_allocator< layout_item >
+>;
+
+// the same objects in a container of another type with the same size, stored under the same name
+using non_unique_layout_item_index = bmi::multi_index_container<
+  layout_item,
+  bmi::indexed_by<
+    bmi::ordered_non_unique< bmi::tag< chainbase::by_id >, bmi::const_mem_fun< layout_item, layout_item::id_type, &layout_item::get_id > >
+  >,
+  chainbase::multi_index_allocator< layout_item >
+>;
+
+using archived_keys = bmi::multi_index_container<
+  uint64_t,
+  bmi::indexed_by< bmi::ordered_unique< bmi::identity< uint64_t > > >,
+  boost::interprocess::allocator< uint64_t, boost::interprocess::managed_mapped_file::segment_manager >
+>;
+
+using hashed_archived_keys = bmi::multi_index_container<
+  uint64_t,
+  bmi::indexed_by< bmi::hashed_unique< bmi::identity< uint64_t >, keyed_hash > >,
+  boost::interprocess::allocator< uint64_t, boost::interprocess::managed_mapped_file::segment_manager >
+>;
+
+const auto replay_needed = []( const std::logic_error& e ) { return std::string( e.what() ).find( "A replay (or a snapshot load) is needed" ) != std::string::npos; };
+
+template< typename Index >
+void create_state_with_index( const chainbase::bfs::path& state_dir )
+{
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  db.add_index< Index >();
+  db.close();
+}
+
+/// What a first open leaves when it is interrupted after adding the index of layout_item and recording RecordedContainer
+/// as the layout of the index of other_layout_item, before constructing that index.
+template< typename RecordedContainer >
+void create_interrupted_state( const chainbase::bfs::path& state_dir )
+{
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  db.add_index< layout_item_index >();
+  chainbase::record_container_layout< RecordedContainer >( *db.get_segment_manager(), boost::core::demangle( typeid( other_layout_item ).name() ) );
+  db.close();
+}
+
+std::string read_file( const chainbase::bfs::path& path )
+{
+  std::ifstream file( path.string(), std::ios::binary );
+  return std::string( std::istreambuf_iterator< char >( file ), std::istreambuf_iterator< char >() );
+}
+
+const auto creation_interrupted = []( const std::logic_error& e )
+{
+  return replay_needed( e ) && std::string( e.what() ).find( "was not completely created: its first open did not complete (it was interrupted or failed)" ) != std::string::npos;
+};
+
+const auto lock_left_held = []( const std::logic_error& e )
+{
+  return replay_needed( e ) && std::string( e.what() ).find( "was left held by a process that was killed" ) != std::string::npos;
+};
+
+const auto other_index_is_missing = []( const std::logic_error& e )
+{
+  const std::string what = e.what();
+  return replay_needed( e ) && what.find( "The index " + boost::core::demangle( typeid( other_layout_item ).name() ) + " is not stored" ) != std::string::npos &&
+    what.find( "differs" ) == std::string::npos;
+};
+
+}
+
+FC_REFLECT( layout_item, (id)(key) )
+FC_REFLECT( other_layout_item, (id) )
+FC_REFLECT( unique_key_item, (id)(key) )
+FC_REFLECT( unordered_item, (id)(key) )
+
+CHAINBASE_SET_INDEX_TYPE( layout_item, layout_item_index )
+CHAINBASE_SET_INDEX_TYPE( unique_key_item, unique_key_item_index )
+CHAINBASE_SET_INDEX_TYPE( unordered_item, unordered_item_index )
+
+namespace {
+
+/// Checks that every id below up_to is found by id as the container holds it, removed ids included, and that the id
+/// table walks the objects in id order. For a container with an ordered by_id index that is the order it iterates in.
+template< typename Index >
+void check_lookups_by_id( const chainbase::database& db, uint32_t up_to )
+{
+  using object_type = typename Index::value_type;
+  using id_type = typename object_type::id_type;
+  const auto& index = db.get_index< Index >();
+  std::map< size_t, const object_type* > held;
+  for( const object_type& object : index.indices() )
+    held.emplace( object.get_id(), &object );
+  for( uint32_t i = 0; i < up_to; ++i )
+  {
+    const id_type id( i );
+    const auto found = held.find( i );
+    const object_type* expected = found == held.end() ? nullptr : found->second;
+    BOOST_REQUIRE_MESSAGE( db.find< object_type >( id ) == expected, "id " << i );
+    BOOST_REQUIRE_MESSAGE( ( db.find< object_type, chainbase::by_id >( id ) ) == expected, "id " << i );
+    BOOST_REQUIRE_MESSAGE( index.find( id ) == expected, "id " << i );
+  }
+  BOOST_REQUIRE( db.find< object_type >( id_type::null_id() ) == nullptr );
+
+  std::vector< const object_type* > in_id_order;
+  for( const auto& [ id, object ] : held )
+    in_id_order.push_back( object );
+  std::vector< const object_type* > walked;
+  for( const object_type& object : index.objects_by_id() )
+    walked.push_back( &object );
+  BOOST_REQUIRE( walked == in_id_order );
+  BOOST_REQUIRE( ( index.objects_by_id().back() ) == ( in_id_order.empty() ? nullptr : in_id_order.back() ) );
+}
+
+template< typename Object >
+void create_items( chainbase::database& db, uint32_t count )
+{
+  for( uint32_t i = 0; i < count; ++i )
+    db.create< Object >( [&]( Object& item ) { item.key = i; } );
+}
+
+/// Changes the objects of Index in every way that adds them to or erases them from the container, checking lookups by
+/// id and walks in id order after each change. EraseTag names an index whose iterator erases an object directly.
+template< typename Index, typename EraseTag >
+void check_lookups_by_id_through_changes()
+{
+  using object_type = typename Index::value_type;
+  using id_type = typename object_type::id_type;
+  using id_table = typename chainbase::generic_index< Index >::id_table_type;
+  constexpr uint32_t page = id_table::page_size;
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  chainbase::database db;
+  db.open( state_dir, 0, 16 * STATE_FILE_SIZE );
+  db.add_index< Index >();
+  check_lookups_by_id< Index >( db, page );
+
+  create_items< object_type >( db, 3 * page );
+  check_lookups_by_id< Index >( db, 4 * page );
+
+  {
+    // removes a whole page of ids and objects next to it, modifies some, creates new ones, then undoes it all
+    auto session = db.start_undo_session();
+    for( uint32_t i = page - 1; i <= 2 * page; ++i )
+      db.remove( db.get< object_type >( id_type( i ) ) );
+    db.modify( db.get< object_type >( id_type( 3 ) ), []( object_type& item ) { item.key += 1000000; } );
+    create_items< object_type >( db, 10 );
+    db.remove( db.get< object_type >( id_type( 3 * page + 5 ) ) );
+    BOOST_REQUIRE( db.find< object_type >( id_type( page + 1 ) ) == nullptr );
+    BOOST_REQUIRE( db.find< object_type >( id_type( 3 * page + 4 ) ) != nullptr );
+    check_lookups_by_id< Index >( db, 4 * page );
+    session.undo();
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( page + 1 ) ) != nullptr );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 3 * page ) ) == nullptr );
+  BOOST_CHECK_EQUAL( db.get< object_type >( id_type( 3 ) ).key, 3u );
+
+  {
+    // two sessions squashed into one: the second removes an object the first created and one that existed before
+    auto outer = db.start_undo_session();
+    create_items< object_type >( db, 3 );
+    db.remove( db.get< object_type >( id_type( 7 ) ) );
+    auto inner = db.start_undo_session();
+    db.remove( db.get< object_type >( id_type( 3 * page + 1 ) ) );
+    db.remove( db.get< object_type >( id_type( 8 ) ) );
+    create_items< object_type >( db, 2 );
+    inner.squash();
+    check_lookups_by_id< Index >( db, 4 * page );
+    outer.undo();
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 8 ) ) != nullptr );
+
+  {
+    // kept changes stay found by id after the session is committed
+    auto session = db.start_undo_session();
+    db.remove( db.get< object_type >( id_type( 9 ) ) );
+    create_items< object_type >( db, 1 );
+    session.push();
+    db.commit( db.revision() );
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 9 ) ) == nullptr );
+
+  // removal by an iterator of an index of the container
+  auto& mutable_index = db.get_mutable_index< Index >();
+  mutable_index.template erase< EraseTag >( db.get_index< Index, EraseTag >().iterator_to( db.get< object_type >( id_type( 10 ) ) ) );
+  BOOST_REQUIRE( db.find< object_type >( id_type( 10 ) ) == nullptr );
+  check_lookups_by_id< Index >( db, 4 * page );
+
+  // the highest ids are removed, leaving the last page of the table empty
+  for( uint32_t i = 3 * page; i < 3 * page + 3; ++i )
+  {
+    if( const object_type* object = db.find< object_type >( id_type( i ) ) )
+      db.remove( *object );
+  }
+  check_lookups_by_id< Index >( db, 4 * page );
+  BOOST_REQUIRE_EQUAL( size_t( db.get_index< Index >().objects_by_id().back()->get_id() ), size_t( 3 * page - 1 ) );
+
+  // the table stays valid when the segment is mapped again, and when the state is opened again
+  db.resize( 32 * STATE_FILE_SIZE );
+  check_lookups_by_id< Index >( db, 4 * page );
+  db.close();
+
+  chainbase::database reopened;
+  reopened.open( state_dir, 0, 32 * STATE_FILE_SIZE );
+  reopened.add_index< Index >();
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  BOOST_CHECK_EQUAL( reopened.get< object_type >( id_type( 2 * page + 1 ) ).key, 2 * page + 1 );
+
+  // as a snapshot load clears an index before it fills it again
+  reopened.get_abstract_index_cntr().front()->clear();
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  BOOST_CHECK( reopened.find< object_type >( id_type( 0 ) ) == nullptr );
+  create_items< object_type >( reopened, 2 );
+  check_lookups_by_id< Index >( reopened, 4 * page );
+  reopened.close();
+}
 
 }
 
@@ -504,6 +820,338 @@ BOOST_AUTO_TEST_CASE( index_key_snapshot_copies_every_kind_of_index_key )
   items.modify( items.begin(), []( keyed_item& i ){ ++i.score; } );
   BOOST_CHECK( keys_snapshot::take( items, item ) != keys );
   BOOST_CHECK( std::get< 4 >( keys_snapshot::take( items, item ) ) == std::make_tuple( 7u, uint64_t( 10 ) ) );
+}
+
+BOOST_AUTO_TEST_CASE( index_is_reopened_by_the_build_that_laid_it_out )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_CHECK_NO_THROW( db.add_index< layout_item_index >() );
+  db.close();
+
+  chainbase::database reader;
+  reader.open( state_dir, chainbase::database::read_only_storage );
+  BOOST_CHECK_NO_THROW( reader.add_index< layout_item_index >() );
+  reader.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_laid_out_differently_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+  // The stored container really has another size, which Boost.Interprocess asserts against in a typed find (the stored
+  // bytes have to be a multiple of the type's size). With Boost asserts enabled (a Debug build), this aborts unless the
+  // recorded layout is read before the container is looked up as hashed_layout_item_index.
+  static_assert( sizeof( chainbase::generic_index< layout_item_index > ) % sizeof( chainbase::generic_index< hashed_layout_item_index > ) != 0 );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_CHECK_EXCEPTION( db.add_index< hashed_layout_item_index >(), chainbase::container_layout_mismatch, replay_needed );
+  db.close();
+
+  chainbase::database reader;
+  reader.open( state_dir, chainbase::database::read_only_storage );
+  BOOST_CHECK_EXCEPTION( reader.add_index< hashed_layout_item_index >(), chainbase::container_layout_mismatch, replay_needed );
+  reader.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_of_another_type_with_the_same_size_is_refused )
+{
+  static_assert( sizeof( chainbase::generic_index< layout_item_index > ) == sizeof( chainbase::generic_index< non_unique_layout_item_index > ) );
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_CHECK_EXCEPTION( db.add_index< non_unique_layout_item_index >(), chainbase::container_layout_mismatch, replay_needed );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_of_another_size_with_the_same_type_name_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  // what a build leaves whose container has the same type name, but a member of another size (a seeded hasher)
+  const std::string index_name = boost::core::demangle( typeid( layout_item ).name() );
+  auto* stored = db.get_segment_manager()->find< chainbase::container_layout >( ( index_name + "::layout" ).c_str() ).first;
+  BOOST_REQUIRE( stored != nullptr );
+  static_assert( sizeof( chainbase::container_layout ) == 2 * sizeof( uint64_t ) );
+  uint64_t fields[ 2 ];
+  std::memcpy( fields, stored, sizeof( fields ) );
+  BOOST_REQUIRE_EQUAL( fields[ 0 ], sizeof( chainbase::generic_index< layout_item_index > ) + sizeof( chainbase::generic_index< layout_item_index >::id_table_type ) );
+  fields[ 0 ] += sizeof( uint64_t );
+  std::memcpy( static_cast< void* >( stored ), fields, sizeof( fields ) );
+
+  BOOST_CHECK_EXCEPTION( db.add_index< layout_item_index >(), chainbase::container_layout_mismatch, replay_needed );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_recorded_without_its_id_table_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  // what a build that kept no id table next to the container records: the layout of the container alone
+  const std::string index_name = boost::core::demangle( typeid( layout_item ).name() );
+  auto* stored = db.get_segment_manager()->find< chainbase::container_layout >( ( index_name + "::layout" ).c_str() ).first;
+  BOOST_REQUIRE( stored != nullptr );
+  *stored = chainbase::container_layout::of< chainbase::generic_index< layout_item_index > >();
+
+  BOOST_CHECK_EXCEPTION( db.add_index< layout_item_index >(), chainbase::container_layout_mismatch, replay_needed );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_without_recorded_layout_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  // what a build that did not record layouts leaves
+  const std::string index_name = boost::core::demangle( typeid( layout_item ).name() );
+  BOOST_REQUIRE( db.get_segment_manager()->destroy< chainbase::container_layout >( ( index_name + "::layout" ).c_str() ) );
+  BOOST_CHECK_EXCEPTION( db.add_index< layout_item_index >(), std::logic_error, replay_needed );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( index_is_created_when_only_its_layout_is_recorded )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  {
+    // what a first open interrupted between recording the layout and constructing the index leaves
+    chainbase::database db;
+    db.open( state_dir, 0, STATE_FILE_SIZE );
+    chainbase::record_container_layout< chainbase::generic_index< layout_item_index > >( *db.get_segment_manager(),
+      boost::core::demangle( typeid( layout_item ).name() ) );
+    db.close();
+  }
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_CHECK_NO_THROW( db.add_index< layout_item_index >() );
+  db.close();
+
+  chainbase::database reader;
+  reader.open( state_dir, chainbase::database::read_only_storage );
+  BOOST_CHECK_NO_THROW( reader.add_index< layout_item_index >() );
+  reader.close();
+}
+
+BOOST_AUTO_TEST_CASE( interrupted_first_open_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_interrupted_state< chainbase::generic_index< other_layout_item_index > >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_REQUIRE_NO_THROW( db.add_index< layout_item_index >() );
+  BOOST_CHECK_EXCEPTION( db.add_index< other_layout_item_index >(), chainbase::index_set_mismatch, other_index_is_missing );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( state_whose_creation_did_not_complete_is_refused )
+{
+  // as an open is left when its process is killed before any index is stored (its environment holds no version or
+  // plugins either), while indexes are stored, and once all of them are stored
+  for( int stored_indexes : { 0, 1, 2 } )
+  {
+    BOOST_TEST_MESSAGE( "indexes stored: " << stored_indexes );
+    fc::temp_directory dir( hive::utilities::temp_directory_path() );
+    const auto state_dir = shared_memory_dir( dir );
+    const auto state_file = state_dir / "shared_memory.bin";
+    {
+      chainbase::database creator;
+      creator.open( state_dir, chainbase::database::track_creation, STATE_FILE_SIZE );
+      if( stored_indexes > 0 )
+        creator.add_index< layout_item_index >();
+      if( stored_indexes > 1 )
+        creator.add_index< other_layout_item_index >();
+      creator.close();
+    }
+    const std::string created = read_file( state_file );
+
+    const std::string version = R"({"version":{"node_type":"testnet"}})";
+    const helpers::environment_extension_resources environment_extension( version, { "chain" }, []( const std::string& ) {} );
+    // also by an open that would grow the file first
+    for( uint32_t flags : { 0u, uint32_t( chainbase::database::track_creation ) } )
+    {
+      chainbase::database db;
+      BOOST_CHECK_EXCEPTION( db.open( state_dir, flags, 2 * STATE_FILE_SIZE, nullptr, &environment_extension ), chainbase::incomplete_state, creation_interrupted );
+    }
+    chainbase::database reader;
+    BOOST_CHECK_EXCEPTION( reader.open( state_dir, chainbase::database::read_only_storage ), chainbase::incomplete_state, creation_interrupted );
+    BOOST_CHECK( read_file( state_file ) == created );
+  }
+}
+
+BOOST_AUTO_TEST_CASE( state_whose_creation_completed_opens )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  {
+    chainbase::database creator;
+    creator.open( state_dir, chainbase::database::track_creation, STATE_FILE_SIZE );
+    creator.add_index< layout_item_index >();
+    // a creation that grows the state is not refused by its own mark
+    BOOST_REQUIRE_NO_THROW( creator.resize( 2 * STATE_FILE_SIZE ) );
+    creator.complete_creation();
+    creator.close();
+  }
+
+  for( uint32_t flags : { 0u, uint32_t( chainbase::database::track_creation ), uint32_t( chainbase::database::read_only_storage ) } )
+  {
+    chainbase::database db;
+    BOOST_REQUIRE_NO_THROW( db.open( state_dir, flags, STATE_FILE_SIZE ) );
+    BOOST_CHECK_NO_THROW( db.add_index< layout_item_index >() );
+    BOOST_CHECK_NO_THROW( db.complete_creation() );
+    db.close();
+  }
+}
+
+BOOST_AUTO_TEST_CASE( state_locked_by_a_killed_process_is_refused )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  create_state_with_index< layout_item_index >( state_dir );
+
+  const pid_t pid = ::fork();
+  BOOST_REQUIRE( pid >= 0 );
+  if( pid == 0 )
+  {
+    // the test framework's handler would report the signal and carry on running the tests in this process
+    ::signal( SIGALRM, SIG_DFL );
+    ::alarm( 60 );
+    try
+    {
+      chainbase::database db;
+      db.open( state_dir, 0, STATE_FILE_SIZE );
+      // dies holding the segment's lock, as a process killed inside an index construction does
+      auto die = []() { ::_exit( 0 ); };
+      db.get_segment_manager()->atomic_func( die );
+    }
+    catch( ... )
+    {
+    }
+    ::_exit( 2 );
+  }
+  int status = 0;
+  BOOST_REQUIRE_EQUAL( ::waitpid( pid, &status, 0 ), pid );
+  BOOST_REQUIRE( WIFEXITED( status ) && WEXITSTATUS( status ) == 0 );
+
+  const auto state_file = state_dir / "shared_memory.bin";
+  const std::string left = read_file( state_file );
+
+  // refused before the file is grown, and the same way on every later open, leaving the file as it is
+  chainbase::database db;
+  BOOST_CHECK_EXCEPTION( db.open( state_dir, 0, 2 * STATE_FILE_SIZE ), chainbase::incomplete_state, lock_left_held );
+  chainbase::database reader;
+  BOOST_CHECK_EXCEPTION( reader.open( state_dir, chainbase::database::read_only_storage ), chainbase::incomplete_state, lock_left_held );
+  BOOST_CHECK_EXCEPTION( db.open( state_dir, 0, STATE_FILE_SIZE ), chainbase::incomplete_state, lock_left_held );
+  BOOST_CHECK( read_file( state_file ) == left );
+}
+
+BOOST_AUTO_TEST_CASE( layout_recorded_for_a_missing_index_is_reported_as_missing )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  const auto state_dir = shared_memory_dir( dir );
+  // the layout is not the one of the running build, but there is no container to read through it
+  create_interrupted_state< chainbase::generic_index< layout_item_index > >( state_dir );
+
+  chainbase::database db;
+  db.open( state_dir, 0, STATE_FILE_SIZE );
+  BOOST_REQUIRE_NO_THROW( db.add_index< layout_item_index >() );
+  BOOST_CHECK_EXCEPTION( db.add_index< other_layout_item_index >(), chainbase::index_set_mismatch, other_index_is_missing );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( named_container_layout_is_verified )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  chainbase::database db;
+  db.open( shared_memory_dir( dir ), 0, STATE_FILE_SIZE );
+  auto& segment_manager = *db.get_segment_manager();
+
+  // neither the container nor its layout is stored yet
+  BOOST_CHECK( !chainbase::verify_container_layout< archived_keys >( segment_manager, "archive" ) );
+
+  // a layout recorded without its container, even another one, does not stand for a stored container
+  chainbase::record_container_layout< hashed_archived_keys >( segment_manager, "archive" );
+  BOOST_CHECK( !chainbase::verify_container_layout< archived_keys >( segment_manager, "archive" ) );
+  BOOST_REQUIRE( segment_manager.destroy< chainbase::container_layout >( "archive::layout" ) );
+
+  // a container stored without its layout, as a build that did not record layouts leaves it
+  segment_manager.construct< archived_keys >( "archive" )( archived_keys::allocator_type( &segment_manager ) );
+  BOOST_CHECK_EXCEPTION( chainbase::verify_container_layout< archived_keys >( segment_manager, "archive" ), chainbase::container_layout_mismatch, replay_needed );
+
+  chainbase::record_container_layout< archived_keys >( segment_manager, "archive" );
+  BOOST_CHECK( chainbase::verify_container_layout< archived_keys >( segment_manager, "archive" ) );
+  BOOST_CHECK_EXCEPTION( chainbase::verify_container_layout< hashed_archived_keys >( segment_manager, "archive" ), chainbase::container_layout_mismatch, replay_needed );
+  BOOST_CHECK( !( chainbase::container_layout::of< archived_keys >() == chainbase::container_layout::of< hashed_archived_keys >() ) );
+
+  // the types of the members of a wrapper are part of its layout
+  BOOST_CHECK( !( chainbase::container_layout::of< layout_item, archived_keys >() == chainbase::container_layout::of< layout_item, hashed_archived_keys >() ) );
+  BOOST_CHECK( !( chainbase::container_layout::of< layout_item, archived_keys >() == chainbase::container_layout::of< layout_item >() ) );
+  db.close();
+}
+
+BOOST_AUTO_TEST_CASE( lookup_by_id_agrees_with_the_ordered_index )
+{
+  check_lookups_by_id_through_changes< layout_item_index, chainbase::by_id >();
+}
+
+BOOST_AUTO_TEST_CASE( index_without_an_ordered_by_id_index_is_looked_up_and_walked_by_id )
+{
+  check_lookups_by_id_through_changes< unordered_item_index, by_key >();
+}
+
+BOOST_AUTO_TEST_CASE( object_erased_by_a_failed_modify_is_not_found_by_id )
+{
+  fc::temp_directory dir( hive::utilities::temp_directory_path() );
+  chainbase::database db;
+  db.open( shared_memory_dir( dir ), 0, STATE_FILE_SIZE );
+  db.add_index< unique_key_item_index >();
+  for( uint64_t key : { 1, 2, 3 } )
+    db.create< unique_key_item >( [&]( unique_key_item& item ) { item.key = key; } );
+  const unique_key_item::id_type second( 1 );
+  const unique_key_item::id_type third( 2 );
+
+  const auto taking_a_used_key = []( unique_key_item& item ) { item.key = 1; };
+  {
+    // Boost erases an element whose new key collides with another one; undo brings it back
+    auto session = db.start_undo_session();
+    BOOST_CHECK_THROW( db.modify( db.get< unique_key_item >( second ), taking_a_used_key ), std::logic_error );
+    BOOST_REQUIRE_EQUAL( db.count< unique_key_item >(), 2u );
+    BOOST_CHECK( db.find< unique_key_item >( second ) == nullptr );
+    BOOST_CHECK( ( db.find< unique_key_item, chainbase::by_id >( second ) ) == nullptr );
+    session.undo();
+  }
+  BOOST_REQUIRE_EQUAL( db.count< unique_key_item >(), 3u );
+  BOOST_REQUIRE( db.find< unique_key_item >( second ) != nullptr );
+  BOOST_CHECK_EQUAL( db.get< unique_key_item >( second ).key, 2u );
+  const auto& ordered = db.get_index< unique_key_item_index, chainbase::by_id >();
+  BOOST_CHECK( db.find< unique_key_item >( second ) == &*ordered.find( second ) );
+
+  BOOST_CHECK_THROW( db.modify( db.get< unique_key_item >( third ), taking_a_used_key ), std::logic_error );
+  BOOST_CHECK( db.find< unique_key_item >( third ) == nullptr );
+  BOOST_CHECK( db.find< unique_key_item >( second ) != nullptr );
+  db.close();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

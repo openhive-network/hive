@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <graphene/net/config.hpp>
 #include <graphene/net/node.hpp>
 #include <graphene/net/peer_connection.hpp>
 #include <graphene/net/peer_database.hpp>
@@ -7,6 +8,7 @@
 #include <hive/utilities/tempdir.hpp>
 
 #include <fc/filesystem.hpp>
+#include <fc/io/json.hpp>
 
 #include <boost/asio/error.hpp>
 #include <boost/system/system_error.hpp>
@@ -59,6 +61,25 @@ BOOST_AUTO_TEST_CASE( first_recorded_reason_is_kept )
   const std::string recorded = peer->connection_closed_error->to_string();
   BOOST_CHECK_NE( recorded.find( "Peer rejected our connection, reason: already connected" ), std::string::npos );
   BOOST_CHECK_EQUAL( recorded.find( "Peer disconnected us" ), std::string::npos );
+}
+
+/// A remote reason text is cut when it is recorded as the closing reason, and so in the peer record made from it
+BOOST_AUTO_TEST_CASE( long_remote_reason_is_recorded_cut )
+{
+  auto peer = peer_connection::make_shared( nullptr );
+  const std::string reason = "full " + std::string( 2 * 1024 * 1024, 'r' );
+  peer->record_connection_closed_error( fc::exception( FC_LOG_MESSAGE( info, "Peer rejected our connection, reason: ${reason}",
+                                                                       ( reason ) ) ), true );
+
+  BOOST_REQUIRE( peer->connection_closed_error );
+  const size_t max_text = GRAPHENE_NET_MAXIMUM_PEER_ERROR_TEXT_LENGTH + GRAPHENE_NET_MAXIMUM_PEER_ERROR_FIELD_LENGTH + 1;
+  const std::string recorded = peer->connection_closed_error->to_string();
+  BOOST_CHECK_NE( recorded.find( "Peer rejected our connection, reason: full rrr" ), std::string::npos );
+  BOOST_CHECK_LE( recorded.size(), max_text );
+  const potential_peer_record record = record_after_close( *peer );
+  BOOST_REQUIRE( record.last_error );
+  BOOST_CHECK_LE( record.last_error->to_string().size(), max_text );
+  BOOST_CHECK_LE( fc::json::to_string( fc::variant( *record.last_error ) ).size(), 2 * max_text );
 }
 
 /// Disconnecting a peer on purpose records why; that reason, not the generic "lost connection to peer",

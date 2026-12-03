@@ -32,6 +32,8 @@
 
 #include <hive/chain/database.hpp>
 #include <hive/chain/database_authority_getter.hpp>
+#include <hive/chain/database_exceptions.hpp>
+#include <hive/chain/fork_database.hpp>
 #include <hive/chain/notifications.hpp>
 #include <hive/chain/detail/state/account_object.hpp>
 #include <hive/chain/detail/state/block_summary_object.hpp>
@@ -98,9 +100,12 @@
 #include "../db_fixture/clean_database_fixture.hpp"
 
 #include <boost/scope_exit.hpp>
+#include <boost/signals2/connection.hpp>
+#include <boost/signals2/shared_connection_block.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -920,7 +925,7 @@ BOOST_AUTO_TEST_CASE( chain_object_size )
   BOOST_CHECK_EQUAL( sizeof( comment_cashout_ex_object ), 64u ); //all comments up to HF19, later not used
   BOOST_CHECK_EQUAL( sizeof( comment_cashout_ex_index::MULTIINDEX_NODE_TYPE ), 128u );
   BOOST_CHECK_EQUAL( sizeof( comment_vote_object ), 40u ); //at most <7d> of votes on unpaid comments
-  BOOST_CHECK_EQUAL( sizeof( comment_vote_index::MULTIINDEX_NODE_TYPE ), 104u );
+  BOOST_CHECK_EQUAL( sizeof( comment_vote_index::MULTIINDEX_NODE_TYPE ), 72u );
   BOOST_CHECK_EQUAL( sizeof( convert_request_object ), 24u ); //at most <3.5d> of conversion requests
   BOOST_CHECK_EQUAL( sizeof( convert_request_index::MULTIINDEX_NODE_TYPE ), 120u );
   BOOST_CHECK_EQUAL( sizeof( collateralized_convert_request_object ), 32u ); //at most <3.5d> of conversion requests
@@ -971,6 +976,151 @@ BOOST_AUTO_TEST_CASE( chain_object_size )
 
   BOOST_CHECK_EQUAL( sizeof( full_transaction_type ), 480 ); //not a chain object but potentially very numerous
 
+}
+
+BOOST_AUTO_TEST_CASE( seeded_index_hashers )
+{
+  std::vector< account_name_type > names;
+  std::vector< comment_object::author_and_permlink_hash_type > permlink_keys;
+  for( int i = 0; i < 64; ++i )
+  {
+    names.emplace_back( "name" + std::to_string( i ) );
+    permlink_keys.emplace_back( fc::ripemd160::hash( "permlink" + std::to_string( i ) ) );
+  }
+  const auto hashes_of = []( const auto& hasher, const auto& keys )
+  {
+    std::vector< size_t > hashes;
+    for( const auto& key : keys )
+      hashes.push_back( hasher( key ) );
+    return hashes;
+  };
+
+  // each newly created index default-constructs its hasher, so two of them place the same keys differently
+  const account_name_hash name_hash_a, name_hash_b;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( name_hash_b, names ) );
+  const author_and_permlink_hash_hasher permlink_hash_a, permlink_hash_b;
+  BOOST_CHECK( hashes_of( permlink_hash_a, permlink_keys ) != hashes_of( permlink_hash_b, permlink_keys ) );
+
+  // the hasher is stored by value in its index, and a copy keeps the seed, so placement stays the same for its lifetime
+  const account_name_hash name_hash_copy = name_hash_a;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) == hashes_of( name_hash_copy, names ) );
+  const author_and_permlink_hash_hasher permlink_hash_copy = permlink_hash_a;
+  BOOST_CHECK( hashes_of( permlink_hash_a, permlink_keys ) == hashes_of( permlink_hash_copy, permlink_keys ) );
+
+  // equal keys built separately hash equally
+  BOOST_CHECK_EQUAL( name_hash_a( account_name_type( std::string( "alice" ) ) ), name_hash_a( account_name_type( std::string( "ali" ) + "ce" ) ) );
+  BOOST_CHECK_EQUAL( permlink_hash_a( fc::ripemd160::hash( std::string( "permlink0" ) ) ), hashes_of( permlink_hash_a, permlink_keys ).front() );
+
+  // the hash is not just the leading bytes of the key, which an author can choose by searching permlinks
+  size_t leading_bytes;
+  std::memcpy( &leading_bytes, permlink_keys.front()._hash, sizeof( leading_bytes ) );
+  BOOST_CHECK_NE( permlink_hash_a( permlink_keys.front() ), leading_bytes );
+}
+
+BOOST_AUTO_TEST_CASE( ripemd160_vectors_and_comment_keys )
+{
+  // RIPEMD-160 reference vectors (Dobbertin, Bosselaers, Preneel)
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string() ).str(), "9c1185a5c5e9fc54612808977ee8f548b2258d31" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "abc" ) ).str(), "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "message digest" ) ).str(), "5d0689ef49d2fae572b881b123a85ffa21595f36" );
+
+  const account_id_type author_5( oid< account_object >( 5 ) );
+  const account_id_type author_6( oid< account_object >( 6 ) );
+  const account_id_type author_123456( oid< account_object >( 123456 ) );
+  const std::string long_permlink = "re-a-long-permlink-that-crosses-the-sixty-four-byte-block-boundary-20261201t000000z";
+
+  // the key of a comment is ripemd160 of "<permlink>@<author id>"; repeated, alternating and
+  // partially matching keys must all give that value, whatever was computed just before
+  const std::vector< std::tuple< account_id_type, std::string, std::string > > keys = {
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "ipsum", "d781e5f76bae2d6ca8bc10110d6d44c73d63c038" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+  };
+  for( const auto& [ author, permlink, expected ] : keys )
+  {
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ).str(), expected );
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ),
+      fc::ripemd160::hash( permlink + "@" + std::to_string( author ) ) );
+  }
+}
+
+BOOST_AUTO_TEST_CASE( seeded_process_local_hashers )
+{
+  // per-process containers keyed by user-influenced values: the pending custom op counter (account names)
+  // and the fork database (block ids received from peers)
+  using custom_op_count_hash = decltype( database::_pending_tx_custom_op_count )::hasher;
+  std::vector< account_name_type > names;
+  std::vector< block_id_type > block_ids;
+  for( int i = 0; i < 64; ++i )
+  {
+    names.emplace_back( "name" + std::to_string( i ) );
+    block_ids.emplace_back( fc::ripemd160::hash( "block" + std::to_string( i ) ) );
+  }
+  const auto hashes_of = []( const auto& hasher, const auto& keys )
+  {
+    std::vector< size_t > hashes;
+    for( const auto& key : keys )
+      hashes.push_back( hasher( key ) );
+    return hashes;
+  };
+
+  const custom_op_count_hash name_hash_a, name_hash_b;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( name_hash_b, names ) );
+  const fork_database::block_id_hash block_hash_a, block_hash_b;
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) != hashes_of( block_hash_b, block_ids ) );
+
+  // the old unseeded hashes were computable from the key alone
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( std::hash< account_name_type >(), names ) );
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) != hashes_of( std::hash< fc::ripemd160 >(), block_ids ) );
+
+  // a copy keeps the seed and equal keys hash equally, so lookups find what was inserted
+  const fork_database::block_id_hash block_hash_copy = block_hash_a;
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) == hashes_of( block_hash_copy, block_ids ) );
+  BOOST_CHECK_EQUAL( block_hash_a( fc::ripemd160::hash( std::string( "block0" ) ) ), hashes_of( block_hash_a, block_ids ).front() );
+
+  decltype( database::_pending_tx_custom_op_count ) counter;
+  for( size_t i = 0; i < names.size(); ++i )
+    counter[ names[i] ] = static_cast< uint8_t >( i );
+  BOOST_REQUIRE_EQUAL( counter.size(), names.size() );
+  for( size_t i = 0; i < names.size(); ++i )
+    BOOST_CHECK_EQUAL( size_t( counter.at( account_name_type( "name" + std::to_string( i ) ) ) ), i );
+}
+
+BOOST_AUTO_TEST_CASE( seeded_pending_transaction_index )
+{
+  // ids sharing their first 8 bytes, which is all std::hash< fc::ripemd160 > looks at
+  const uint32_t count = 100000;
+  using pending_tx_index = decltype( database::_pending_tx_index );
+  pending_tx_index index;
+  for( uint32_t n = 0; n < count; ++n )
+  {
+    transaction_id_type id;
+    id._hash[ 0 ] = 0x12345678;
+    id._hash[ 1 ] = 0x9abcdef0;
+    id._hash[ 2 ] = n;
+    id._hash[ 3 ] = ~n;
+    id._hash[ 4 ] = n * 2654435761u;
+    BOOST_REQUIRE( index.insert( id ).second );
+  }
+  BOOST_REQUIRE_EQUAL( index.size(), count );
+  size_t fullest = 0;
+  for( size_t bucket = 0; bucket < index.bucket_count(); ++bucket )
+    fullest = std::max( fullest, index.bucket_size( bucket ) );
+  // a random hash puts about ten in the fullest bucket, the leading bytes all of them in one
+  BOOST_CHECK_LE( fullest, 64u );
+
+  // each set draws its own seed; a copy keeps it, so lookups find what was inserted
+  const pending_tx_index::hasher hash_a, hash_b;
+  const pending_tx_index::hasher hash_copy = hash_a;
+  const transaction_id_type id = fc::ripemd160::hash( std::string( "transaction" ) );
+  BOOST_CHECK_NE( hash_a( id ), hash_b( id ) );
+  BOOST_CHECK_EQUAL( hash_a( id ), hash_copy( id ) );
+  BOOST_CHECK( index.find( *index.begin() ) != index.end() );
 }
 
 BOOST_AUTO_TEST_CASE( fc_static_variant_alignment )
@@ -3725,6 +3875,223 @@ BOOST_AUTO_TEST_CASE( genesis_keyauths )
     }
 
     BOOST_REQUIRE_EQUAL( rows.size(), 5 * all_roles.size() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_run_in_group_order, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx -5" ), *db_plugin, -5 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+
+    const std::vector< std::string > expected = { "pre_tx -5", "pre_tx 1",
+      "pre_op -1", "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0",
+      "post_tx -1", "post_tx 1a", "post_tx 1b" };
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handler_exception_stops_emit, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    bool fail_hard = true;
+    auto first = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() != operation::tag< transfer_to_vesting_operation >::value )
+        return;
+      calls.push_back( "first" );
+      if( fail_hard )
+        HIVE_ASSERT( false, plugin_exception, "plugin failure" );
+      FC_ASSERT( false, "ordinary failure" );
+    }, *db_plugin, 0 );
+    auto second = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+        calls.push_back( "second" );
+    }, *db_plugin, 1 );
+    BOOST_SCOPE_EXIT( &first, &second )
+    {
+      hive::utilities::disconnect_signal( first );
+      hive::utilities::disconnect_signal( second );
+    } BOOST_SCOPE_EXIT_END
+
+    // a plugin_exception leaves the emit and fails the transaction
+    const auto vests_before = db->get_account( HIVE_INIT_MINER_NAME ).get_vesting();
+    HIVE_REQUIRE_THROW( vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) ), plugin_exception );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() == vests_before );
+
+    // any other exception also skips the remaining handlers, but is only logged
+    calls.clear();
+    fail_hard = false;
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() > vests_before );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_connect_and_disconnect, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    database::signal_connection_ptr late, self, removed, kept;
+    boost::signals2::connection late_handle;
+    BOOST_SCOPE_EXIT( &late, &late_handle, &self, &removed, &kept )
+    {
+      late_handle.disconnect();
+      hive::utilities::disconnect_signal( late );
+      hive::utilities::disconnect_signal( self );
+      hive::utilities::disconnect_signal( removed );
+      hive::utilities::disconnect_signal( kept );
+    } BOOST_SCOPE_EXIT_END
+
+    // a handler connected during an emit is called from the next emit on
+    self = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& )
+    {
+      calls.push_back( "self" );
+      if( !late )
+        late = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "late" ); }, *db_plugin, 2 );
+      else
+        self->disconnect(); // disconnecting itself during an emit; the rest of the emit goes on
+    }, *db_plugin, 0 );
+    removed = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "removed" ); }, *db_plugin, 1 );
+    kept = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "kept" ); }, *db_plugin, 1 );
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept" } ) );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept", "late" } ) );
+    BOOST_REQUIRE( !self->connected() );
+
+    calls.clear();
+    hive::utilities::disconnect_signal( removed );
+    BOOST_REQUIRE( !removed );
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+    BOOST_REQUIRE( kept->connected() );
+
+    // a connection dropped without disconnecting leaves the handler connected, as it did with signals2
+    calls.clear();
+    late_handle = *late;
+    late.reset();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_blocked_connection, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    // in each notification "1a" is the handler that gets blocked; "0" and "1b" sit before and after it
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 0" ), *db_plugin, 0 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    const std::vector< std::string > all = { "pre_tx 0", "pre_tx 1a", "pre_tx 1b",
+      "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0", "post_op 1a", "post_op 1b",
+      "post_tx 0", "post_tx 1a", "post_tx 1b" };
+    auto all_but = [&]( const std::vector< std::string >& skipped )
+    {
+      std::vector< std::string > result;
+      std::copy_if( all.begin(), all.end(), std::back_inserter( result ),
+        [&]( const std::string& name ) { return std::find( skipped.begin(), skipped.end(), name ) == skipped.end(); } );
+      return result;
+    };
+
+    std::vector< boost::signals2::shared_connection_block > blocks;
+    for( size_t i = 0; i < 4; ++i )
+      blocks.emplace_back( *connections[i] );
+    for( size_t i = 0; i < 4; ++i )
+    {
+      BOOST_REQUIRE( connections[i]->blocked() );
+      BOOST_REQUIRE( !connections[i+4]->blocked() );
+    }
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    auto expected = all_but( { "pre_tx 1a", "pre_op 1a", "post_op 1a", "post_tx 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    for( auto& block : blocks )
+      block.unblock();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
+
+    // blocked again (as sql_serializer does between blocks), then released by the block's destruction
+    calls.clear();
+    blocks[1].block();
+    {
+      boost::signals2::shared_connection_block scoped( *connections[2] );
+      vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    }
+    expected = all_but( { "pre_op 1a", "post_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    expected = all_but( { "pre_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    blocks.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 5 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
   }
   FC_LOG_AND_RETHROW()
 }

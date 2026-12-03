@@ -3,6 +3,9 @@ include:
 
 variables:
   TOTAL_NUMBER_OF_BLOCKS_TO_PROCESS: 97000000
+  # ccc's base.gitlab-ci.yml default (docs/runner-trust.md there): the protected instance
+  # variable RUNNER_TRUST=trusted overrides it on protected refs.
+  RUNNER_TRUST: "untrusted"
 
 block-conversion:
   extends: .block-conversion-job-template

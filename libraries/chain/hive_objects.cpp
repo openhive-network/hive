@@ -11,7 +11,37 @@
 
 namespace hive { namespace chain {
 
-// comment_object helper
+// comment_object helpers
+comment_object::author_and_permlink_hash_type comment_object::compute_author_and_permlink_hash(
+  account_id_type author_account_id, const std::string& permlink )
+{
+  // One operation looks its comment up several times in a row: a vote in its evaluator, then in
+  // every handler of its effective_comment_vote_operation (supplement_operation, reputation, HAF).
+  // The hash is a pure function of the key, so the last one computed on this thread is reused.
+  struct last_computed_t
+  {
+    bool                          valid = false;
+    account_id_type               author;
+    std::string                   permlink;
+    author_and_permlink_hash_type hash;
+  };
+  static thread_local last_computed_t last;
+
+  if( last.valid && last.author == author_account_id && last.permlink == permlink )
+    return last.hash;
+
+  const std::string author_suffix = "@" + std::to_string( author_account_id );
+  fc::ripemd160::encoder encoder;
+  encoder.write( permlink.data(), permlink.size() );
+  encoder.write( author_suffix.data(), author_suffix.size() );
+
+  last.hash = encoder.result();
+  last.author = author_account_id;
+  last.permlink = permlink;
+  last.valid = true;
+  return last.hash;
+}
+
 comment_object::author_and_permlink_hash_type comment_object::compute_author_and_permlink_hash(
   const account_object& author, const std::string& permlink )
 {

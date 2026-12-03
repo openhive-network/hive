@@ -15,6 +15,8 @@
 #include <hive/plugins/chain/snapshot_load_marker.hpp>
 #include <hive/plugins/state_snapshot/state_snapshot_plugin.hpp>
 
+#include <chainbase/container_layout.hpp>
+
 #include "../db_fixture/snapshots_fixture.hpp"
 #include "../db_fixture/hived_fixture.hpp"
 
@@ -34,6 +36,7 @@
 #include <iterator>
 #include <map>
 #include <string_view>
+#include <tuple>
 
 using namespace hive::chain;
 using namespace hive::protocol;
@@ -346,6 +349,16 @@ void check_startup_refused( snapshots_fixture& fixture, const std::function< voi
   BOOST_CHECK( fixture.get_chain_plugin().startup_refused() );
 }
 
+/// Hash values a hashed index's hasher gives the keys, which decide the buckets the keys are placed in.
+template< typename Hasher, typename Keys >
+std::vector< size_t > hashes_of( const Hasher& hasher, const Keys& keys )
+{
+  std::vector< size_t > hashes;
+  for( const auto& key : keys )
+    hashes.push_back( hasher( key ) );
+  return hashes;
+}
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE( snapshots_tests, snapshots_fixture )
@@ -517,12 +530,17 @@ BOOST_AUTO_TEST_CASE( account_lookup_by_name_after_snapshot_load )
       ids_by_name.emplace( account.get_name(), account.get_id() );
     for( const auto& name : created_names )
       BOOST_REQUIRE( ids_by_name.count( name ) );
+    const std::vector< account_name_type > names( created_names.begin(), created_names.end() );
+    const account_name_hash hash_before_load = db()->get_index< account_index, by_name_hash >().hash_function();
 
     load_snapshot( snapshot_root_dir );
 
     const auto& by_name_idx = db()->get_index< account_index, by_name >();
     const auto& by_name_hash_idx = db()->get_index< account_index, by_name_hash >();
     BOOST_REQUIRE_EQUAL( by_name_hash_idx.size(), by_name_idx.size() );
+    // the loaded state is built in new indexes, seeded anew, so the same names land in other buckets
+    const account_name_hash hash_after_load = by_name_hash_idx.hash_function();
+    BOOST_REQUIRE( hashes_of( hash_before_load, names ) != hashes_of( hash_after_load, names ) );
     for( const auto& [ name, id ] : ids_by_name )
     {
       const account_object* account = db()->find_account( name );
@@ -538,6 +556,19 @@ BOOST_AUTO_TEST_CASE( account_lookup_by_name_after_snapshot_load )
     BOOST_REQUIRE( std::is_sorted( names_in_index_order.begin(), names_in_index_order.end() ) );
     BOOST_REQUIRE_EQUAL( names_in_index_order.size(), ids_by_name.size() );
 
+    generate_block();
+
+    // the seed is kept with the index in shared memory, so a reopened state places names as before and finds them
+    reset_fixture( false );
+    postponed_init();
+    BOOST_REQUIRE( hashes_of( hash_after_load, names ) ==
+      hashes_of( db()->get_index< account_index, by_name_hash >().hash_function(), names ) );
+    for( const auto& [ name, id ] : ids_by_name )
+    {
+      const account_object* account = db()->find_account( name );
+      BOOST_REQUIRE( account != nullptr );
+      BOOST_REQUIRE( account->get_id() == id );
+    }
     generate_block();
   }
   FC_LOG_AND_RETHROW()
@@ -577,7 +608,22 @@ BOOST_AUTO_TEST_CASE( comment_and_witness_lookup_after_snapshot_load )
       witness_ids.emplace( witness.owner, witness.get_id() );
     BOOST_REQUIRE_EQUAL( witness_ids.size(), size_t( HIVE_MAX_WITNESSES ) );
 
+    std::vector< comment_object::author_and_permlink_hash_type > permlink_keys;
+    for( const auto& [ key, id ] : comment_ids )
+      permlink_keys.emplace_back( comment_object::compute_author_and_permlink_hash( key.first, key.second ) );
+    std::vector< account_name_type > witness_names;
+    for( const auto& [ name, id ] : witness_ids )
+      witness_names.emplace_back( name );
+    const author_and_permlink_hash_hasher permlink_hash_before_load = db()->get_index< comment_index, by_permlink >().hash_function();
+    const account_name_hash witness_hash_before_load = db()->get_index< witness_index, by_name_hash >().hash_function();
+
     load_snapshot( snapshot_root_dir );
+
+    // the loaded state is built in new indexes, seeded anew, so the same keys land in other buckets
+    const author_and_permlink_hash_hasher permlink_hash_after_load = db()->get_index< comment_index, by_permlink >().hash_function();
+    const account_name_hash witness_hash_after_load = db()->get_index< witness_index, by_name_hash >().hash_function();
+    BOOST_REQUIRE( hashes_of( permlink_hash_before_load, permlink_keys ) != hashes_of( permlink_hash_after_load, permlink_keys ) );
+    BOOST_REQUIRE( hashes_of( witness_hash_before_load, witness_names ) != hashes_of( witness_hash_after_load, witness_names ) );
 
     for( const auto& [ key, id ] : comment_ids )
     {
@@ -603,6 +649,101 @@ BOOST_AUTO_TEST_CASE( comment_and_witness_lookup_after_snapshot_load )
     BOOST_REQUIRE( db()->find_witness( "nobody" ) == nullptr );
 
     // the node keeps producing blocks on the loaded state
+    generate_block();
+
+    // the seeds are kept with the indexes in shared memory, so a reopened state places keys as before and finds them
+    reset_fixture( false );
+    postponed_init();
+    BOOST_REQUIRE( hashes_of( permlink_hash_after_load, permlink_keys ) ==
+      hashes_of( db()->get_index< comment_index, by_permlink >().hash_function(), permlink_keys ) );
+    BOOST_REQUIRE( hashes_of( witness_hash_after_load, witness_names ) ==
+      hashes_of( db()->get_index< witness_index, by_name_hash >().hash_function(), witness_names ) );
+    for( const auto& [ key, id ] : comment_ids )
+    {
+      const comment_object* comment = db()->find< comment_object, by_permlink >(
+        comment_object::compute_author_and_permlink_hash( key.first, key.second ) );
+      BOOST_REQUIRE( comment != nullptr );
+      BOOST_REQUIRE( comment->get_id() == id );
+    }
+    for( const auto& [ name, id ] : witness_ids )
+    {
+      const witness_object* witness = db()->find_witness( name );
+      BOOST_REQUIRE( witness != nullptr );
+      BOOST_REQUIRE( witness->get_id() == id );
+    }
+    generate_block();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot" );
+
+    const std::string snapshot_root_dir = "comment_votes_without_an_ordered_by_id_index_round_trip_through_a_snapshot";
+    clear_snapshot( snapshot_root_dir );
+
+    start_node_with_all_witnesses( *this );
+    ACTORS( DEFAULT_VESTING, (alice)(bob)(carol) );
+    generate_block();
+    post_comment( "alice", "first", "title", "body", "test", alice_private_key );
+    post_comment( "bob", "second", "title", "body", "test", bob_private_key );
+    generate_block();
+    // votes alternate between the posts, so id order differs from the (comment, voter) order of the container
+    const std::vector< std::tuple< std::string, std::string, std::string, fc::ecc::private_key > > votes{
+      { "bob", "second", "carol", carol_private_key }, { "alice", "first", "carol", carol_private_key },
+      { "bob", "second", "alice", alice_private_key }, { "alice", "first", "bob", bob_private_key },
+      { "bob", "second", "bob", bob_private_key }, { "alice", "first", "alice", alice_private_key } };
+    for( const auto& [ author, permlink, voter, key ] : votes )
+    {
+      vote( author, permlink, voter, HIVE_100_PERCENT, key );
+      generate_block();
+    }
+    const uint32_t creation_block_num = db()->head_block_num();
+    // the dump restarts the node, which drops reversible blocks, so the votes have to become irreversible first
+    while( db()->get_last_irreversible_block_num() < creation_block_num )
+      generate_block();
+
+    using vote_fields = std::tuple< size_t, comment_id_type, account_id_type, uint64_t, int64_t, int16_t, fc::time_point_sec >;
+    const auto votes_in_id_order = [this]()
+    {
+      std::vector< vote_fields > fields;
+      for( const comment_vote_object& v : db()->get_index< comment_vote_index >().objects_by_id() )
+        fields.emplace_back( v.get_id(), v.get_comment(), v.get_voter(), v.get_weight(), v.get_rshares(), v.get_vote_percent(), v.get_last_update() );
+      return fields;
+    };
+    const std::vector< vote_fields > votes_before_dump = votes_in_id_order();
+    BOOST_REQUIRE_EQUAL( votes_before_dump.size(), votes.size() );
+    BOOST_REQUIRE( std::is_sorted( votes_before_dump.begin(), votes_before_dump.end(),
+      []( const vote_fields& a, const vote_fields& b ) { return std::get< 0 >( a ) < std::get< 0 >( b ); } ) );
+    std::vector< size_t > ids_in_container_order;
+    for( const comment_vote_object& v : db()->get_index< comment_vote_index >().indices() )
+      ids_in_container_order.push_back( v.get_id() );
+    BOOST_REQUIRE( !std::is_sorted( ids_in_container_order.begin(), ids_in_container_order.end() ) );
+    const auto next_vote_id = db()->get_index< comment_vote_index >().get_next_id();
+
+    dump_snapshot( snapshot_root_dir );
+    load_snapshot( snapshot_root_dir );
+
+    BOOST_REQUIRE( votes_in_id_order() == votes_before_dump );
+    BOOST_REQUIRE( db()->get_index< comment_vote_index >().get_next_id() == next_vote_id );
+    for( const auto& fields : votes_before_dump )
+    {
+      const comment_vote_object* v = db()->find< comment_vote_object >( comment_vote_object::id_type( std::get< 0 >( fields ) ) );
+      BOOST_REQUIRE( v != nullptr );
+      const auto& by_comment_voter_idx = db()->get_index< comment_vote_index, by_comment_voter >();
+      BOOST_REQUIRE( &*by_comment_voter_idx.find( boost::make_tuple( std::get< 1 >( fields ), std::get< 2 >( fields ) ) ) == v );
+    }
+
+    // a vote cast on the loaded state takes the next id
+    ACTORS( DEFAULT_VESTING, (dave) );
+    generate_block();
+    vote( "alice", "first", "dave", HIVE_100_PERCENT, dave_private_key );
+    const comment_vote_object* new_vote = db()->find< comment_vote_object >( comment_vote_object::id_type( next_vote_id ) );
+    BOOST_REQUIRE( new_vote != nullptr );
+    BOOST_REQUIRE( new_vote->get_voter() == db()->get_account( "dave" ).get_id() );
     generate_block();
   }
   FC_LOG_AND_RETHROW()
@@ -980,6 +1121,158 @@ BOOST_AUTO_TEST_CASE( unusable_snapshot_load_marker_is_refused )
     const auto marker = read_snapshot_load_marker();
     BOOST_REQUIRE( marker );
     BOOST_CHECK( marker->stage == snapshot_load_marker::load_stage::replaying );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( state_without_container_layouts_is_refused )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: state_without_container_layouts_is_refused" );
+
+    postponed_init();
+    generate_blocks( 3 );
+    reset_fixture( false );
+
+    // what a build that did not record container layouts leaves
+    const std::string index_name = boost::core::demangle( typeid( account_object ).name() );
+    {
+      chainbase::database storage;
+      storage.open( state_dir() );
+      BOOST_REQUIRE( storage.get_segment_manager()->destroy< chainbase::container_layout >( ( index_name + "::layout" ).c_str() ) );
+      storage.close();
+    }
+    const auto state_files_before = hash_state_files( state_dir() );
+
+    // refused on every start, without touching the state, until it is rebuilt
+    for( int i = 0; i < 2; ++i )
+    {
+      check_startup_refused( *this, [&]() { postponed_init(); },
+        { "The layout of " + index_name + " is not recorded", "A replay (or a snapshot load) is needed" } );
+      reset_fixture( false );
+      BOOST_REQUIRE( state_files_before == hash_state_files( state_dir() ) );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( state_with_an_index_of_another_size_is_refused )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: state_with_an_index_of_another_size_is_refused" );
+
+    postponed_init();
+    generate_blocks( 3 );
+    reset_fixture( false );
+
+    // What a build whose account index has other indexes leaves: the container really has another size. A typed find
+    // asserts that the stored bytes are a multiple of the type's size, so with Boost asserts enabled (a Debug build)
+    // this aborts unless the recorded layout is read before the index is looked up.
+    using other_account_multi_index = multi_index_container< account_object,
+      indexed_by< ordered_unique< tag< chainbase::by_id >, const_mem_fun< account_object, account_object::id_type, &account_object::get_id > > >,
+      multi_index_allocator< account_object > >;
+    using other_account_index = chainbase::generic_index< other_account_multi_index >;
+    using running_account_index = chainbase::generic_index< account_index >;
+    static_assert( sizeof( other_account_index ) % sizeof( running_account_index ) != 0 );
+    const std::string index_name = boost::core::demangle( typeid( account_object ).name() );
+    {
+      chainbase::database storage;
+      storage.open( state_dir() );
+      auto& segment_manager = *storage.get_segment_manager();
+      BOOST_REQUIRE( segment_manager.destroy< running_account_index >( index_name.c_str() ) );
+      chainbase::record_container_layout< other_account_index, other_account_index::id_table_type >( segment_manager, index_name );
+      segment_manager.construct< other_account_index >( index_name.c_str() )( other_account_multi_index::allocator_type( &segment_manager ) );
+      storage.close();
+    }
+
+    check_startup_refused( *this, [&]() { postponed_init(); },
+      { "The layout of " + index_name + " in `shared_memory_file` {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( other_account_index ) + sizeof( other_account_index::id_table_type ) ),
+        "differs from the one of the running build {sum of the sizes of the container and its members: " +
+          std::to_string( sizeof( running_account_index ) + sizeof( running_account_index::id_table_type ) ) } );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( interrupted_first_open_is_refused )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: interrupted_first_open_is_refused" );
+
+    postponed_init();
+    reset_fixture( false );
+
+    // What a first open interrupted after recording the layout of the account index, before constructing it, leaves.
+    // The indexes added after it are stored here, but the refusal comes before any of them is looked up.
+    const std::string index_name = boost::core::demangle( typeid( account_object ).name() );
+    {
+      chainbase::database storage;
+      storage.open( state_dir() );
+      BOOST_REQUIRE( storage.get_segment_manager()->destroy< chainbase::generic_index< account_index > >( index_name.c_str() ) );
+      storage.close();
+    }
+    const auto state_files_before = hash_state_files( state_dir() );
+
+    // refused on every start, without touching the state, until it is rebuilt
+    for( int i = 0; i < 2; ++i )
+    {
+      check_startup_refused( *this, [&]() { postponed_init(); },
+        { "The index " + index_name + " is not stored in `shared_memory_file`", "A replay (or a snapshot load) is needed" } );
+      reset_fixture( false );
+      BOOST_REQUIRE( state_files_before == hash_state_files( state_dir() ) );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( state_of_a_first_open_that_did_not_complete_is_refused )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: state_of_a_first_open_that_did_not_complete_is_refused" );
+
+    postponed_init();
+    reset_fixture( false );
+    fc::remove_all( state_dir() );
+
+    // What a first open killed while it creates the comment archive leaves of the archive: its column families are
+    // created, but the store version is not written yet, so opening it again fails on a key it does not find.
+    const fc::path archive_dir = state_dir() / "comments-rocksdb-storage";
+    {
+      fc::create_directories( archive_dir );
+      ::rocksdb::Options options;
+      options.create_if_missing = true;
+      std::unique_ptr< ::rocksdb::DB > archive;
+      BOOST_REQUIRE( ::rocksdb::DB::Open( options, archive_dir.string(), &archive ).ok() );
+      ::rocksdb::ColumnFamilyOptions column_options;
+      column_options.comparator = hive::chain::by_Hash_Comparator();
+      ::rocksdb::ColumnFamilyHandle* column = nullptr;
+      BOOST_REQUIRE( archive->CreateColumnFamily( column_options, "account_permlink_hash", &column ).ok() );
+      BOOST_REQUIRE( archive->DestroyColumnFamilyHandle( column ).ok() );
+      BOOST_REQUIRE( archive->Close().ok() );
+    }
+
+    // the first open of new state fails there, after the state is created, and is not taken for a refusal
+    BOOST_CHECK_EXCEPTION( postponed_init(), fc::exception, []( const fc::exception& e )
+    {
+      return e.to_detail_string().find( "Data access failed: NotFound" ) != std::string::npos;
+    } );
+    BOOST_CHECK( !get_chain_plugin().startup_refused() );
+    reset_fixture( false );
+    const auto state_files_before = hash_state_files( state_dir() );
+
+    // the state it left is refused on every start, before the archive is opened, without touching any file
+    for( int i = 0; i < 2; ++i )
+    {
+      check_startup_refused( *this, [&]() { postponed_init(); },
+        { "The state in `shared_memory_file` was not completely created: its first open did not complete (it was interrupted or failed)",
+          "A replay (or a snapshot load) is needed" } );
+      reset_fixture( false );
+      BOOST_REQUIRE( state_files_before == hash_state_files( state_dir() ) );
+    }
   }
   FC_LOG_AND_RETHROW()
 }

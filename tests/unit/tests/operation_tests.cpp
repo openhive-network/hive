@@ -10714,48 +10714,101 @@ BOOST_AUTO_TEST_CASE( account_witness_block_approve_authorities )
     const witness_object& alice_witness = db->get_witness( "alice" );
     wdump((alice_witness));
 
-    //const account_object& _alice = db->get_account("alice");
+    uint32_t transactions_built = 0; // each one expires a second before the one built before it, so they differ
+    const auto approval = [&]( const account_name_type& witness )
     {
       witness_block_approve_operation op;
-      op.witness = "mallory";
+      op.witness = witness;
       op.block_id = db->head_block_id();
-
       signed_transaction tx;
-      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - ++transactions_built );
       tx.operations.push_back( op );
+      return tx;
+    };
 
-      BOOST_TEST_MESSAGE( "--- Test failure when no account is not a witness" );
-      HIVE_REQUIRE_THROW( push_transaction( tx ), tx_missing_witness_auth );
-    }
+    // a fast-confirm is checked for its witness before its signature: one from an account off the schedule is ignored
+    // whoever signed it
+    BOOST_TEST_MESSAGE( "--- Test a fast-confirm of an account not on the schedule is ignored, not checked" );
+    BOOST_CHECK( !get_chain_plugin().push_transaction( build_transaction( approval( "mallory" ), { bob_post_key }, hive::protocol::pack_type::hf26 ) ) );
+    BOOST_CHECK( !get_chain_plugin().push_transaction( build_transaction( approval( "alice" ), { alice_witness_key }, hive::protocol::pack_type::hf26 ) ) );
 
-    witness_block_approve_operation op;
-    op.witness = "alice";
-    op.block_id = db->head_block_id();
-
-    signed_transaction tx;
-    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
-    tx.operations.push_back( op );
+    const witness_schedule_object& wso = db->get_witness_schedule_object_for_irreversibility();
+    const auto scheduled_end = wso.current_shuffled_witnesses.begin() + wso.num_scheduled_witnesses;
+    BOOST_REQUIRE( std::find( wso.current_shuffled_witnesses.begin(), scheduled_end, account_name_type( HIVE_INIT_MINER_NAME ) ) != scheduled_end );
+    BOOST_REQUIRE_LT( db->get_last_irreversible_block_num(), db->head_block_num() );
 
     BOOST_TEST_MESSAGE( "--- Test failure when no signatures" );
-    HIVE_REQUIRE_THROW( push_transaction( tx ), tx_missing_witness_auth );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ) ), fc::assert_exception );
 
     BOOST_TEST_MESSAGE( "--- Test failure when signed by a signature not in the account's authority" );
-    HIVE_REQUIRE_THROW( push_transaction( tx, bob_post_key ), tx_missing_witness_auth );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), bob_post_key ), tx_missing_witness_auth );
 
     BOOST_TEST_MESSAGE( "--- Test failure when duplicate signatures" );
-    tx.signatures.clear();
-    HIVE_REQUIRE_THROW( push_transaction( tx, {alice_witness_key, alice_witness_key} ), tx_duplicate_sig );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), {init_account_priv_key, init_account_priv_key} ), fc::assert_exception );
+
+    BOOST_TEST_MESSAGE( "--- Test failure when signed by an additional signature: a fast-confirm takes exactly one" );
+    HIVE_REQUIRE_THROW( push_transaction( approval( HIVE_INIT_MINER_NAME ), {init_account_priv_key, alice_private_key} ), fc::assert_exception );
 
     BOOST_TEST_MESSAGE( "--- Test success with witness signature" );
-    tx.signatures.clear();
-    push_transaction( tx, alice_witness_key );
-
-    BOOST_TEST_MESSAGE( "--- Up to HF28 it was a test failure when signed by an additional signature not in the creator's authority. Now the transaction passes." );
-    tx.signatures.clear();
-    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - HIVE_BLOCK_INTERVAL );
-    push_transaction( tx, { alice_witness_key, alice_private_key } );
+    BOOST_CHECK( get_chain_plugin().push_transaction( build_transaction( approval( HIVE_INIT_MINER_NAME ), { init_account_priv_key }, hive::protocol::pack_type::hf26 ) ) );
 
     validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( ignored_fast_confirms_are_not_to_be_relayed )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: a fast-confirm the node ignores is accepted but not to be relayed" );
+
+    ACTORS( DEFAULT_VESTING, (alice) );
+    private_key_type alice_witness_key = generate_private_key( "alice_witness" );
+    witness_create( "alice", alice_private_key, "foo.bar", alice_witness_key.get_public_key(), HIVE_asset( 0 ) );
+
+    const auto relay = [&]( const account_name_type& witness, const block_id_type& block_id, const fc::ecc::private_key& key,
+                            uint32_t expiration_offset )
+    {
+      witness_block_approve_operation op;
+      op.witness = witness;
+      op.block_id = block_id;
+      signed_transaction tx;
+      // fast-confirms are not checked for duplicates, but each one here is a distinct transaction anyway
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION - expiration_offset );
+      tx.operations.push_back( op );
+      return get_chain_plugin().push_transaction( build_transaction( tx, { key }, hive::protocol::pack_type::hf26 ) );
+    };
+    const auto is_scheduled = [&]( const account_name_type& witness )
+    {
+      const witness_schedule_object& wso = db->get_witness_schedule_object_for_irreversibility();
+      const auto scheduled_end = wso.current_shuffled_witnesses.begin() + wso.num_scheduled_witnesses;
+      return std::find( wso.current_shuffled_witnesses.begin(), scheduled_end, witness ) != scheduled_end;
+    };
+
+    BOOST_TEST_MESSAGE( "--- a fast-confirm of a witness not on the schedule (yet) is ignored and not relayed" );
+    BOOST_REQUIRE( !is_scheduled( "alice" ) );
+    BOOST_CHECK( !relay( "alice", db->head_block_id(), alice_witness_key, 0 ) );
+
+    generate_block();
+    const block_id_type previous = db->head_block_id();
+    generate_block();
+    const block_id_type head = db->head_block_id();
+    generate_block();
+    const block_id_type new_head = db->head_block_id();
+    // one signing with the init key
+    const account_name_type scheduled = db->get_witness_schedule_object_for_irreversibility().current_shuffled_witnesses[ 0 ] != "alice"
+      ? db->get_witness_schedule_object_for_irreversibility().current_shuffled_witnesses[ 0 ]
+      : db->get_witness_schedule_object_for_irreversibility().current_shuffled_witnesses[ 1 ];
+    BOOST_REQUIRE( is_scheduled( scheduled ) );
+
+    BOOST_TEST_MESSAGE( "--- the first fast-confirm of a scheduled witness is recorded and relayed" );
+    BOOST_CHECK( relay( scheduled, head, init_account_priv_key, 1 ) );
+    BOOST_TEST_MESSAGE( "--- one for the same or an older block is ignored and not relayed" );
+    BOOST_CHECK( !relay( scheduled, head, init_account_priv_key, 2 ) );
+    BOOST_CHECK( !relay( scheduled, previous, init_account_priv_key, 3 ) );
+    BOOST_TEST_MESSAGE( "--- one for a newer block is relayed again" );
+    BOOST_CHECK( relay( scheduled, new_head, init_account_priv_key, 4 ) );
   }
   FC_LOG_AND_RETHROW()
 }

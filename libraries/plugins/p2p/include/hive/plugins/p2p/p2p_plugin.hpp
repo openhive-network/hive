@@ -4,6 +4,7 @@
 
 #include <graphene/net/core_messages.hpp>
 #include <graphene/net/node_configuration.hpp>
+#include <graphene/net/peer_database.hpp>
 
 #include <appbase/application.hpp>
 #include <fc/network/ip.hpp>
@@ -50,6 +51,10 @@ public:
 
   void broadcast_block(const std::shared_ptr<hive::chain::full_block_type>& full_block);
   void broadcast_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
+  /// As broadcast_block() and broadcast_transaction(), but without waiting for the p2p thread, for the chain's writer
+  /// thread: the items are broadcast in the order they were handed over this way, and dropped once p2p is shutting down
+  void broadcast_block_without_waiting(const std::shared_ptr<hive::chain::full_block_type>& full_block);
+  void broadcast_transaction_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
   void set_block_production( bool producing_blocks );
   fc::variant_object get_info();
   /// the parameters the p2p node runs with, after p2p-parameters and the p2p options are applied
@@ -57,6 +62,8 @@ public:
   void add_node(const fc::ip::endpoint& endpoint);
   void set_allowed_peers(const std::vector<graphene::net::node_id_t>& allowed_peers);
   std::vector< api_peer_status > get_connected_peers();
+  /// the endpoints the node knows of to dial, with its connection attempts to each and the last error
+  std::vector< graphene::net::potential_peer_record > get_potential_peers();
 
 
 private:

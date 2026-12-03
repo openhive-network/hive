@@ -52,6 +52,7 @@ ninja hived cli_wallet
 - `CMAKE_BUILD_TYPE`: Release (production), RelWithDebInfo (debugging symbols), Debug (full debug)
 - `BUILD_HIVE_TESTNET=ON`: Required for building unit tests and testnet nodes
 - `HIVE_CONVERTER_BUILD=ON`: MirrorNet configuration (imports mainnet data for testing)
+- `HIVE_BUILD_SHARED_LIBS=ON`: shared-library variant, off by default (see `doc/building.md`); the static default must stay unchanged by changes to it
 
 **Memory requirements**: 16GB+ RAM for building
 
@@ -247,7 +248,7 @@ hived --dump-config  # Creates ~/.hived/config.ini
 - `plugin` - Plugins to load (e.g., `p2p witness webserver condenser_api`)
 - `webserver-http-endpoint` - HTTP API endpoint (e.g., `0.0.0.0:8091`)
 - `webserver-ws-endpoint` - WebSocket endpoint
-- `shared-file-size` - Shared memory size (~12GB for mainnet, 128MB for testnet)
+- `shared-file-size` - Shared memory size (~8GB for mainnet, 128MB for testnet)
 - `p2p-endpoint` - P2P listening address
 - `p2p-seed-node` - Seed nodes for network discovery (see `doc/seednodes.txt`)
 
@@ -452,7 +453,7 @@ ruff format .
 
 **Runtime (consensus node):**
 - Disk: ~600GB for full block_log
-- Memory: ~12GB for shared_memory.bin (state data)
+- Memory: ~8GB for shared_memory.bin (state data)
 - OS: Ubuntu 24.04 LTS (minimum supported)
 
 **Build:**

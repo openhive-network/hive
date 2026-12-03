@@ -232,6 +232,37 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
     constexpr int TRY_LOCK_COMMAND = F_SETLK;
 #endif
 
+    /// The named object track_creation stores while the storage is being created.
+    const char* const CREATION_IN_PROGRESS = "creation in progress";
+
+    /// Constructs the mark of a storage being created. Called before the environment is constructed and, where hard
+    /// links work, before the file is linked in place, so no storage another process opens is being created unmarked.
+    void mark_creation_in_progress( bip::managed_mapped_file::segment_manager& segment_manager, uint32_t flags )
+    {
+      if( flags & database::track_creation )
+        segment_manager.construct< bool >( CREATION_IN_PROGRESS )( true );
+    }
+
+    /// Refuses a storage still marked as being created, and one whose segment lock was left held by a killed process.
+    /// The file lock taken before the storage is mapped excludes a live holder of the segment lock. Only the segment
+    /// manager's lock is checked: the locks of pools allocating from the segment are not.
+    void verify_creation_completed( bip::managed_mapped_file::segment_manager& segment_manager )
+    {
+      bool in_progress = false;
+      try
+      {
+        in_progress = segment_manager.find< bool >( CREATION_IN_PROGRESS ).first != nullptr;
+      }
+      catch( const bip::lock_exception& )
+      {
+        BOOST_THROW_EXCEPTION( incomplete_state( "The lock of `shared_memory_file` was left held by a process that was killed while it "
+          "changed the state, so the state may be inconsistent. A replay (or a snapshot load) is needed." ) );
+      }
+      if( in_progress )
+        BOOST_THROW_EXCEPTION( incomplete_state( "The state in `shared_memory_file` was not completely created: its first open did not "
+          "complete (it was interrupted or failed). A replay (or a snapshot load) is needed." ) );
+    }
+
     const std::string NEW_STATE_FILE_PREFIX = "shared_memory.bin.";
     const std::string NEW_STATE_FILE_SUFFIX = ".new";
     /// Creating a state file takes well under this, so an older shared_memory.bin.*.new is stray. Age is the only
@@ -301,14 +332,15 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
     }
   }
 
-  /// shared_memory.bin mapped privately and read-only, for as long as the file is locked for reading. Only the pages of
+  /// shared_memory.bin mapped privately and read-only, for as long as the file is locked for reading (or, when
+  /// locked_for_writing, for as long as the caller holds the write lock of the file). Only the pages of
   /// the segment manager are writable, because Boost.Interprocess takes the segment's mutex even to find an object;
   /// read-only private pages are not charged against the memory commit limit, so this works on a state larger than
   /// RAM and swap, and with vm.overcommit_memory=2. A write anywhere else crashes instead of reaching the file.
   class database::read_only_mapping
   {
     public:
-      explicit read_only_mapping( const bfs::path& path );
+      explicit read_only_mapping( const bfs::path& path, bool locked_for_writing = false );
       ~read_only_mapping() { release(); }
 
       read_only_mapping( const read_only_mapping& ) = delete;
@@ -330,7 +362,7 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
       size_t  _size = 0;
   };
 
-  database::read_only_mapping::read_only_mapping( const bfs::path& path )
+  database::read_only_mapping::read_only_mapping( const bfs::path& path, bool locked_for_writing )
   {
     const std::string file = path.generic_string();
     _fd = ::open( file.c_str(), O_RDONLY | O_CLOEXEC );
@@ -338,12 +370,16 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
       fail_on_error( "could not open the shared memory file " + file );
 
     // Taken before the file is mapped: the segment's mutexes live in the file, so a copy of a page where a running
-    // node holds one of them would stay locked forever.
-    struct flock lock = {};
-    lock.l_type = F_RDLCK;
-    lock.l_whence = SEEK_SET;
-    if( ::fcntl( _fd, TRY_LOCK_COMMAND, &lock ) != 0 )
-      fail_on_error( "could not gain read access to the shared memory file, it is in use by another process" );
+    // node holds one of them would stay locked forever. The caller's write lock excludes such a node already, and
+    // conflicts with this lock even within one process.
+    if( !locked_for_writing )
+    {
+      struct flock lock = {};
+      lock.l_type = F_RDLCK;
+      lock.l_whence = SEEK_SET;
+      if( ::fcntl( _fd, TRY_LOCK_COMMAND, &lock ) != 0 )
+        fail_on_error( "could not gain read access to the shared memory file, it is in use by another process" );
+    }
 
     struct stat file_stat;
     if( ::fstat( _fd, &file_stat ) != 0 )
@@ -444,7 +480,7 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
 
     try
     {
-      open_storage( dir, read_only, true /*evict_page_cache*/, shared_file_size, database_cfg, environment_extension );
+      open_storage( dir, flags, false /*remapping*/, shared_file_size, database_cfg, environment_extension );
     }
     catch( ... )
     {
@@ -460,8 +496,9 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
     }
   }
 
-  void database::open_storage( const bfs::path& dir, bool read_only, bool evict_page_cache, size_t shared_file_size, const boost::any& database_cfg, const helpers::environment_extension_resources* environment_extension )
+  void database::open_storage( const bfs::path& dir, uint32_t flags, bool remapping, size_t shared_file_size, const boost::any& database_cfg, const helpers::environment_extension_resources* environment_extension )
   {
+    const bool read_only = flags & read_only_storage;
     _data_dir = dir;
     _database_cfg = database_cfg;
     auto abs_path = bfs::absolute( dir / "shared_memory.bin" );
@@ -489,8 +526,24 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
 
     if( bfs::exists( abs_path ) )
     {
-      if( !read_only )
+      if( read_only )
+      {
+        _read_only_mapping = std::make_shared< read_only_mapping >( abs_path );
+        _segment_manager = _read_only_mapping->get_segment_manager();
+      }
+      else
         lock_for_writing();
+
+      // Before the file is grown or anything is read from it: growing changes the free space tree, which a process
+      // killed inside an allocation leaves inconsistent, and refused state is left as it is. The check maps the file
+      // privately, so it does not change the file even where it takes the segment lock a killed process left held.
+      if( !remapping )
+      {
+        if( read_only )
+          verify_creation_completed( *_segment_manager );
+        else
+          verify_creation_completed( *read_only_mapping( abs_path, true /*locked_for_writing*/ ).get_segment_manager() );
+      }
 
       _file_size = bfs::file_size( abs_path );
       if( !read_only && shared_file_size > _file_size )
@@ -502,19 +555,14 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
         _file_size = shared_file_size;
       }
 
-      if( read_only )
-      {
-        _read_only_mapping = std::make_shared< read_only_mapping >( abs_path );
-        _segment_manager = _read_only_mapping->get_segment_manager();
-      }
-      else
+      if( !read_only )
       {
         // Evict any stale pages from the Linux page cache before mmap.
         // After a ZFS/LVM snapshot rollback, the page cache may still contain
         // pre-rollback data. Without this, mmap can return stale pages instead
         // of reading the rolled-back data from disk. A resize maps the file this process has just used, so it
         // keeps the pages: evicting them would stall a large node on page faults after every resize.
-        if( evict_page_cache )
+        if( !remapping )
         {
           if( _evict_page_cache )
             _evict_page_cache( abs_path );
@@ -560,6 +608,7 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
                                         ) );
         auto new_lock = std::make_shared< state_file_lock >( new_path, abs_path );
         _segment_manager = _segment->get_segment_manager();
+        mark_creation_in_progress( *_segment_manager, flags );
         _segment_manager->find_or_construct< environment_check >( "environment" )( allocator< environment_check >( _segment_manager ) );
         if( _link_file )
           link_error = _link_file( new_path, abs_path );
@@ -577,7 +626,7 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
         wlog( "${path} was removed while it was being created, creating the state file again", ( "path", new_path.generic_string() ) );
       if( link_error == EEXIST || link_error == ENOENT )
       {
-        open_storage( dir, read_only, evict_page_cache, shared_file_size, database_cfg, environment_extension );
+        open_storage( dir, flags, remapping, shared_file_size, database_cfg, environment_extension );
         return;
       }
       if( link_error != 0 )
@@ -599,11 +648,12 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
         {
           if( e.get_error_code() != bip::already_exists_error )
             throw;
-          open_storage( dir, read_only, evict_page_cache, shared_file_size, database_cfg, environment_extension );
+          open_storage( dir, flags, remapping, shared_file_size, database_cfg, environment_extension );
           return;
         }
         lock_for_writing();
         _segment_manager = _segment->get_segment_manager();
+        mark_creation_in_progress( *_segment_manager, flags );
         _segment_manager->find_or_construct< environment_check >( "environment" )( allocator< environment_check >( _segment_manager ) );
       }
       ilog( "Creating storage at ${abs_path}', size: ${shared_file_size}", ( "abs_path",abs_path.generic_string() )(shared_file_size) );
@@ -662,6 +712,13 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
     }
   }
 
+  void database::complete_creation()
+  {
+    assert( _is_open );
+    if( !_read_only_mapping )
+      _segment_manager->destroy< bool >( CREATION_IN_PROGRESS );
+  }
+
   void database::wipe_indexes()
   {
     _index_list.clear();
@@ -702,7 +759,7 @@ size_t snapshot_base_serializer::worker_common_base::get_serialized_object_cache
 
     try
     {
-      open_storage( _data_dir, false /*read_only*/, false /*evict_page_cache*/, new_shared_file_size, _database_cfg, nullptr );
+      open_storage( _data_dir, 0, true /*remapping*/, new_shared_file_size, _database_cfg, nullptr );
     }
     catch( const std::exception& e )
     {

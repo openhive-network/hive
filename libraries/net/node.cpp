@@ -31,12 +31,15 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <list>
+#include <map>
 #include <forward_list>
 #include <set>
 #include <iostream>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <tuple>
+#include <variant>
 #include <boost/tuple/tuple.hpp>
 #include <boost/circular_buffer.hpp>
 #include <boost/core/bit.hpp>
@@ -154,11 +157,13 @@ namespace graphene { namespace net {
       item_id item;
       unsigned sequence_number;
       fc::time_point timestamp; // the time we last heard about this item in an inventory message
+      fc::time_point queued; // the time it was added to the items to fetch
 
       prioritized_item_id(const item_id& item, unsigned sequence_number) :
         item(item),
         sequence_number(sequence_number),
-        timestamp(fc::time_point::now())
+        timestamp(fc::time_point::now()),
+        queued(timestamp)
       {}
       bool operator<(const prioritized_item_id& rhs) const
       {
@@ -169,6 +174,130 @@ namespace graphene { namespace net {
         return (signed)(rhs.sequence_number - sequence_number) > 0;
       }
     };
+
+    // one larger than this could never be sent (see GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE)
+    bool can_be_relayed(const full_transaction_type& full_transaction)
+    {
+      return full_transaction.get_transaction_size() <= GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE;
+    }
+
+    // what the chain counts as a fast-confirm (database::is_fast_confirm_transaction())
+    static bool is_fast_confirm(const full_transaction_type& full_transaction)
+    {
+      const hive::protocol::signed_transaction& transaction = full_transaction.get_transaction();
+      return transaction.operations.size() == 1 &&
+             transaction.operations.front().which() == hive::protocol::operation::tag<hive::protocol::witness_block_approve_operation>::value;
+    }
+
+    /// The sources of a block, ranked as choose_block_source() ranks them: of the candidates added, which ones it
+    /// would ask (the first of them, in the order they come)
+    class block_source_ranking
+    {
+    public:
+      void add(const block_source_candidate& candidate)
+      {
+        _preferred_source_exists |= !candidate.deprioritized;
+        if (!candidate.can_take_request)
+          return;
+        std::optional<key>& best = _best[candidate.deprioritized];
+        if (!best || key_of(candidate) > *best)
+          best = key_of(candidate);
+      }
+
+      /// whether @p candidate, one of those added, ranks first: no candidate added is to be asked before it
+      bool chooses(const block_source_candidate& candidate) const
+      {
+        const size_t group = _preferred_source_exists ? 0 : 1;
+        return candidate.can_take_request && candidate.deprioritized == (group == 1) && _best[group] &&
+               key_of(candidate) == *_best[group];
+      }
+
+    private:
+      /// proven, then by speed (measured and not slow, unmeasured, slow), then idle, then the lowest delivery time
+      typedef std::tuple<bool, int, bool, int64_t> key;
+      static key key_of(const block_source_candidate& candidate)
+      {
+        const int speed = candidate.slow ? 0 : candidate.delivery_time ? 2 : 1;
+        return key(candidate.delivered, speed, candidate.idle, candidate.delivery_time ? -candidate.delivery_time->count() : 0);
+      }
+
+      bool _preferred_source_exists = false;
+      /// [0] among the peers not deprioritized, [1] among the deprioritized ones
+      std::optional<key> _best[2];
+    };
+
+    // node_config.json as this build writes it holds this key, its node key and the fields the operator set; without the
+    // key it was written by a build that saved its whole configuration
+    const char* const operator_set_values_only_key = "operator_set_values_only";
+
+    // what the node runs with where neither node_config.json nor the advanced node parameters set a value
+    node_configuration default_node_configuration()
+    {
+      node_configuration configuration;
+#ifdef GRAPHENE_TEST_NETWORK
+      configuration.listen_endpoint.set_port(GRAPHENE_NET_TEST_P2P_PORT + GRAPHENE_TEST_NETWORK_VERSION);
+#else
+      configuration.listen_endpoint.set_port(GRAPHENE_NET_DEFAULT_P2P_PORT);
+#endif
+      configuration.accept_incoming_connections = true;
+      configuration.wait_if_endpoint_is_busy = false;
+      return configuration;
+    }
+
+    // The values a node_config.json saved by a build that wrote its whole configuration holds where the operator set
+    // nothing: for the fields 1.28.8 and 1.28.9-rc2 have, their defaults, kept here as they were whatever this build's
+    // defaults become; for the others, written by development builds only, this build's defaults
+    fc::variant_object whole_configuration_defaults()
+    {
+      fc::mutable_variant_object defaults(fc::variant(default_node_configuration()).get_object());
+      defaults("desired_number_of_connections", 20)
+              ("maximum_number_of_connections", 200)
+              ("peer_connection_retry_timeout", 30)
+              ("peer_inactivity_timeout", 5)
+              ("peer_advertising_disabled", false)
+              ("maximum_number_of_blocks_to_handle_at_one_time", 200)
+              ("maximum_number_of_sync_blocks_to_prefetch", 20000)
+              ("maximum_blocks_per_peer_during_syncing", 200)
+              ("active_ignored_request_timeout_microseconds", 6000000);
+      return defaults;
+    }
+
+    // The fields of node_config.json content @p saved that the operator set: in a file this build wrote, every field it
+    // has; in one with the whole configuration, those whose value differs from whole_configuration_defaults().  The node
+    // key is not among them (it is always saved), nor keys that are no field
+    fc::mutable_variant_object get_operator_set_values(const fc::variant_object& saved)
+    {
+      const fc::variant_object fields = fc::variant(node_configuration()).get_object();
+      const bool whole_configuration = !saved.contains(operator_set_values_only_key);
+      const fc::variant_object defaults = whole_configuration ? whole_configuration_defaults() : fc::variant_object();
+      fc::mutable_variant_object values;
+      for (const fc::variant_object::entry& entry : saved)
+      {
+        const char* const name = entry.key().c_str();
+        if (entry.key() == "private_key" || !fields.contains(name))
+          continue;
+        if (whole_configuration && fc::json::to_string(entry.value()) == fc::json::to_string(defaults[name]))
+          continue;
+        values(entry.key(), entry.value());
+      }
+      return values;
+    }
+
+    // fc::from_variant assigns only the fields params has: a limit set without saying whether it relaxes is hard
+    void assign_node_parameters(const fc::variant_object& params, node_configuration& configuration)
+    {
+      fc::from_variant(params, configuration);
+      if (params.contains("maximum_connections_per_host") && !params.contains("relax_per_host_limit"))
+        configuration.relax_per_host_limit = false;
+      const uint32_t refresh_interval = std::clamp<uint32_t>(configuration.verified_peer_refresh_interval, 1,
+                                                             GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC / 2);
+      if (refresh_interval != configuration.verified_peer_refresh_interval)
+      {
+        wlog("verified_peer_refresh_interval ${given} is out of range, using ${used}",
+             ("given", configuration.verified_peer_refresh_interval)("used", refresh_interval));
+        configuration.verified_peer_refresh_interval = refresh_interval;
+      }
+    }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
     class statistics_gathering_node_delegate_wrapper : public node_delegate
@@ -280,9 +409,11 @@ namespace graphene { namespace net {
       hive::protocol::chain_id_type get_new_chain_id() const override;
       hive::protocol::chain_id_type get_chain_id() const override;
       bool has_item( const net::item_id& id ) override;
+      bool is_unchecked_block( const item_hash_t& block_id ) override;
       void handle_message( const message& ) override;
       block_handling_result handle_block(const std::shared_ptr<full_block_type>& full_block, bool sync_mode) override;
       void submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                              const node_id_t& originating_peer,
                               transaction_validated_callback on_validated) override;
       std::vector<item_hash_t> get_block_ids(const std::vector<item_hash_t>& blockchain_synopsis,
                                              uint32_t& remaining_item_count,
@@ -300,6 +431,8 @@ namespace graphene { namespace net {
       uint32_t get_tail_block_num() const override;
       bool is_at_live_sync() override;
       pending_transaction_pool_size get_pending_transaction_pool_size() const override;
+      uint32_t get_maximum_transaction_size() const override;
+      void set_transaction_release_callback(transaction_release_callback release) override;
       uint32_t estimate_last_known_fork_from_git_revision_timestamp(uint32_t unix_timestamp) const override;
       void error_encountered(const std::string& message, const fc::oexception& error) override;
       std::deque<block_id_type>::const_iterator find_first_item_not_in_blockchain(const std::deque<block_id_type>& item_hashes_received) override;
@@ -318,6 +451,9 @@ namespace graphene { namespace net {
 #define POTENTIAL_PEER_DATABASE_FILENAME "peers.json"
       fc::path             _node_configuration_directory;
       node_configuration   _node_configuration;
+      /// the fields of _node_configuration the operator set, in node_config.json or through the listening API: what
+      /// node_config.json keeps besides the node's key.  The others take the defaults of the build that runs
+      std::set<std::string> _saved_configuration_fields;
 
       /// stores the endpoint we're listening on.  This will be the same as
       // _node_configuration.listen_endpoint, unless that endpoint was already
@@ -329,6 +465,9 @@ namespace graphene { namespace net {
       /// if we're behind NAT, our listening endpoint address will appear different to the rest of the world.  store it here.
       fc::optional<fc::ip::endpoint> _publicly_visible_listening_endpoint;
       fc::time_point       _last_firewall_check_message_sent;
+      /// the endpoints the latest answers to our own firewall checks named, at most GRAPHENE_NET_MAX_OWN_ENDPOINT_REPORTS,
+      /// one per peer that answered
+      std::deque<std::pair<node_id_t, fc::ip::endpoint>> _own_endpoint_reports;
 
       /// used by the task that manages connecting to peers
       // @{
@@ -339,12 +478,20 @@ namespace graphene { namespace net {
       /// parsed from _node_configuration.host_limit_exempt_subnets: not limited by maximum_connections_per_host at all
       std::vector<address_subnet> _host_limit_exempt_subnets;
       fc::time_point _last_shared_inbound_host_warning_time;
+      fc::time_point _last_shared_node_key_warning_time;
       /// inbound connections closed at accept (get_inbound_connection_refusal()) since the last warning about them
       uint32_t _refused_inbound_connections_since_warning = 0;
+      /// handshaking inbound connections closed to make room for a new one since that warning
+      uint32_t _replaced_handshaking_connections_since_warning = 0;
       fc::time_point _last_refused_inbound_connection_warning_time;
       /// until when a relaxed per-host limit stays hard: host_limit_relax_delay after connect_to_p2p_network()
       fc::time_point _host_limit_hard_until = fc::time_point::maximum();
       fc::time_point _last_host_limit_relaxed_log_time;
+      /// the connection dial_new_host_for_connection_over_host_limit() started: only it, once active, closes a
+      /// connection over the per-host limit
+      std::weak_ptr<peer_connection> _host_limit_give_way_dial;
+      /// peers whose dial failed because our previous connection to them still holds the address pair
+      local_endpoint_in_use_holds _local_endpoint_in_use_holds;
 
       peer_database             _potential_peer_db;
       coalescing_loop_trigger   _connect_loop_trigger;
@@ -428,7 +575,8 @@ namespace graphene { namespace net {
       fc::promise<void>::ptr        _retrigger_advertise_inventory_loop_promise;
       fc::future<void>              _advertise_inventory_loop_done;
       std::set<std::shared_ptr<full_block_type>> _new_block_inventory;
-      std::set<std::shared_ptr<full_transaction_type>> _new_transaction_inventory;
+      /// in the order they were validated or released, so a transaction is advertised after those it depends on
+      std::vector<std::shared_ptr<full_transaction_type>> _new_transaction_inventory;
       // @}
 
       fc::future<void>     _terminate_inactive_connections_loop_done;
@@ -462,45 +610,63 @@ namespace graphene { namespace net {
       std::unordered_set<peer_connection_ptr>                     _closing_connections;
       /** stores connections we've closed, but are still waiting for the OS to notify us that the socket is really closed */
       std::unordered_set<peer_connection_ptr>                     _terminating_connections;
+      /** connections we dial only to check whether a node accepts connections (on_check_firewall_message()): none of
+       * the lists above, so they count as no connection of ours */
+      std::unordered_set<peer_connection_ptr>                     _firewall_check_dials;
 
       boost::circular_buffer<item_hash_t> _most_recent_blocks_accepted; // the /n/ most recent blocks we've accepted (currently tuned to the max number of connections)
+      /// ids and legacy message hashes of the blocks the client refused last (GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED)
+      boost::circular_buffer<item_hash_t> _recently_refused_blocks;
       disconnect_breaker _invalid_block_disconnect_breaker{GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_COUNT,
                                                            fc::seconds(GRAPHENE_NET_INVALID_BLOCK_DISCONNECT_BREAKER_WINDOW_SEC)};
       disconnect_breaker _block_body_mismatch_disconnect_breaker{GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_COUNT,
                                                                  fc::seconds(GRAPHENE_NET_BLOCK_BODY_MISMATCH_DISCONNECT_BREAKER_WINDOW_SEC)};
+      disconnect_breaker _withholding_disconnect_breaker{GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT,
+                                                         fc::seconds(GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC)};
+      // whether the peer the withholding breaker kept since it last let a strike disconnect go ahead was logged
+      bool _withholding_disconnect_breaker_warned = false;
       // monotone mirrors of the chain state used to judge advertised/queued block ids without a
       // delegate round trip per decision; refreshed on every accepted block (staleness is
       // conservative: at worst we briefly treat a just-dead fork block as still fetchable)
       uint32_t _cached_head_block_num = 0;
       uint32_t _cached_last_irreversible_block_num = 0;
       fc::time_point _last_head_advance_time; // when _cached_head_block_num last increased
+      // when a block a peer delivered that we pushed onto the chain we follow last moved our head, or when we first saw
+      // our head: blocks we produced don't count (see restart_sync_if_head_stalled())
+      fc::time_point _last_head_advance_by_peer_time;
       fc::time_point _last_block_from_any_peer_time; // when a peer last gave us a block that we pushed; see record_block_delivered_by()
       fc::time_point _behind_since; // since when our head is behind with the chain not held; see expand_peers_while_starved()
       // the running peer expansion (see expand_peers_while_starved()): when it started, since when the peers we had
-      // delivered no block when it did, and how many connections it holds slots for; a target of 0 while none runs
+      // delivered no block when it did, our head block number when it did, and how many connections it holds slots
+      // for; a target of 0 while none runs
       fc::time_point _peer_expansion_started;
       fc::time_point _peer_expansion_starved_since;
+      uint32_t _peer_expansion_head_block_num = 0;
       uint32_t _peer_expansion_target = 0;
       fc::time_point _peer_expansion_ended; // when the last peer expansion ended
-      // until when a peer we replaced may not take a slot again, by node id and by the endpoint we dial it at
-      std::map<node_id_t, fc::time_point> _replaced_peer_backoff_by_node_id;
+      fc::time_point _head_current_since; // since when our head is not behind; see find_silent_peers_to_replace()
+      // until when a peer we replaced may not take a slot again, by its node key and by the endpoint we dial it at
+      std::map<node_id_t, fc::time_point> _replaced_peer_backoff_by_node_public_key;
       std::map<fc::ip::endpoint, fc::time_point> _replaced_peer_backoff_by_endpoint;
-      // the node id that answered our hello at each endpoint we dialed, so another address of a node we are connected to
+      // the node key that answered our hello at each endpoint we dialed, so another address of a node we are connected to
       // is not dialed (see is_endpoint_of_connected_node()); at most GRAPHENE_NET_MAX_PEERDB_SIZE entries
-      std::map<fc::ip::endpoint, node_id_t> _node_id_by_dialed_endpoint;
+      std::map<fc::ip::endpoint, node_id_t> _node_public_key_by_dialed_endpoint;
 
-      uint32_t _sync_item_type;
+      uint32_t _sync_item_type; /// set in the constructor, before any peer can be asked for sync item ids
       uint32_t _total_number_of_unfetched_items; /// the number of items we still need to fetch while syncing
       std::vector<uint32_t> _hard_fork_block_numbers; /// list of all block numbers where there are hard forks
 
       blockchain_tied_message_cache<std::shared_ptr<full_block_type>> _block_message_cache; /// cache blocks we have received and might be required to provide to other peers via inventory requests
-      blockchain_tied_message_cache<std::shared_ptr<full_transaction_type>> _transaction_message_cache{GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_EXPECTED_SIZE}; /// cache blocks we have received and might be required to provide to other peers via inventory requests
+      blockchain_tied_message_cache<std::shared_ptr<full_transaction_type>> _transaction_message_cache{GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_EXPECTED_SIZE,
+                                                                                                       fc::seconds(GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_DURATION_SEC),
+                                                                                                       GRAPHENE_NET_TRANSACTION_MESSAGE_CACHE_MAX_BYTES}; /// cache transactions we have received and might be required to provide to other peers via inventory requests
 
       fc::rate_limiting_group _rate_limiter;
 
       uint32_t _last_reported_number_of_connections; // number of connections last reported to the client (to avoid sending duplicate messages)
 
       fc::future<void> _fetch_updated_peer_lists_loop_done;
+      fc::time_point _last_peer_list_fetch_time; /// when fetch_updated_peer_lists_loop() last asked the active peers for addresses
 
       boost::circular_buffer<uint32_t> _average_network_read_speed_seconds;
       boost::circular_buffer<uint32_t> _average_network_write_speed_seconds;
@@ -524,6 +690,8 @@ namespace graphene { namespace net {
       fc::time_point _last_withholding_warning_time;
       uint32_t _strikes_since_withholding_warning = 0;
       uint32_t _strike_disconnects_since_withholding_warning = 0;
+      // item_not_available answers for advertised items, until another peer delivers the item or they are forgotten
+      unavailable_answers _unavailable_answers;
 
       /* We have two alternate paths through the schedule_peer_for_deletion code -- one that
        * uses a mutex to prevent one fiber from adding items to the queue while another is deleting
@@ -549,23 +717,38 @@ namespace graphene { namespace net {
       std::list<fc::future<void>> _handle_message_calls_in_progress;
       std::set<message_hash_type> _message_ids_currently_being_processed;
 
-      /// the outcome of validating a transaction a peer sent us; it refers to the peer only by node id,
-      /// because the peer may be gone by the time the outcome is applied
+      /// the outcome of validating a transaction a peer sent us; it refers to the peer only by its node key (and names
+      /// it by node id), because the peer may be gone by the time the outcome is applied
       struct transaction_completion
       {
         std::shared_ptr<full_transaction_type> full_transaction;
         message_hash_type message_hash;
         fc::time_point received_time;
         node_id_t originating_peer;
+        node_id_t originating_peer_key;
         fc::time_point submitted_time;
         fc::time_point validated_time;
         fc::exception_ptr error;
+        bool relay = true;
+        bool ignored = false;
       };
       /// filled by the delegate's validation callbacks on the chain's writer thread, applied on our thread
       std::shared_ptr<completion_queue<transaction_completion>> _transaction_completions;
+      struct held_transaction_outcome
+      {
+        std::shared_ptr<full_transaction_type> full_transaction;
+        bool released = false;
+      };
+      /// filled through the delegate's transaction_release_callback, advertised (or their holds ended) on our thread
+      std::shared_ptr<completion_queue<held_transaction_outcome>> _released_transactions;
+      using handed_over_item = std::variant<std::shared_ptr<full_block_type>, std::shared_ptr<full_transaction_type>>;
+      /// filled by node::broadcast_without_waiting() on the client's threads, broadcast on our thread in the order handed over
+      std::shared_ptr<completion_queue<handed_over_item>> _handed_over_items;
       in_flight_limit _transactions_in_flight;
       /// since when the transactions in flight have been at maximum_transactions_in_flight, while they are
       std::optional<fc::time_point> _in_flight_cap_reached_since;
+      /// whether the last fetch pass had no room left below maximum_transactions_in_flight, so a validation result wakes the next
+      bool _fetch_bound_by_in_flight_cap = false;
       /// bytes of the transactions received from peers whose validation results have not been applied yet
       uint64_t _transaction_bytes_being_validated = 0;
       /// the mean size of the transactions peers sent us that validated, the size expected of a transaction
@@ -584,6 +767,7 @@ namespace graphene { namespace net {
       node_impl(const std::string& user_agent, appbase::application& app, hive::chain::blockchain_worker_thread_pool& thread_pool);
       virtual ~node_impl();
       void save_active_peers_to_peer_database();
+      void refresh_verified_time_of_active_dials();
 
       void save_node_configuration();
 
@@ -600,6 +784,9 @@ namespace graphene { namespace net {
       void update_last_requested_block_number_for_peers_on_this_fork(uint32_t last_requested_block_number, const item_hash_t& last_requested_block_id);
       void fetch_sync_items_loop();
       void trigger_fetch_sync_items_loop();
+      void on_item_request_ended(peer_connection& peer);
+      static bool sync_waits_for_item_requests(const peer_connection& peer);
+      static bool sync_wait_for_transactions_over(const peer_connection& peer, fc::time_point now);
 
       /// a peer listed in a fetch pass, and the items it is to be asked for
       struct peer_and_items_to_fetch
@@ -612,6 +799,23 @@ namespace graphene { namespace net {
         size_t transactions = 0;
         bool done = false;
         std::vector<item_id> item_ids;
+        /// where the transactions taken newest first (fetch_candidate_order::newest_first) begin in item_ids, if any
+        std::optional<size_t> newest_first_from;
+      };
+      /// a connection's standing as a block source in a pass of fetch_items_loop()
+      struct block_source_rating
+      {
+        std::optional<fc::microseconds> delivery_time; ///< block_delivery_average::average(), decayed
+        bool slow = false;
+      };
+      /// the connections' standing as block sources in a pass of fetch_items_loop() (see rate_block_sources())
+      struct block_source_ratings
+      {
+        std::unordered_map<const peer_connection*, block_source_rating> ratings;
+        /// the peer whose delivery average a slow source is judged by, if any
+        peer_connection_ptr measure;
+        /// whether a connected peer that delivered us a block is not deprioritized
+        bool preferred_source_connected = false;
       };
       /// the peers listed in a pass of fetch_items_loop()
       struct fetch_pass
@@ -619,6 +823,13 @@ namespace graphene { namespace net {
         std::vector<peer_and_items_to_fetch> peers;
         /// each listed peer, and whether it ranks as an idle block source (see judge_fetch_candidate())
         std::unordered_map<const peer_connection*, bool> idle_block_sources;
+        /// each connection's delivery average and whether it is a slow source, as of the pass's start
+        block_source_ratings block_sources;
+        /// the sources of each block judged in the pass, ranked when the block is first judged: neither the
+        /// advertisements nor the peers that can take it change within a pass
+        std::unordered_map<item_id, block_source_ranking, p2p_item_hash> ranked_blocks;
+        /// how many more transactions the pass may request below maximum_transactions_in_flight (the maximum for no cap)
+        size_t in_flight_room = std::numeric_limits<size_t>::max();
       };
       void fetch_items_loop();
       fetch_pass list_peers_for_fetch_pass(fc::time_point pass_start, transaction_fetch_gate& gate,
@@ -629,9 +840,13 @@ namespace graphene { namespace net {
       fc::time_point oldest_item_timestamp_to_fetch() const;
       /// drops the items to fetch we heard about too long ago, returning how many
       size_t remove_expired_items_to_fetch();
-      /// @p pass_peers: the peers listed in the fetch pass, each with whether it had nothing outstanding when the pass began
-      fetch_candidate_verdict judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item,
-                                                    const std::unordered_map<const peer_connection*, bool>& pass_peers);
+      /// lowers @p next_check to when a block kept waiting for a better source is judged again
+      fetch_candidate_verdict judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item, fetch_pass& pass,
+                                                    fc::time_point& next_check);
+      /// the median of the delivery averages of the connected proven peers, which the averages decay towards
+      std::optional<fc::microseconds> neutral_block_delivery_time() const;
+      /// each connection's delivery average at @p now and whether it is a slow source (is_slow_block_source())
+      block_source_ratings rate_block_sources(fc::time_point now) const;
       /// whether @p peer would be asked for transaction @p item: the transaction verdict of judge_fetch_candidate(),
       /// without taking the item
       bool is_transaction_candidate_wanted(const peer_connection* peer, const item_id& item) const;
@@ -648,19 +863,25 @@ namespace graphene { namespace net {
        */
       uint64_t transaction_bytes_on_their_way() const;
       /**
-       * The bytes expected of a transaction requested from @p peer: its own recent mean once it has sent us one, and
-       * until then the mean of the transactions peers sent us that validated.  A peer that never delivers one can't
-       * make each of its requests count as a transaction of the largest size against the fetch gate's headroom
+       * The bytes expected of a transaction requested from @p peer: its own recent mean once it has sent us one the
+       * chain accepted, and until then the mean of the transactions peers sent us that validated.  A peer that never
+       * delivers a valid one can't make each of its requests count as a transaction of the largest size against the
+       * fetch gate's headroom
        */
       uint64_t expected_transaction_bytes(const peer_connection& peer) const;
+      /// the largest transaction the chain accepts now (node_delegate::get_maximum_transaction_size()), no limit while unknown
+      size_t largest_transaction_size() const;
+      /// how many more transactions @p peer may be asked for below GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER
+      static size_t unjudged_transaction_room(const peer_connection& peer);
       /**
        * Asks another peer that advertised it for each block whose outstanding requests are all past their deadlines
        * (see block_request_deadline()), while fewer than GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK are, and
        * deprioritizes the peers that kept us waiting for it.  Lowers @p next_check to when the next block comes due
        */
       void rerequest_overdue_blocks(fc::time_point now, fc::time_point& next_check);
-      /// how many peers a block request for @p item is outstanding with
-      uint32_t outstanding_block_requests(const item_id& item) const;
+      /// how many peers a block request for @p item younger than active_ignored_request_timeout at @p now is
+      /// outstanding with: the requests that take a place among the block's outstanding ones (see rerequest_overdue_blocks())
+      uint32_t outstanding_block_requests(const item_id& item, fc::time_point now) const;
       /// whether a block request for @p item is outstanding with a peer other than @p peer (see rerequest_overdue_blocks())
       bool is_block_requested_from_another_peer(const peer_connection* peer, const item_id& item) const;
       void add_fetch_candidate(peer_connection* peer, const item_id& item);
@@ -706,14 +927,27 @@ namespace graphene { namespace net {
       uint32_t get_number_of_connections();
       bool holds_connection_slot(const peer_connection& peer) const;
       uint32_t get_number_of_connections_holding_slots() const;
-      const char* get_inbound_connection_refusal(const fc::ip::address& address);
-      void warn_of_refused_inbound_connections();
-      peer_connection_ptr get_peer_by_node_id(const node_id_t& id);
+      const char* get_inbound_connection_refusal(const fc::ip::address& address, peer_connection_ptr& to_close);
+      void close_handshaking_connection_for_new_one(const peer_connection_ptr& peer);
+      void warn_of_inbound_connections_closed_at_accept();
+      peer_connection_ptr get_peer_by_node_public_key(const node_id_t& node_public_key);
 
       bool is_already_connected_to_id(const node_id_t& node_id);
+      bool is_already_connected_to_key(const node_id_t& node_public_key);
+      bool is_hello_from_self(const peer_connection* peer) const;
+      void warn_of_node_sharing_our_key(const peer_connection* peer);
       /// remote addresses of the active and handshaking connections; with @p accepted_only, of those whose hello we accepted
       std::vector<fc::ip::address> get_connection_addresses(bool accepted_only, const peer_connection* excluded = nullptr);
+      bool is_dialed_configured_endpoint(const peer_connection* peer) const;
       bool is_exempt_from_host_limit(const peer_connection* peer);
+      bool is_operator_configured_peer(const peer_connection* peer);
+      bool is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const;
+      fc::optional<fc::ip::address> get_peer_database_source(const peer_connection* peer);
+      /// the active and handshaking connections, as select_connection_candidates() sees them
+      std::vector<host_limited_connection> get_held_connections();
+      bool is_outside_group_limits(const fc::ip::address& address) const;
+      bool exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded);
+      bool shares_host_with_most_inbound_connections(const fc::ip::address& address, const peer_connection* excluded);
       void warn_if_inbound_connections_share_host(const fc::ip::address& refused_address);
       bool is_host_limit_relaxed() const;
       bool accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address);
@@ -724,7 +958,8 @@ namespace graphene { namespace net {
       void dial_new_host_for_connection_over_host_limit();
       void give_way_to_connection_under_host_limit(const peer_connection* new_peer);
       connection_spread get_active_connection_spread();
-      bool merge_address_info_with_potential_peer_database( const std::vector<address_info> addresses );
+      bool merge_address_info_with_potential_peer_database( const std::vector<address_info> addresses,
+                                                            const fc::optional<fc::ip::address>& source );
       void display_current_connections();
       uint32_t calculate_unsynced_block_count_from_all_peers();
       std::vector<item_hash_t> create_blockchain_synopsis_for_peer( const peer_connection* peer );
@@ -736,6 +971,9 @@ namespace graphene { namespace net {
       void on_message( peer_connection* originating_peer,
                        const message& received_message ) override;
 
+      bool refuse_hello_before_decoding( peer_connection* originating_peer, const message& received_hello );
+      void disconnect_after_unexpected_hello( peer_connection* originating_peer );
+      void request_addresses( peer_connection* peer );
       void on_hello_message( peer_connection* originating_peer,
                              const hello_message& hello_message_received );
 
@@ -751,6 +989,9 @@ namespace graphene { namespace net {
       void on_address_message( peer_connection* originating_peer,
                                const address_message& address_message_received );
 
+      bool accept_sync_message( peer_connection* originating_peer, const char* message_name, uint32_t item_type,
+                                size_t id_count, size_t max_ids );
+      bool accept_long_synopsis( peer_connection* originating_peer, size_t synopsis_size );
       void on_fetch_blockchain_item_ids_message( peer_connection* originating_peer,
                                                  const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received );
       bool is_item_id_being_processed(const item_hash_t& block_id);
@@ -794,6 +1035,11 @@ namespace graphene { namespace net {
                                           const current_time_reply_message& current_time_reply_message_received );
 
       void forward_firewall_check_to_next_available_peer(firewall_check_state_data* firewall_check_state);
+      void send_firewall_check_reply(peer_connection* peer, const node_id_t& node_id, const fc::ip::endpoint& endpoint_checked,
+                                     firewall_check_result result);
+      void on_own_firewall_check_succeeded(peer_connection* reporter, const fc::ip::endpoint& endpoint_checked);
+      bool is_local_address_of_a_connection(const fc::ip::address& address) const;
+      void judge_firewall_check_dials(fc::time_point now);
 
       void on_check_firewall_message(peer_connection* originating_peer,
                                      const check_firewall_message& check_firewall_message_received);
@@ -804,9 +1050,6 @@ namespace graphene { namespace net {
       void on_get_current_connections_request_message(peer_connection* originating_peer,
                                                       const get_current_connections_request_message& get_current_connections_request_message_received);
 
-      void on_get_current_connections_reply_message(peer_connection* originating_peer,
-                                                    const get_current_connections_reply_message& get_current_connections_reply_message_received);
-
       void on_connection_closed(peer_connection* originating_peer) override;
 
       void refresh_cached_chain_state();
@@ -815,27 +1058,35 @@ namespace graphene { namespace net {
         known,               // we already have this exact block (main chain or fork database)
         dead_fork,           // at or below our last irreversible block and not ours: can never apply
         fetchable,           // plausible block we don't have
-        implausible_future   // claims a height so far past our head it can't be a real new block
+        implausible_future,  // claims a height so far past our head it can't be a real new block
+        refused              // the client refused it recently (block_handling_result::refused)
       };
       block_id_classification classify_advertised_block_id(const item_hash_t& block_id_hash);
+      bool is_recently_refused_block(const item_hash_t& item_hash) const;
+      void record_refused_block(const std::shared_ptr<full_block_type>& full_block);
+      bool is_past_unchecked_block_rate(peer_connection* peer, fc::time_point now);
       bool stalled_head_resync_due(peer_connection* peer);
+      bool far_ahead_resync_due(peer_connection* peer, uint32_t advertised_block_num);
       uint32_t highest_block_number_known_for_peer(const peer_connection& peer);
       void restart_sync_if_head_stalled();
       void record_block_delivered_by(peer_connection* peer);
       void record_requested_delivery(peer_connection* peer);
       void record_unavailable_advertised_item(peer_connection* peer, const item_id& item);
       void record_late_block_copy(peer_connection* peer, const item_id& item);
-      void record_withholding_strike(peer_connection* peer, const item_id& item);
+      void record_withholding_strike(peer_connection* peer, const item_id& item, fc::time_point answered);
+      void record_item_shown_available(const item_id& item, const node_id_t& delivering_peer);
       void expand_peers_while_starved();
       bool is_taken_up_for_peer_expansion(const peer_connection& peer) const;
-      void end_peer_expansion(bool new_peer_delivered);
+      bool is_syncing_from_us(const peer_connection& peer) const;
+      bool advertised_block_pushed_in_peer_expansion(const peer_connection& peer);
+      void end_peer_expansion(size_t dialed_peers_delivered, bool other_peer_delivered);
       std::vector<peer_connection_ptr> find_silent_peers_to_replace();
       void disconnect_silent_peer(peer_connection* peer);
       void back_off_replaced_peer(peer_connection* peer, uint32_t seconds);
-      void remember_node_id_of_dialed_endpoint(const fc::ip::endpoint& endpoint, const node_id_t& node_id);
+      void remember_node_public_key_of_dialed_endpoint(const fc::ip::endpoint& endpoint, const node_id_t& node_public_key);
       bool is_endpoint_of_connected_node(const fc::ip::endpoint& endpoint);
       void forget_expired_replaced_peer_backoffs(fc::time_point now);
-      fc::optional<fc::time_point> replaced_peer_backoff_end(const node_id_t& node_id, const fc::optional<fc::ip::endpoint>& endpoint);
+      fc::optional<fc::time_point> replaced_peer_backoff_end(const node_id_t& node_public_key, const fc::optional<fc::ip::endpoint>& endpoint);
       void count_failed_connection_attempt(peer_connection* peer, potential_peer_last_connection_disposition disposition,
                                            uint32_t counted_at_most = std::numeric_limits<uint32_t>::max());
       bool invalid_block_disconnect_breaker_tripped();
@@ -847,9 +1098,12 @@ namespace graphene { namespace net {
       void process_backlog_of_sync_blocks();
       void trigger_process_backlog_of_sync_blocks();
       void process_block_during_sync(peer_connection* originating_peer, const std::shared_ptr<full_block_type>& full_block);
-      /// @p late: the peer's copy completed after its request's deadline (see record_late_block_copy())
+      /// @p late: the peer's copy completed after its request's deadline, and another peer advertised the block too; it
+      /// deprioritizes the peer only if another copy came first (see record_late_block_copy()), and a first copy that is
+      /// late restores no priority.  @p delivery_time: how long after the
+      /// request was written the copy completed, when another peer advertised the block too
       void process_block_during_normal_operation(peer_connection* originating_peer, const std::shared_ptr<full_block_type>& full_block,
-                                                 bool late);
+                                                 bool late, std::optional<fc::microseconds> delivery_time);
       /// @p arrival_completed: when the message's last bytes arrived
       void process_block_message(peer_connection* originating_peer, const message& message_to_process, const message_hash_type& message_hash,
                                  fc::time_point arrival_completed);
@@ -860,7 +1114,7 @@ namespace graphene { namespace net {
       void process_ordinary_message(peer_connection* originating_peer, const message& message_to_process, const message_hash_type& message_hash);
 
       void start_synchronizing();
-      void start_synchronizing_with_peer(const peer_connection_ptr& peer);
+      void start_synchronizing_with_peer(const peer_connection_ptr& peer, bool keep_sync_fetching_inhibited = false);
 
       void new_peer_just_added(const peer_connection_ptr& peer); /// called after a peer finishes handshaking, kicks off syncing
 
@@ -880,6 +1134,10 @@ namespace graphene { namespace net {
       void move_peer_to_active_list(const peer_connection_ptr& peer);
       void move_peer_to_closing_list(const peer_connection_ptr& peer);
       void move_peer_to_terminating_list(const peer_connection_ptr& peer);
+      /// whether @p peer is neither active nor handshaking: its connection is closing, terminating or closed
+      bool is_closing(const peer_connection_ptr& peer) const;
+      /// gives what @p peer owes us (sync and item requests, a firewall check delegated to it) to other peers
+      void hand_back_requests_of_closing_peer(peer_connection* peer);
 
       peer_connection_ptr get_connection_to_endpoint( const fc::ip::endpoint& remote_endpoint );
 
@@ -911,9 +1169,11 @@ namespace graphene { namespace net {
       std::vector<peer_status> get_connected_peers() const;
       uint32_t                 get_connection_count() const;
 
-      void broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data);
+      void broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data, bool applied);
       void broadcast(const std::shared_ptr<full_transaction_type>& full_transaction, const message_propagation_data& propagation_data);
       void advertise_block(const std::shared_ptr<full_block_type>& full_block);
+      void advertise_released_transactions();
+      void broadcast_handed_over_items();
       void broadcast(const std::shared_ptr<full_block_type>& full_block);
       void broadcast(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
 
@@ -1037,6 +1297,8 @@ namespace graphene { namespace net {
       _recent_block_interval_in_seconds(HIVE_BLOCK_INTERVAL),
       _user_agent_string(user_agent),
       _most_recent_blocks_accepted(GRAPHENE_NET_DEFAULT_MAX_CONNECTIONS),
+      _recently_refused_blocks(2 * GRAPHENE_NET_REFUSED_BLOCKS_REMEMBERED),
+      _sync_item_type(block_message_type),
       _total_number_of_unfetched_items(0),
       _rate_limiter(0, 0),
       _last_reported_number_of_connections(0),
@@ -1065,6 +1327,18 @@ namespace graphene { namespace net {
           if (!completions->is_closed())
             apply_transaction_completions();
         }, "apply_transaction_completions");
+      });
+      _released_transactions = std::make_shared<completion_queue<held_transaction_outcome>>([this]() {
+        _thread->async([this, released = _released_transactions]() {
+          if (!released->is_closed())
+            advertise_released_transactions();
+        }, "advertise_released_transactions");
+      });
+      _handed_over_items = std::make_shared<completion_queue<handed_over_item>>([this]() {
+        _thread->async([this, handed_over = _handed_over_items]() {
+          if (!handed_over->is_closed())
+            broadcast_handed_over_items();
+        }, "broadcast_handed_over_items");
       });
     }
 
@@ -1103,7 +1377,12 @@ namespace graphene { namespace net {
         fc::path configuration_file_name( _node_configuration_directory / NODE_CONFIGURATION_FILENAME );
         try
         {
-          fc::json::save_to_file( _node_configuration, configuration_file_name );
+          const fc::variant_object configuration = fc::variant(_node_configuration).get_object();
+          fc::mutable_variant_object saved;
+          saved(operator_set_values_only_key, true)("private_key", configuration["private_key"]);
+          for (const std::string& field : _saved_configuration_fields)
+            saved(field, configuration[field.c_str()]);
+          fc::json::save_to_file( saved, configuration_file_name );
         }
         catch (const fc::canceled_exception&)
         {
@@ -1128,8 +1407,34 @@ namespace graphene { namespace net {
           if (updated_peer_record)
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
+            if (active_peer->direction == peer_connection_direction::outbound)
+              record_completed_hello(*updated_peer_record);
             _potential_peer_db.update_entry(*updated_peer_record);
           }
+        }
+      }
+    }
+
+    // An active connection of ours held for verified_peer_refresh_interval works: its record's time verified is set
+    // again once it is that old, so a connection held longer than the lifetime keeps it, and its failed dials are
+    // cleared.  Nothing else clears them
+    void node_impl::refresh_verified_time_of_active_dials()
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::microseconds interval = fc::seconds(_node_configuration.verified_peer_refresh_interval);
+      for (const peer_connection_ptr& active_peer : _active_connections)
+      {
+        if (active_peer->direction != peer_connection_direction::outbound || !active_peer->dial_outcome_recorded ||
+            fc::time_point::now() - active_peer->get_connection_time() < interval)
+          continue;
+        const fc::optional<fc::ip::endpoint> endpoint_for_db = active_peer->get_endpoint_for_db();
+        if (!endpoint_for_db)
+          continue;
+        fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint_for_db);
+        if (updated_peer_record && is_due_for_verified_refresh(*updated_peer_record, _node_configuration.verified_peer_refresh_interval))
+        {
+          record_verified_connection(*updated_peer_record);
+          _potential_peer_db.update_entry(*updated_peer_record);
         }
       }
     }
@@ -1305,15 +1610,17 @@ namespace graphene { namespace net {
             bool initiated_connection_this_pass = false;
             _potential_peer_database_updated = false;
 
-            // Dial IPv6 candidates before IPv4 ones, past each family's reserved share
-            // (select_connection_candidates).  A node reachable over both families
-            // appears as two unrelated entries here; whichever connection finishes its
-            // handshake first is kept and the other is dropped as a duplicate, so dialing
-            // order biases dual-stack peers toward IPv6 without affecting single-family peers.
+            // Past each family's reserved share, candidates of either family are dialed in database order, spread
+            // over network groups (select_connection_candidates).  A node reachable over both families appears as
+            // two unrelated entries here; whichever connection finishes its handshake first is kept and the other
+            // is dropped as a duplicate.
             uint32_t unroutable_ipv4_candidates = 0;
             uint32_t unroutable_ipv6_candidates = 0;
             std::vector<connection_candidate> candidates = get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates);
-            const std::vector<fc::ip::address> held_addresses = get_connection_addresses(false);
+            const std::vector<host_limited_connection> held = get_held_connections();
+            std::vector<fc::ip::address> held_addresses;
+            for (const host_limited_connection& connection : held)
+              held_addresses.push_back(connection.address);
             if (_peer_expansion_target != 0)
             {
               // a peer expansion looks for peers that can serve us where the ones we hold can't: hosts we hold no
@@ -1325,7 +1632,7 @@ namespace graphene { namespace net {
               });
             }
             const std::vector<fc::ip::endpoint> selected = select_connection_candidates(
-              candidates, held_addresses, get_connection_selection_limits(get_desired_number_of_connections() - get_number_of_connections_holding_slots()));
+              candidates, held, get_connection_selection_limits(get_desired_number_of_connections() - get_number_of_connections_holding_slots()));
             if (is_host_limit_relaxed())
             {
               // a candidate that is not exempt and on a host at the limit was picked past it
@@ -1390,8 +1697,11 @@ namespace graphene { namespace net {
         }
         // either we have connected to enough nodes, or we don't have any good candidates to connect to
         // right now: wait for something to change, or for retry delays to expire
+        // (a peer held for its address pair is due again when its hold ends, which may come sooner)
+        const fc::time_point now = fc::time_point::now();
         _connect_loop_trigger.wait(fc::milliseconds(GRAPHENE_NET_CONNECT_LOOP_MINIMUM_INTERVAL_MS),
-                                   fc::time_point::now() + fc::seconds(GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC));
+                                   std::min(now + fc::seconds(GRAPHENE_NET_CONNECT_LOOP_MAXIMUM_WAIT_SEC),
+                                            _local_endpoint_in_use_holds.next_release(now)));
       }// while(!canceled)
     }
 
@@ -1400,6 +1710,8 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       std::vector<connection_candidate> candidates;
+      const fc::time_point now = fc::time_point::now();
+      _local_endpoint_in_use_holds.expire(now);
       for (peer_database::iterator iter = _potential_peer_db.begin(); iter != _potential_peer_db.end(); ++iter)
       {
         dlog("potential peer to connect to: ${iter}",("iter",*iter));
@@ -1419,7 +1731,8 @@ namespace graphene { namespace net {
         }
 
         if (!is_connection_to_endpoint_in_progress(iter->endpoint) &&
-            is_due_for_connection_attempt(*iter, delay_until_retry, fc::time_point::now()) &&
+            is_due_for_connection_attempt(*iter, delay_until_retry, now) &&
+            !_local_endpoint_in_use_holds.is_held(iter->endpoint, now) &&
             !replaced_peer_backoff_end(node_id_t(), iter->endpoint) &&
             !is_endpoint_of_connected_node(iter->endpoint))
           candidates.push_back(connection_candidate{iter->endpoint,
@@ -1436,22 +1749,26 @@ namespace graphene { namespace net {
       limits.desired_connections = _node_configuration.desired_number_of_connections;
       limits.maximum_connections_per_host = _node_configuration.maximum_connections_per_host;
       limits.reserved_address_family_percent = _node_configuration.reserved_address_family_percent;
+      if (_node_configuration.maximum_connections_per_host != 0)
+        limits.outbound_connections_per_group = GRAPHENE_NET_MAXIMUM_OUTBOUND_CONNECTIONS_PER_GROUP;
       limits.relax_connections_per_host = is_host_limit_relaxed();
       return limits;
     }
 
     // A connection let past the defaulted per-host limit gives way to a host under it.  While we are full, one candidate
-    // under the limit is dialed past the desired number (up to the maximum); once it is active,
-    // give_way_to_connection_under_host_limit() closes a connection over the limit.  Dialing first means a
-    // candidate that fails to connect costs nothing, and the node never drops below the desired number for it.  Only
-    // active connections count toward the desired number here, so a handshaking one (a peer that never sends its hello)
-    // does not hold the dial back; one dial of ours at a time is handshaking, so the extra stays one connection
+    // under the limit is dialed past the desired number, and past the maximum by that one connection when the maximum
+    // is no higher (p2p-max-connections at or below the desired number); once it is active,
+    // give_way_to_connection_under_host_limit() closes a connection over the limit for it, and for no other.  Dialing
+    // first means a candidate that fails to connect costs nothing, and the node never drops below the desired number
+    // for it.  Only active connections count toward the desired number here, so a handshaking one (a peer that never
+    // sends its hello) does not hold the dial back; one dial of ours at a time is handshaking, so the extra stays one
+    // connection
     void node_impl::dial_new_host_for_connection_over_host_limit()
     {
       VERIFY_CORRECT_THREAD();
       if (node_is_shutting_down() || !is_host_limit_relaxed() ||
           _active_connections.size() < get_desired_number_of_connections() ||
-          get_number_of_connections_holding_slots() >= _node_configuration.maximum_number_of_connections ||
+          get_number_of_connections_holding_slots() > _node_configuration.maximum_number_of_connections ||
           std::any_of(_handshaking_connections.begin(), _handshaking_connections.end(), [](const peer_connection_ptr& peer) {
             // a connection we dial is outbound once its task starts, an accepted one inbound
             return peer->direction != peer_connection_direction::inbound;
@@ -1463,10 +1780,11 @@ namespace graphene { namespace net {
       connection_selection_limits limits = get_connection_selection_limits(1);
       limits.relax_connections_per_host = false;
       for (const fc::ip::endpoint& endpoint : select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                                           get_connection_addresses(false), limits))
+                                                                           get_held_connections(), limits))
       {
         ilog("dialing ${peer}, on a host under the per-host limit, to take the slot of a connection over it", ("peer", endpoint));
         connect_to_endpoint(endpoint);
+        _host_limit_give_way_dial = get_connection_to_endpoint(endpoint);
       }
     }
 
@@ -1538,6 +1856,7 @@ namespace graphene { namespace net {
           {
             ASSERT_TASK_NOT_PREEMPTED();
             std::set<item_hash_t> sync_items_to_request;
+            const fc::time_point now = fc::time_point::now();
 
             // as in fetch_items_loop() (see choose_block_source()), a peer kept despite sending us a block whose
             // body didn't match its header is asked for a block only if no other peer we sync from still has it
@@ -1567,10 +1886,16 @@ namespace graphene { namespace net {
             {
               const peer_connection_ptr& peer = peers_in_request_order[peer_index];
               const bool peer_is_deprioritized = peer_index >= first_deprioritized_peer;
+              if (peer->inhibit_fetching_sync_blocks || !sync_waits_for_item_requests(*peer))
+                peer->sync_waits_for_item_requests_since = fc::time_point();
+              else if (peer->sync_waits_for_item_requests_since == fc::time_point())
+                peer->sync_waits_for_item_requests_since = now;
               if (peer->inhibit_fetching_sync_blocks)
                 dlog("Skipping peer ${peer} because we've inhibited fetching sync blocks from them.  idle: ${idle}, we_need_sync_items_from_peer: ${we_need_sync_items_from_peer}",
                      ("peer", peer->get_remote_endpoint())("idle", peer->idle())("we_need_sync_items_from_peer", peer->we_need_sync_items_from_peer));
-              else if (peer->idle())
+              else if (!peer->idle() && !sync_wait_for_transactions_over(*peer, now))
+                ; // asked once its requests end (on_item_request_ended())
+              else
               {
                 dlog("peer ${peer} is idle", ("peer", peer->get_remote_endpoint()));
                 ++idle_peer_count;
@@ -1652,6 +1977,34 @@ namespace graphene { namespace net {
         _retrigger_fetch_sync_items_loop_promise->set_value();
     }
 
+    // Whether the sync loop has sync blocks to ask of @p peer but passes it over because it holds our item requests (a
+    // transaction or live block fetch) and nothing else we asked it for
+    bool node_impl::sync_waits_for_item_requests(const peer_connection& peer)
+    {
+      return !peer.idle() && peer.sync_items_requested_from_peer.empty() && !peer.item_ids_requested_from_peer &&
+             peer.we_need_sync_items_from_peer && !peer.ids_of_items_to_get.empty();
+    }
+
+    // Whether the sync loop, waiting for @p peer's item requests to end, asks it for sync blocks anyway: only
+    // transactions are outstanding with it and it has waited GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC.  A relay at
+    // live sync may always have one of them outstanding
+    bool node_impl::sync_wait_for_transactions_over(const peer_connection& peer, fc::time_point now)
+    {
+      return peer.sync_waits_for_item_requests_since != fc::time_point() && peer.can_take_item_request() &&
+             now - peer.sync_waits_for_item_requests_since >= fc::seconds(GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC);
+    }
+
+    // The sync loop passes over a peer holding our transaction or live block requests and sleeps; once the last of
+    // them is answered, or one is once the wait is over (sync_wait_for_transactions_over()), nothing else need wake it,
+    // so this does.  A request that times out closes the connection
+    void node_impl::on_item_request_ended(peer_connection& peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (peer.sync_waits_for_item_requests_since != fc::time_point() &&
+          (peer.idle() || sync_wait_for_transactions_over(peer, fc::time_point::now())))
+        trigger_fetch_sync_items_loop();
+    }
+
     fc::time_point node_impl::oldest_item_timestamp_to_fetch() const
     {
       return fc::time_point::now() - fc::seconds(_recent_block_interval_in_seconds * GRAPHENE_NET_MESSAGE_CACHE_DURATION_IN_BLOCKS);
@@ -1674,8 +2027,8 @@ namespace graphene { namespace net {
     }
 
     // expired items are removed from _items_to_fetch before the candidates are judged, so they are dropped here
-    fetch_candidate_verdict node_impl::judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item,
-                                                             const std::unordered_map<const peer_connection*, bool>& pass_peers)
+    fetch_candidate_verdict node_impl::judge_fetch_candidate(const peer_connection_ptr& peer, const item_id& item, fetch_pass& pass,
+                                                             fc::time_point& next_check)
     {
       auto& items_by_id = _items_to_fetch.get<item_id_index>();
       auto iter = items_by_id.find(item);
@@ -1683,34 +2036,99 @@ namespace graphene { namespace net {
         return fetch_candidate_verdict::drop; // we got it, requested it from another peer, or it expired
       if (!peer_advertised_item(peer.get(), item))
         return fetch_candidate_verdict::drop; // the peer said it doesn't have it, sent us a bad copy, or advertised it too long ago
-      const auto listed = pass_peers.find(peer.get());
-      const bool idle = listed != pass_peers.end() && listed->second;
-      if (item.item_type == graphene::net::block_message_type &&
-          (peer->is_block_fetching_deprioritized() || !idle || !peer->delivered_block))
+      if (item.item_type == graphene::net::block_message_type)
       {
         // a peer kept despite sending us a block whose body didn't match its header, or that kept us waiting
         // for a block or said it didn't have one it advertised, is asked only if no other peer advertised the
         // block, so it doesn't delay the genuine one.  A peer that never delivered us a block is asked only if no
-        // peer that did can be: it may advertise blocks only to be asked for them.  A peer with transactions
-        // outstanding would send the block only after their replies, so it is asked only if no idle peer (idle
-        // when the pass began, and advertising transactions to us, see peer_connection::idle_block_source()) as
-        // proven as it can be.  Other peers ask for it from their own candidates when
-        // they can take a request: one listed in this pass that has it among them takes it in its turn, the
-        // others only count as sources
-        std::vector<block_source_candidate> candidates{{peer->is_block_fetching_deprioritized(), true, idle, peer->delivered_block}};
-        for (const peer_connection_ptr& other_peer : _active_connections)
-          if (other_peer != peer && peer_advertised_item(other_peer.get(), item))
-          {
-            const auto other_listed = pass_peers.find(other_peer.get());
-            const bool taker = other_listed != pass_peers.end() && other_peer->fetch_candidates.has_block(item);
-            candidates.push_back({other_peer->is_block_fetching_deprioritized(), taker, taker && other_listed->second,
-                                  other_peer->delivered_block});
-          }
-        if (choose_block_source(candidates) != std::optional<size_t>(0))
+        // peer that did can be: it may advertise blocks only to be asked for them.  Then the one that delivers
+        // blocks fastest (block_delivery_time) is asked, an unmeasured one after a measured one that is not slow; and
+        // of those alike, an idle one (idle when the pass began, and advertising transactions to us, see
+        // peer_connection::idle_block_source()) before one with transactions outstanding, which would send the block
+        // only after their replies.  Other peers ask for it from their own candidates when they can take a request:
+        // one listed in this pass that has it among them takes it in its turn, the others only count as sources
+        const auto candidate = [&](const peer_connection* source, bool taker) {
+          const auto listed = pass.idle_block_sources.find(source);
+          const auto rated = pass.block_sources.ratings.find(source);
+          const block_source_rating rating = rated != pass.block_sources.ratings.end() ? rated->second : block_source_rating();
+          return block_source_candidate{source->is_block_fetching_deprioritized(), taker,
+                                        taker && listed != pass.idle_block_sources.end() && listed->second,
+                                        source->delivered_block, rating.delivery_time, rating.slow};
+        };
+        const block_source_candidate own = candidate(peer.get(), true);
+        const auto [ranked, first_judged] = pass.ranked_blocks.try_emplace(item);
+        if (first_judged)
+          for (const peer_connection_ptr& source : _active_connections)
+            if (source == peer)
+              ranked->second.add(own);
+            else if (peer_advertised_item(source.get(), item))
+              ranked->second.add(candidate(source.get(), pass.idle_block_sources.count(source.get()) != 0 &&
+                                                         source->fetch_candidates.has_block(item)));
+        if (!ranked->second.chooses(own))
           return fetch_candidate_verdict::keep; // in case the other sources disconnect without delivering it
+        // a block nobody was asked for yet goes to a peer that never delivered one, or one deprioritized, only once a
+        // proven peer (if one not deprioritized is connected) had GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS to advertise
+        // it too, and to a slow source (one is slow only next to the proven peer that sets the measure) only once that
+        // one had GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS: the first advertiser of a block is the one asked unless
+        // another can be preferred to it
+        const bool unpreferred = own.deprioritized || !own.delivered;
+        const bool waits_for_faster = !unpreferred && own.slow;
+        const fc::microseconds wait = unpreferred      ? (pass.block_sources.preferred_source_connected ? fc::milliseconds(GRAPHENE_NET_PROVEN_BLOCK_SOURCE_WAIT_MS)
+                                                                                                        : fc::microseconds())
+                                    : waits_for_faster ? fc::milliseconds(GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS)
+                                                       : fc::microseconds();
+        if (wait > fc::microseconds() && !is_block_requested_from_another_peer(peer.get(), item))
+        {
+          const fc::time_point wait_ends = iter->queued + wait;
+          if (fc::time_point::now() < wait_ends)
+          {
+            next_check = std::min(next_check, wait_ends);
+            return fetch_candidate_verdict::keep;
+          }
+          const peer_connection_ptr& measure = pass.block_sources.measure;
+          if (waits_for_faster && measure && !peer_advertised_item(measure.get(), item) &&
+              measure->faster_block_source_waits_missed < GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES)
+            ++measure->faster_block_source_waits_missed;
+        }
       }
       items_by_id.erase(iter);
       return fetch_candidate_verdict::take;
+    }
+
+    std::optional<fc::microseconds> node_impl::neutral_block_delivery_time() const
+    {
+      std::vector<fc::microseconds> averages;
+      for (const peer_connection_ptr& peer : _active_connections)
+        if (peer->delivered_block)
+          if (const std::optional<fc::microseconds> recorded = peer->block_delivery_time.recorded())
+            averages.push_back(*recorded);
+      return median_block_delivery_time(std::move(averages));
+    }
+
+    // the fastest connected proven peer that is not deprioritized, and did not let the faster-source wait pass
+    // GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES times in a row, sets the measure a slow source is judged by
+    node_impl::block_source_ratings node_impl::rate_block_sources(fc::time_point now) const
+    {
+      const std::optional<fc::microseconds> neutral = neutral_block_delivery_time();
+      block_source_ratings rated;
+      std::optional<fc::microseconds> fastest;
+      for (const peer_connection_ptr& peer : _active_connections)
+      {
+        const std::optional<fc::microseconds> average = peer->block_delivery_time.average(now, neutral);
+        rated.ratings[peer.get()].delivery_time = average;
+        const bool preferred = peer->delivered_block && !peer->is_block_fetching_deprioritized();
+        rated.preferred_source_connected |= preferred;
+        if (average && preferred && peer->faster_block_source_waits_missed < GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES &&
+            (!fastest || *average < *fastest))
+        {
+          fastest = average;
+          rated.measure = peer;
+        }
+      }
+      if (fastest)
+        for (auto& [peer, rating] : rated.ratings)
+          rating.slow = rating.delivery_time && is_slow_block_source(*rating.delivery_time, *fastest);
+      return rated;
     }
 
     // A pass of the fetch items loop:
@@ -1744,9 +2162,11 @@ namespace graphene { namespace net {
 
         fetch_pass pass = list_peers_for_fetch_pass(iteration_start, gate, next_peer_unblocked_time);
         take_fetch_turns(pass, gate, next_peer_unblocked_time);
+        _fetch_bound_by_in_flight_cap = pass.in_flight_room == 0;
 
         const fc::time_point next_minimum_due = _fetch_minimum_schedule.record_pass(gate, iteration_start);
         ++_statistics.fetch.wakes;
+        _statistics.record_gate(gate.closed(), iteration_start);
         if (gate.held_back())
           ++_statistics.fetch.transactions_gated;
         if (gate.bounded())
@@ -1763,7 +2183,7 @@ namespace graphene { namespace net {
         // Nothing tells the loop when the pending pool drains (by inclusion in blocks, expiry or drops at
         // max-mempool-size), so while live candidates wait for it the gate is checked again at an interval; once
         // they have all expired (trimmed in list_peers_for_fetch_pass()) the loop waits for a trigger.  API submissions may keep the pool
-        // over the threshold for as long as they last (see transaction_fetch_gate_threshold()).  Replies that free
+        // over the threshold for as long as they last (see is_transaction_fetching_gated()).  Replies that free
         // the headroom need not open a peer's window, so they may not wake the loop either
         const fetch_loop_wait wait = next_fetch_pass(gate, iteration_start,
                                                      fc::microseconds(_node_configuration.fetch_items_minimum_interval_microseconds),
@@ -1781,8 +2201,14 @@ namespace graphene { namespace net {
     {
       // candidates as old as the expired items are dropped too, so that none the gate holds back outlives them
       const fc::time_point oldest_candidate_to_keep = oldest_item_timestamp_to_fetch();
-      const uint32_t in_flight = _transactions_in_flight.in_flight();
+      // the transactions requested and not received yet count against the cap too: they will wait for validation
+      uint32_t in_flight = _transactions_in_flight.in_flight();
+      for (const peer_connection_ptr& peer : _active_connections)
+        in_flight += peer->items_requested_from_peer.transactions();
+      const uint32_t in_flight_cap = _node_configuration.maximum_transactions_in_flight;
       fetch_pass pass;
+      if (in_flight_cap != 0)
+        pass.in_flight_room = in_flight < in_flight_cap ? in_flight_cap - in_flight : 0;
       for (const peer_connection_ptr& peer : _active_connections)
       {
         _fetch_turn_order.visit(peer.get(), pass.peers.size());
@@ -1794,13 +2220,15 @@ namespace graphene { namespace net {
         if (transaction_fetching_inhibited && peer->fetch_candidates.has_transactions() &&
             peer->transaction_fetching_inhibited_until > pass_start)
           next_peer_unblocked_time = std::min(peer->transaction_fetching_inhibited_until, next_peer_unblocked_time);
-        const size_t window = transaction_fetch_window(transaction_fetching_inhibited, in_flight,
-                                                       _node_configuration.maximum_transactions_in_flight,
-                                                       peer->received_transaction_size.transactions_to_request(peer->items_requested_from_peer.transactions()));
+        const size_t window = std::min(transaction_fetch_window(transaction_fetching_inhibited, in_flight, in_flight_cap,
+                                                                peer->received_transaction_size.transactions_to_request(peer->items_requested_from_peer.transactions())),
+                                       unjudged_transaction_room(*peer));
         const size_t max_transactions = gate.transactions_to_request(window, [&]() { return has_transaction_to_fetch(peer); });
         if (max_transactions == 0 && !peer->fetch_candidates.has_blocks())
           continue;
         peer->fetch_candidates.begin_pass();
+        if (pass.block_sources.ratings.empty() && peer->fetch_candidates.has_blocks())
+          pass.block_sources = rate_block_sources(pass_start);
         pass.idle_block_sources.emplace(peer.get(), peer->idle_block_source(pass_start));
         pass.peers.push_back({peer, max_transactions > 0, max_transactions,
                               peer->received_transaction_size.max_transactions_per_request()});
@@ -1813,32 +2241,61 @@ namespace graphene { namespace net {
     // advertised it (see judge_fetch_candidate()); one asked and not delivering is replaced soon
     // (rerequest_overdue_blocks()).  The turns start after the peer that took the last transaction before (see
     // fetch_turn_order), so a headroom worth a few transactions per pass, or the gate's minimum, is spread over the
-    // peers from pass to pass
+    // peers from pass to pass.  In a pass that has only the gate's minimum to give, each round goes first to the peers
+    // whose deliveries the chain accepted, the most accepted first, and while one of them can still take transactions
+    // the others get no more than GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS of the minimum; within the
+    // headroom a peer is asked only up to its share of it (transaction_fetch_gate::peer_share()).  The pass requests
+    // no more transactions than maximum_transactions_in_flight leaves room for.
+    // The minimum takes each peer's newest candidates first, so its transactions are put back into the order they
+    // were advertised in: one that depends on another advertised before it is requested, and so validated, after it
     void node_impl::take_fetch_turns(fetch_pass& pass, transaction_fetch_gate& gate, fc::time_point& next_peer_unblocked_time)
     {
-      _fetch_turn_order.take_turns(pass.peers.size(), [&](size_t turn)
+      size_t accepted_peers_taking = std::count_if(pass.peers.begin(), pass.peers.end(), [](const peer_and_items_to_fetch& listed) {
+        return listed.include_transactions && listed.peer->transactions_accepted > 0;
+      });
+      size_t minimum_to_new_peers = 0;
+      const bool minimum_only = gate.next_request_is_minimum();
+      _fetch_turn_order.take_turns(pass.peers.size(),
+        [&](size_t turn) { return minimum_only ? pass.peers[turn].peer->transactions_accepted : 0; },
+        [&](size_t turn)
       {
         peer_and_items_to_fetch& peer_and_items = pass.peers[turn];
         if (peer_and_items.done)
           return false;
         const peer_connection_ptr& peer = peer_and_items.peer;
-        const bool include_transactions = peer_and_items.include_transactions &&
-                                          gate.may_request_more([&]() { return has_transaction_to_fetch(peer); });
-        const fetch_candidate_order order = include_transactions && gate.next_request_is_minimum() ? fetch_candidate_order::newest_first
-                                                                                                    : fetch_candidate_order::oldest_first;
+        const bool accepted_peer = peer->transactions_accepted > 0;
+        const auto finish = [&]() {
+          peer_and_items.done = true;
+          if (accepted_peer && peer_and_items.include_transactions)
+            --accepted_peers_taking;
+        };
+        bool include_transactions = peer_and_items.include_transactions && pass.in_flight_room > 0 &&
+                                    gate.may_request_more([&]() { return has_transaction_to_fetch(peer); });
+        const bool minimum = include_transactions && gate.next_request_is_minimum();
+        // a peer whose deliveries were never accepted waits for those ranked before it, past its share of the minimum
+        const bool waits = minimum && !accepted_peer && accepted_peers_taking > 0 &&
+                           minimum_to_new_peers >= GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS;
+        if (waits || (include_transactions && !minimum &&
+                      uint64_t(peer->items_requested_from_peer.transactions()) * expected_transaction_bytes(*peer) >= gate.peer_share()))
+          include_transactions = false;
+        const fetch_candidate_order order = minimum ? fetch_candidate_order::newest_first : fetch_candidate_order::oldest_first;
         const std::optional<item_id> item_id_to_fetch =
           peer->fetch_candidates.take_next(include_transactions, order,
-                                           [&](const item_id& candidate) { return judge_fetch_candidate(peer, candidate, pass.idle_block_sources); },
+                                           [&](const item_id& candidate) {
+                                             return judge_fetch_candidate(peer, candidate, pass, next_peer_unblocked_time);
+                                           },
                                            _statistics.fetch.candidates_examined);
         if (!item_id_to_fetch)
         {
-          peer_and_items.done = true;
+          if (!waits)
+            finish();
           return false;
         }
         const fc::time_point now = fc::time_point::now();
         if (item_id_to_fetch->item_type == graphene::net::block_message_type)
         {
-          const fc::microseconds deadline = block_request_deadline(outstanding_block_requests(*item_id_to_fetch));
+          const fc::microseconds deadline = block_request_deadline(outstanding_block_requests(*item_id_to_fetch, now),
+                                                                   fc::microseconds(_node_configuration.active_ignored_request_timeout_microseconds));
           peer->items_requested_from_peer.insert(*item_id_to_fetch, now, deadline);
           // nothing else need wake the loop when the block doesn't come (see rerequest_overdue_blocks())
           next_peer_unblocked_time = std::min(next_peer_unblocked_time, now + deadline);
@@ -1851,16 +2308,25 @@ namespace graphene { namespace net {
           _transaction_inventory.keep(item_id_to_fetch->item_hash, now);
           gate.record_request(expected_transaction_bytes(*peer));
           _fetch_turn_order.record_transaction(peer.get());
+          --pass.in_flight_room;
+          if (minimum && !accepted_peer)
+            ++minimum_to_new_peers;
+          if (minimum && !peer_and_items.newest_first_from)
+            peer_and_items.newest_first_from = peer_and_items.item_ids.size();
         }
         peer_and_items.item_ids.push_back(*item_id_to_fetch);
         // the peer's blocks are all taken before its first transaction, so a peer that reaches
         // its transaction limit has nothing more to give in this pass
-        if (item_id_to_fetch->item_type == graphene::net::block_message_type)
-          peer_and_items.done = ++peer_and_items.blocks >= GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_NORMAL_OPERATION;
-        else
-          peer_and_items.done = ++peer_and_items.transactions >= peer_and_items.max_transactions;
+        if (item_id_to_fetch->item_type == graphene::net::block_message_type
+              ? ++peer_and_items.blocks >= GRAPHENE_NET_MAX_BLOCKS_PER_PEER_DURING_NORMAL_OPERATION
+              : ++peer_and_items.transactions >= peer_and_items.max_transactions)
+          finish();
         return true;
       });
+      // the oldest first ones were all queued before the newest first ones (the two ends of the peer's lane)
+      for (peer_and_items_to_fetch& peer_and_items : pass.peers)
+        if (peer_and_items.newest_first_from)
+          std::reverse(peer_and_items.item_ids.begin() + *peer_and_items.newest_first_from, peer_and_items.item_ids.end());
     }
 
     // Blocks come first (they were taken first), then the transactions, in requests of at most
@@ -1922,15 +2388,52 @@ namespace graphene { namespace net {
       return peer.received_transaction_size.recorded() ? peer.received_transaction_size.mean() : _validated_transaction_size.mean();
     }
 
+    size_t node_impl::unjudged_transaction_room(const peer_connection& peer)
+    {
+      const size_t unjudged = size_t(peer.transactions_being_validated) + peer.items_requested_from_peer.transactions();
+      return unjudged < GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER ? GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER - unjudged : 0;
+    }
+
+    size_t node_impl::largest_transaction_size() const
+    {
+      const uint32_t largest = _delegate->get_maximum_transaction_size();
+      return largest != 0 ? largest : std::numeric_limits<size_t>::max();
+    }
+
+    // When @p download, a message still arriving at the mean rate its bytes have arrived at since its header, will be
+    // complete; none while nothing came after the header.  The bytes that came with the header are left out: they say
+    // nothing of the rate
+    static std::optional<fc::time_point> expected_arrival(const message_in_progress& download, fc::time_point now)
+    {
+      if (download.bytes_read >= download.bytes_total)
+        return now;
+      if (download.bytes_read <= download.bytes_with_header || now <= download.started)
+        return std::nullopt;
+      const double elapsed = double((now - download.started).count());
+      return download.started + fc::microseconds(int64_t(elapsed * double(download.bytes_total - download.bytes_with_header) /
+                                                         double(download.bytes_read - download.bytes_with_header)));
+    }
+
     // A peer that withholds a block it advertised (it was asked because it was idle, or proven, when the block came)
     // would otherwise delay it until active_ignored_request_timeout ends its connection, and then the next such peer
     // could do the same.  Each further request has twice the deadline of the one before (block_request_deadline()):
     // a large block on a slow link takes seconds to arrive, and asking for it every second would only have the copies
     // compete for that link.  And a block is asked of no more than GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK
     // peers at a time, so several withholders in a row cost seconds, while a slow peer costs at most two more copies.
-    // Deadlines run from when a request was written to the socket.  A request older than active_ignored_request_timeout
-    // is kept only by a download still arriving (requested_items::timed_out()) and takes no place among the outstanding
-    // ones: requests that would have timed out can't keep the block from being asked of another advertiser
+    // Deadlines run from when a request was written to the socket; one still in our send queue, behind what a peer
+    // that doesn't read is not taking, is overdue GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS after it was made, or at its
+    // deadline if that is later.  A request older than active_ignored_request_timeout is kept only by a download still
+    // arriving (requested_items::timed_out()): it takes no place among the outstanding ones, doesn't count towards the
+    // next request's deadline and doesn't keep the block from being overdue.
+    // While a copy from a peer with an outstanding request is arriving at a rate that completes it within the request
+    // timeout of the block's first request, the block is not asked of another advertiser before then (a block message
+    // arriving is taken for a copy of the peer's first written block request, requested_items::
+    // oldest_written_block_request(), not of the blocks requested after it): a large block on
+    // a link of ours slower than it takes to arrive within a deadline is not fetched several times at once.  A copy that
+    // slows down so that it would complete later releases the block at once, one of which no bytes came for
+    // GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS (a stalled transfer) does too, and nothing holds it past that bound.
+    // The peers that kept us waiting are deprioritized only if another peer, not asked for the block, advertised it:
+    // a block only they have is no comparison
     void node_impl::rerequest_overdue_blocks(fc::time_point now, fc::time_point& next_check)
     {
       VERIFY_CORRECT_THREAD();
@@ -1939,23 +2442,41 @@ namespace graphene { namespace net {
         fc::time_point all_overdue; // when the last of the outstanding requests passes its deadline
         uint32_t outstanding = 0;
         fc::time_point first_leaves_outstanding = fc::time_point::maximum();
+        fc::time_point first_requested = fc::time_point::maximum(); // its oldest request, outstanding or not
+        fc::time_point copy_expected = fc::time_point::maximum(); // when the first copy arriving from a peer it is outstanding with will be complete
+        fc::time_point copy_stalls = fc::time_point::maximum(); // when the first such copy turns stalled, if no more bytes come
       };
+      // how often, at most, a block held for a copy arriving is looked at again
+      const fc::microseconds arrival_recheck_interval = fc::milliseconds(GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS / 10);
+      const fc::microseconds stall_timeout = fc::milliseconds(GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS);
       const fc::microseconds request_timeout(_node_configuration.active_ignored_request_timeout_microseconds);
       std::unordered_map<item_id, block_requests, p2p_item_hash> requested_blocks;
       for (const peer_connection_ptr& peer : _active_connections)
         if (peer->items_requested_from_peer.blocks() != 0)
-          for (const auto& item_and_time : peer->items_requested_from_peer)
-            if (const item_id& item = item_and_time.first; item.item_type == block_message_type)
+        {
+          // the block arriving answers the first written request, whichever block arrives
+          const message_in_progress* download = peer->get_block_message_in_progress();
+          const std::optional<item_id> downloading = download ? peer->items_requested_from_peer.oldest_written_block_request()
+                                                              : std::nullopt;
+          for (const auto& [item, requested] : peer->items_requested_from_peer)
+            if (item.item_type == block_message_type)
             {
               block_requests& requests = requested_blocks[item];
-              requests.all_overdue = std::max(requests.all_overdue, peer->items_requested_from_peer.block_request_sent(item) +
-                                                                    peer->items_requested_from_peer.block_deadline(item));
-              if (now - item_and_time.second < request_timeout)
+              requests.first_requested = std::min(requests.first_requested, requested);
+              if (now - requested >= request_timeout)
+                continue;
+              ++requests.outstanding;
+              requests.first_leaves_outstanding = std::min(requests.first_leaves_outstanding, requested + request_timeout);
+              const std::optional<fc::time_point> sent = peer->items_requested_from_peer.block_request_sent(item);
+              const fc::microseconds deadline = peer->items_requested_from_peer.block_deadline(item);
+              requests.all_overdue = std::max(requests.all_overdue, sent ? *sent + deadline : requested + std::max(deadline, stall_timeout));
+              if (downloading == item && now - download->last_progress < stall_timeout)
               {
-                ++requests.outstanding;
-                requests.first_leaves_outstanding = std::min(requests.first_leaves_outstanding, item_and_time.second + request_timeout);
+                requests.copy_expected = std::min(requests.copy_expected, expected_arrival(*download, now).value_or(fc::time_point::maximum()));
+                requests.copy_stalls = std::min(requests.copy_stalls, download->last_progress + stall_timeout);
               }
             }
+        }
       const auto& items_by_id = _items_to_fetch.get<item_id_index>();
       for (const auto& [item, requests] : requested_blocks)
       {
@@ -1970,6 +2491,12 @@ namespace graphene { namespace net {
           next_check = std::min(next_check, requests.all_overdue);
           continue;
         }
+        const fc::time_point hold_ends = requests.first_requested + request_timeout;
+        if (requests.copy_expected <= hold_ends && now < hold_ends)
+        {
+          next_check = std::min(next_check, std::min({std::max(requests.copy_expected, now + arrival_recheck_interval), requests.copy_stalls, hold_ends}));
+          continue;
+        }
         // queued again already (asked of the next source as soon as one can take it), arriving now, or received
         // from another peer (the request stays outstanding until the peer answers or times out)
         if (items_by_id.find(item) != items_by_id.end() ||
@@ -1978,8 +2505,12 @@ namespace graphene { namespace net {
             std::find(_most_recent_blocks_accepted.begin(), _most_recent_blocks_accepted.end(), item.item_hash) != _most_recent_blocks_accepted.end() ||
             _delegate->has_item(item))
           continue;
+        const bool another_source = std::any_of(_active_connections.begin(), _active_connections.end(), [&](const peer_connection_ptr& peer) {
+          return peer_advertised_item(peer.get(), item) && peer->items_requested_from_peer.find(item) == peer->items_requested_from_peer.end();
+        });
         for (const peer_connection_ptr& peer : _active_connections)
-          if (peer->items_requested_from_peer.find(item) != peer->items_requested_from_peer.end() && !peer->is_block_fetching_deprioritized())
+          if (another_source && peer->items_requested_from_peer.find(item) != peer->items_requested_from_peer.end() &&
+              !peer->is_block_fetching_deprioritized())
           {
             dlog("peer ${endpoint} has not sent block ${id} within ${ms} ms of our request: asking for blocks elsewhere first",
                  ("endpoint", peer->get_remote_endpoint())("id", item.item_hash)
@@ -1992,10 +2523,12 @@ namespace graphene { namespace net {
       }
     }
 
-    uint32_t node_impl::outstanding_block_requests(const item_id& item) const
+    uint32_t node_impl::outstanding_block_requests(const item_id& item, fc::time_point now) const
     {
+      const fc::microseconds request_timeout(_node_configuration.active_ignored_request_timeout_microseconds);
       return static_cast<uint32_t>(std::count_if(_active_connections.begin(), _active_connections.end(), [&](const peer_connection_ptr& peer) {
-        return peer->items_requested_from_peer.find(item) != peer->items_requested_from_peer.end();
+        const auto iter = peer->items_requested_from_peer.find(item);
+        return iter != peer->items_requested_from_peer.end() && now - iter->second < request_timeout;
       }));
     }
 
@@ -2056,7 +2589,7 @@ namespace graphene { namespace net {
         dlog("beginning an iteration of advertise inventory");
         // swap inventory into local variable, clearing the node's copy
         std::set<std::shared_ptr<full_block_type>> block_inventory_to_advertise;
-        std::set<std::shared_ptr<full_transaction_type>> transaction_inventory_to_advertise;
+        std::vector<std::shared_ptr<full_transaction_type>> transaction_inventory_to_advertise;
 
         block_inventory_to_advertise.swap(_new_block_inventory);
         transaction_inventory_to_advertise.swap(_new_transaction_inventory);
@@ -2075,6 +2608,8 @@ namespace graphene { namespace net {
         {
           peer_connection_ptr peer;
           std::map<uint32_t, std::vector<item_hash_t>> items_to_advertise_by_type;
+          /// sent ahead of the other transaction inventory (peer_connection::send_fast_confirm_inventory())
+          std::vector<item_hash_t> fast_confirms_to_advertise;
           unsigned total_items = 0;
         };
         std::vector<peer_and_items_to_advertise> items_by_peer;
@@ -2108,13 +2643,17 @@ namespace graphene { namespace net {
         {
           const item_hash_t& item_hash = full_transaction_to_advertise->get_legacy_transaction_message_hash();
           const transaction_inventory::record& item_record = _transaction_inventory.get(item_hash, now);
+          const bool fast_confirm = is_fast_confirm(*full_transaction_to_advertise);
           for (peer_and_items_to_advertise& peer_and_items : items_by_peer)
           {
             const peer_connection_ptr& peer = peer_and_items.peer;
             const transaction_inventory::slot_type slot = *peer->transaction_inventory_slot;
             if (!item_record.advertised_to_us(slot) && _transaction_inventory.record_advertised_to_peer(item_record, slot, now))
             {
-              peer_and_items.items_to_advertise_by_type[graphene::net::trx_message_type].push_back(item_hash);
+              if (fast_confirm)
+                peer_and_items.fast_confirms_to_advertise.push_back(item_hash);
+              else
+                peer_and_items.items_to_advertise_by_type[graphene::net::trx_message_type].push_back(item_hash);
               ++peer_and_items.total_items;
               testnetlog("advertising transaction ${id} to peer ${endpoint}", ("id", item_hash)("endpoint", peer->get_remote_endpoint()));
               dlog("advertising transaction ${id} to peer ${endpoint}", ("id", item_hash)("endpoint", peer->get_remote_endpoint()));
@@ -2139,6 +2678,8 @@ namespace graphene { namespace net {
 
         // a transaction the peer's send queue has no room to advertise yet stays marked as advertised to it: its id
         // waits for the queue to drain (peer_connection::send_transaction_inventory())
+        for (const peer_and_items_to_advertise& peer_and_items : items_by_peer)
+          peer_and_items.peer->send_fast_confirm_inventory(peer_and_items.fast_confirms_to_advertise);
         for (auto iter = inventory_messages_to_send.begin(); iter != inventory_messages_to_send.end(); ++iter)
           if (iter->second.item_type == graphene::net::trx_message_type)
             iter->first->send_transaction_inventory(iter->second.item_hashes_available);
@@ -2181,6 +2722,7 @@ namespace graphene { namespace net {
         const fc::time_point now = fc::time_point::now();
         find_peers_kept_by_stalled_breaker(now, actions);
         judge_handshaking_connections(now, actions);
+        judge_firewall_check_dials(now);
         judge_active_connections(now, actions);
         judge_closing_connections(now, actions);
 
@@ -2199,6 +2741,10 @@ namespace graphene { namespace net {
           peer->close_connection();
         }
       } // end ASSERT_TASK_NOT_PREEMPTED()
+
+      // handing back may send a firewall check on to another peer, so it waits until the lists are sorted
+      for (const peer_connection_ptr& peer : actions.to_disconnect_forcibly)
+        hand_back_requests_of_closing_peer(peer.get());
 
       // disconnecting sends the reason, so it may yield
       for (const peer_connection_ptr& peer : actions.to_disconnect_gently)
@@ -2256,13 +2802,23 @@ namespace graphene { namespace net {
       const uint32_t handshaking_timeout = _node_configuration.peer_inactivity_timeout;
       for (const peer_connection_ptr& handshaking_peer : _handshaking_connections)
       {
+        // accept_connection() leaves their_state disconnected until the key exchange is done
         const handshaking_connection_state state{handshaking_peer->connection_initiation_time,
                                                  handshaking_peer->get_last_message_received_time(),
-                                                 handshaking_peer->get_last_message_sent_time()};
-        switch (judge_handshaking_connection(state, now, fc::seconds(handshaking_timeout), fc::seconds(GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC)))
+                                                 handshaking_peer->get_last_message_sent_time(),
+                                                 handshaking_peer->direction == peer_connection_direction::inbound &&
+                                                   handshaking_peer->their_state == peer_connection::their_connection_state::disconnected};
+        switch (judge_handshaking_connection(state, now, fc::seconds(handshaking_timeout), fc::seconds(GRAPHENE_NET_HANDSHAKE_DEADLINE_SEC),
+                                             fc::seconds(GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC)))
         {
         case handshaking_connection_verdict::keep:
           continue;
+        case handshaking_connection_verdict::no_key:
+          dlog("closing the inbound connection from ${peer}, which sent no key within ${timeout} seconds",
+               ("peer", handshaking_peer->get_remote_endpoint())("timeout", GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC));
+          handshaking_peer->connection_closed_error = fc::exception(FC_LOG_MESSAGE(warn, "Terminating connection that sent no key within ${timeout} seconds",
+                                                                                   ("timeout", GRAPHENE_NET_KEY_EXCHANGE_TIMEOUT_SEC)));
+          break;
         case handshaking_connection_verdict::past_deadline:
           wlog("Forcibly disconnecting from peer ${peer}, still handshaking ${deadline} seconds after the connection started. "
                "Negotiating status: ${status}, bytes sent: ${sent}, bytes received: ${received}",
@@ -2291,6 +2847,25 @@ namespace graphene { namespace net {
         }
         handshaking_peer->connection_closed_by_failure = true;
         actions.to_disconnect_forcibly.push_back(handshaking_peer);
+      }
+    }
+
+    // A dial for a firewall check that hasn't finished its key exchange GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC after it
+    // started is closed, which ends connect_to_task() with the answer that the node is unreachable
+    void node_impl::judge_firewall_check_dials(fc::time_point now)
+    {
+      std::vector<peer_connection_ptr> overdue;
+      for (const peer_connection_ptr& dial : _firewall_check_dials)
+        if (!dial->connection_closed_error &&
+            now - dial->connection_initiation_time >= fc::seconds(GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC))
+          overdue.push_back(dial);
+      for (const peer_connection_ptr& dial : overdue)
+      {
+        dlog("closing the firewall check dial to ${endpoint}: it did not finish within ${timeout} seconds",
+             ("endpoint", dial->get_remote_endpoint())("timeout", GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC));
+        dial->connection_closed_error = fc::exception(FC_LOG_MESSAGE(info, "Firewall check dial did not finish within ${timeout} seconds",
+                                                                     ("timeout", GRAPHENE_NET_FIREWALL_CHECK_DIAL_TIMEOUT_SEC)));
+        dial->close_connection();
       }
     }
 
@@ -2411,6 +2986,7 @@ namespace graphene { namespace net {
     void node_impl::judge_closing_connections(fc::time_point now, inactive_connection_actions& actions)
     {
       const fc::time_point closing_disconnect_threshold = now - fc::seconds(GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT);
+      const fc::time_point refused_hello_threshold = now - fc::seconds(GRAPHENE_NET_REFUSED_HELLO_CLOSE_SEC);
       for (const peer_connection_ptr& closing_peer : _closing_connections)
         if (closing_peer->connection_closed_time < closing_disconnect_threshold)
         {
@@ -2418,6 +2994,15 @@ namespace graphene { namespace net {
           // seconds ago, but they haven't done it yet.  Terminate the connection now
           wlog("Forcibly disconnecting peer ${peer} who failed to close their connection in a timely manner",
                ("peer", closing_peer->get_remote_endpoint()));
+          actions.to_disconnect_forcibly.push_back(closing_peer);
+        }
+        else if (closing_peer->their_state == peer_connection::their_connection_state::connection_rejected &&
+                 closing_peer->we_have_requested_close &&
+                 (closing_peer->get_send_progress_time() == fc::time_point::maximum() ||
+                  closing_peer->connection_closed_time < refused_hello_threshold))
+        {
+          // we refused its hello: once the rejection and our closing message are written there is nothing to wait for
+          dlog("closing the connection of ${peer}, whose hello we refused", ("peer", closing_peer->get_remote_endpoint()));
           actions.to_disconnect_forcibly.push_back(closing_peer);
         }
 
@@ -2434,12 +3019,19 @@ namespace graphene { namespace net {
     void node_impl::fetch_updated_peer_lists_loop()
     {
       dlog("start fetch_updated_peer_lists_loop");
-      std::list<peer_connection_ptr> original_active_peers(_active_connections.begin(), _active_connections.end());
+      // it runs every verified_peer_refresh_interval when that is shorter, asking for addresses no more often
+      const fc::microseconds fetch_interval = fc::minutes(GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES);
+      std::list<peer_connection_ptr> original_active_peers;
+      if (_last_peer_list_fetch_time == fc::time_point() || fc::time_point::now() - _last_peer_list_fetch_time >= fetch_interval)
+      {
+        _last_peer_list_fetch_time = fc::time_point::now();
+        original_active_peers.assign(_active_connections.begin(), _active_connections.end());
+      }
       for( const peer_connection_ptr& active_peer : original_active_peers )
       {
         try
         {
-          active_peer->send_message(address_request_message());
+          request_addresses(active_peer.get());
         }
         catch ( const fc::canceled_exception& )
         {
@@ -2452,6 +3044,8 @@ namespace graphene { namespace net {
         }
       }
 
+      refresh_verified_time_of_active_dials();
+
       // this has nothing to do with updating the peer list, but we need to prune this list
       // at regular intervals, this is a fine place to do it.
       fc::time_point_sec oldest_failed_ids_to_keep(fc::time_point::now() - fc::minutes(GRAPHENE_NET_PRUNE_FAILED_IDS_MINUTES));
@@ -2461,7 +3055,8 @@ namespace graphene { namespace net {
 
       if (!node_is_shutting_down() && !_fetch_updated_peer_lists_loop_done.canceled() )
          _fetch_updated_peer_lists_loop_done = schedule_task( [this](){ fetch_updated_peer_lists_loop(); },
-                                                             fc::time_point::now() + fc::minutes(GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES),
+                                                             std::min(_last_peer_list_fetch_time + fetch_interval,
+                                                                      fc::time_point::now() + fc::seconds(_node_configuration.verified_peer_refresh_interval)),
                                                              "fetch_updated_peer_lists_loop" );
       dlog("done fetch_updated_peer_lists_loop (we're not really a loop)");
     }
@@ -2604,8 +3199,11 @@ namespace graphene { namespace net {
     bool node_impl::is_accepting_new_connections(const peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
+      // the dial for a connection over the per-host limit to give way to may take us one past the maximum
+      const uint32_t maximum = _node_configuration.maximum_number_of_connections +
+                               (peer && _host_limit_give_way_dial.lock().get() == peer ? 1 : 0);
       return !node_is_shutting_down() && (!_p2p_network_connect_loop_done.valid() || !_p2p_network_connect_loop_done.canceled()) &&
-         get_number_of_connections_holding_slots() + (holds_connection_slot(*peer) ? 0 : 1) <= _node_configuration.maximum_number_of_connections;
+         get_number_of_connections_holding_slots() + (holds_connection_slot(*peer) ? 0 : 1) <= maximum;
     }
 
     bool node_impl::is_wanting_new_connections()
@@ -2644,58 +3242,102 @@ namespace graphene { namespace net {
                                       [this](const peer_connection_ptr& peer) { return holds_connection_slot(*peer); }));
     }
 
-    // Why an inbound connection from @p address is closed as soon as it is accepted, or null when it is taken on:
-    // the handshaking connections that hold no slot are bounded node-wide and per host, so one host can't hold
-    // them all (nor the memory they take) without making handshake progress
-    const char* node_impl::get_inbound_connection_refusal(const fc::ip::address& address)
+    // Why an inbound connection from @p address is closed as soon as it is accepted, or null when it is taken on, and
+    // then @p to_close is the held connection to close for it, if one is.  The inbound connections that hold no slot,
+    // those handshaking and those closing until their socket is, are bounded per host and node-wide, so one host can't
+    // hold them all (nor the memory they take) without making handshake progress; past the node-wide bound one that
+    // sent no hello gives way (select_handshaking_connection_to_close()).  Exempt addresses are outside the per-host
+    // bound and the network group share only: they count toward the node-wide bound and are held to it.
+    const char* node_impl::get_inbound_connection_refusal(const fc::ip::address& address, peer_connection_ptr& to_close)
     {
       VERIFY_CORRECT_THREAD();
-      std::vector<fc::ip::address> handshaking_addresses;
-      for (const peer_connection_ptr& peer : _handshaking_connections)
-        if (!holds_connection_slot(*peer) && peer->get_remote_endpoint())
-          handshaking_addresses.push_back(peer->get_remote_endpoint()->get_address());
-      if (handshaking_addresses.size() >= GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
-        return "too many inbound connections are handshaking";
-      if (_node_configuration.maximum_connections_per_host == 0 || is_in_any_subnet(address, _host_limit_exempt_subnets))
+      const bool exempt = is_in_any_subnet(address, _host_limit_exempt_subnets);
+      std::vector<peer_connection_ptr> held_peers;
+      std::vector<handshaking_inbound_connection> held;
+      std::vector<fc::ip::address> held_addresses; ///< of the held connections not exempt, which the per-host bound counts
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_handshaking_connections, &_closing_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+          if (peer->direction != peer_connection_direction::inbound || holds_connection_slot(*peer) || !remote_endpoint)
+            continue;
+          held_peers.push_back(peer);
+          held.push_back({remote_endpoint->get_address(), peer->connection_initiation_time, peer->hello_received});
+          if (!is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
+            held_addresses.push_back(remote_endpoint->get_address());
+        }
+      if (!exempt && _node_configuration.maximum_connections_per_host != 0)
+      {
+        // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
+        // let past it there (accept_hello_over_host_limit()); otherwise an IPv6 /64, not the host's /48, is limited,
+        // so nodes of one provider /48 redialing us at once are taken on
+        const bool host_at_hard_limit =
+          exceeds_connections_per_host(address, get_connection_addresses(true), _node_configuration.maximum_connections_per_host);
+        if (host_at_hard_limit ? exceeds_connections_per_host(address, held_addresses, 1)
+                               : exceeds_handshaking_connections_per_host(address, held_addresses,
+                                                                          GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
+          return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
+                                    : "too many connections from its host are handshaking";
+      }
+      // a seed or add-node target dialing us is known by its address only here
+      const bool configured_host = std::any_of(_host_limit_exempt_endpoints.begin(), _host_limit_exempt_endpoints.end(),
+                                               [&address](const fc::ip::endpoint& endpoint) { return endpoint.get_address() == address; });
+      if (!configured_host && exceeds_inbound_group_share(address, nullptr))
+        return "its network group holds its share of the connections";
+      if (held.size() < GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
         return nullptr;
-      // a host at the per-host limit gets one at a time, which hears the limit in the rejection of its hello or is
-      // let past it there (accept_hello_over_host_limit())
-      const bool host_at_hard_limit =
-        exceeds_connections_per_host(address, get_connection_addresses(true), _node_configuration.maximum_connections_per_host);
-      if (exceeds_connections_per_host(address, handshaking_addresses,
-                                       host_at_hard_limit ? 1 : GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST))
-        return host_at_hard_limit ? "its host is at the per-host limit and has a connection handshaking"
-                                  : "too many connections from its host are handshaking";
+      const fc::optional<size_t> selected = select_handshaking_connection_to_close(held);
+      if (!selected)
+        return "too many inbound connections are handshaking, and all of them sent their hello";
+      to_close = held_peers[*selected];
       return nullptr;
     }
 
-    void node_impl::warn_of_refused_inbound_connections()
+    void node_impl::close_handshaking_connection_for_new_one(const peer_connection_ptr& peer)
     {
       VERIFY_CORRECT_THREAD();
-      ++_refused_inbound_connections_since_warning;
+      dlog("closing the inbound connection from ${peer}, which sent no hello, to take on a new one",
+           ("peer", peer->get_remote_endpoint()));
+      peer->connection_closed_error = fc::exception(FC_LOG_MESSAGE(info, "Closed to take on a new inbound connection before sending a hello"));
+      peer->connection_closed_by_failure = false;
+      move_peer_to_terminating_list(peer);
+      peer->close_connection();
+      hand_back_requests_of_closing_peer(peer.get());
+    }
+
+    void node_impl::warn_of_inbound_connections_closed_at_accept()
+    {
+      VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
       if (_last_refused_inbound_connection_warning_time != fc::time_point() &&
           now - _last_refused_inbound_connection_warning_time < fc::seconds(GRAPHENE_NET_REFUSED_HANDSHAKE_WARNING_INTERVAL_SEC))
         return;
-      wlog("closed ${count} inbound connection(s) at accept since the last warning: at most ${limit} inbound connections, "
-           "${per_host} from one host, may be handshaking at once (see the debug log for each)",
-           ("count", _refused_inbound_connections_since_warning)("limit", GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
+      wlog("since the last warning, closed ${count} inbound connection(s) at accept and ${replaced} handshaking one(s) that "
+           "had sent no hello to take on new ones: at most ${limit} inbound connections, ${per_host} from one host, may be "
+           "handshaking at once, and none from a network group holding its share of the connections (see the debug log for each)",
+           ("count", _refused_inbound_connections_since_warning)("replaced", _replaced_handshaking_connections_since_warning)
+           ("limit", GRAPHENE_NET_MAXIMUM_HANDSHAKING_INBOUND_CONNECTIONS)
            ("per_host", GRAPHENE_NET_MAXIMUM_HANDSHAKING_CONNECTIONS_PER_HOST));
       _refused_inbound_connections_since_warning = 0;
+      _replaced_handshaking_connections_since_warning = 0;
       _last_refused_inbound_connection_warning_time = now;
     }
 
-    peer_connection_ptr node_impl::get_peer_by_node_id(const node_id_t& node_id)
+    // The node key, which the hello's signature proves, is what tells connections of one node from those of another:
+    // the node id the hello carries is not signed, so it only names the node in logs and API data
+    peer_connection_ptr node_impl::get_peer_by_node_public_key(const node_id_t& node_public_key)
     {
       for (const peer_connection_ptr& active_peer : _active_connections)
-        if (node_id == active_peer->node_id)
+        if (node_public_key == active_peer->node_public_key)
           return active_peer;
       for (const peer_connection_ptr& handshaking_peer : _handshaking_connections)
-        if (node_id == handshaking_peer->node_id)
+        if (node_public_key == handshaking_peer->node_public_key)
           return handshaking_peer;
       return peer_connection_ptr();
     }
 
+    // Whether a connection names @p node_id, the id a firewall check request carries: it may name a node we are
+    // connected to, which a test dial would only reach as a duplicate. The id is not signed, so this refuses no connection
     bool node_impl::is_already_connected_to_id(const node_id_t& node_id)
     {
       VERIFY_CORRECT_THREAD();
@@ -2716,6 +3358,45 @@ namespace graphene { namespace net {
           dlog("is_already_connected_to_id returning true because the peer is already in our handshaking list");
           return true;
         }
+      return false;
+    }
+
+    // Whether @p peer's hello carries our key and our node id, which only a connection to ourselves does: the key alone
+    // is also that of a node sharing it.  The node id can be compared once the key is proven
+    bool node_impl::is_hello_from_self(const peer_connection* peer) const
+    {
+      return peer->node_public_key == _node_public_key && peer->node_id == _node_id;
+    }
+
+    void node_impl::warn_of_node_sharing_our_key(const peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      if (_last_shared_node_key_warning_time != fc::time_point() &&
+          now - _last_shared_node_key_warning_time < fc::seconds(GRAPHENE_NET_SHARED_NODE_KEY_WARNING_INTERVAL_SEC))
+        return;
+      _last_shared_node_key_warning_time = now;
+      wlog("Peer ${peer} (node id ${id}) uses this node's key ${key}, so it is refused: each node needs a key of its own. "
+           "Give one of the two another private_key (in node_config.json in its p2p data directory, or in p2p-parameters); "
+           "a node whose node_config.json holds none generates one at start",
+           ("peer", peer->get_remote_endpoint())("id", peer->node_id)("key", peer->node_public_key));
+    }
+
+    // Whether @p node_public_key is our key or that of an active or handshaking connection: a hello naming it comes from
+    // ourselves, a node sharing our key or a node we hold a connection to
+    bool node_impl::is_already_connected_to_key(const node_id_t& node_public_key)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (node_public_key == _node_public_key)
+      {
+        dlog("is_already_connected_to_key returning true because the peer is us");
+        return true;
+      }
+      if (get_peer_by_node_public_key(node_public_key))
+      {
+        dlog("is_already_connected_to_key returning true because the peer is already in our active or handshaking list");
+        return true;
+      }
       return false;
     }
 
@@ -2752,12 +3433,119 @@ namespace graphene { namespace net {
       fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
       if (!remote_endpoint)
         return false;
-      if (is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets))
-        return true;
-      // seeds and add-node targets only on the connections we dialed: an inbound one comes from an ephemeral port,
-      // whichever node it is
-      return peer->direction == peer_connection_direction::outbound &&
+      return is_in_any_subnet(remote_endpoint->get_address(), _host_limit_exempt_subnets) || is_dialed_configured_endpoint(peer);
+    }
+
+    // A connection of ours to a seed or add-node target.  Only the connections we dialed: an inbound one comes from an
+    // ephemeral port, whichever node it is
+    bool node_impl::is_dialed_configured_endpoint(const peer_connection* peer) const
+    {
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      return remote_endpoint && peer->direction == peer_connection_direction::outbound &&
              _host_limit_exempt_endpoints.count(*remote_endpoint) != 0;
+    }
+
+    // A seed or add-node target, or a peer in host_limit_exempt_subnets: the operator chose it, so neither the end of a
+    // peer expansion nor the silent-peer sweep closes it.  An inbound one is known by the endpoint it listens at, on
+    // the host it connects from
+    bool node_impl::is_operator_configured_peer(const peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (is_exempt_from_host_limit(peer))
+        return true;
+      const fc::optional<fc::ip::endpoint> endpoint = peer->get_endpoint_for_db();
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      return endpoint && remote_endpoint && endpoint->get_address() == remote_endpoint->get_address() &&
+             _host_limit_exempt_endpoints.count(*endpoint) != 0;
+    }
+
+    // The peer database's eviction guard: an endpoint the operator configured (seed, add-node) or one of our connections
+    // is to (the endpoint it is recorded under) is never evicted to make room for another
+    bool node_impl::is_kept_in_peer_database(const fc::ip::endpoint& endpoint) const
+    {
+      if (_host_limit_exempt_endpoints.count(endpoint) != 0)
+        return true;
+      for (const std::unordered_set<peer_connection_ptr>* connections :
+           { &_active_connections, &_handshaking_connections, &_closing_connections, &_terminating_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> endpoint_for_db = peer->get_endpoint_for_db();
+          if (endpoint_for_db && *endpoint_for_db == endpoint)
+            return true;
+        }
+      return false;
+    }
+
+    // The source a record learned from @p peer is stored with (potential_peer_record::source): its remote address,
+    // exempt from the per-host limit by host_limit_exempt_subnets or not.  Behind a proxy that rewrites source
+    // addresses every inbound peer has the proxy's, and their records share its group's share.  A seed or add-node
+    // target we dialed gives records with no source, which count against no share, so a node bootstrapping from one
+    // seed keeps all it is given
+    fc::optional<fc::ip::address> node_impl::get_peer_database_source(const peer_connection* peer)
+    {
+      const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+      if (!remote_endpoint || is_dialed_configured_endpoint(peer))
+        return fc::optional<fc::ip::address>();
+      return remote_endpoint->get_address();
+    }
+
+    std::vector<host_limited_connection> node_impl::get_held_connections()
+    {
+      VERIFY_CORRECT_THREAD();
+      std::vector<host_limited_connection> held;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+          if (const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint())
+            // a connection we dial is outbound once its task starts, an accepted one inbound
+            held.push_back(host_limited_connection{remote_endpoint->get_address(), is_exempt_from_host_limit(peer.get()),
+                                                   peer->direction != peer_connection_direction::inbound});
+      return held;
+    }
+
+    // Loopback and the addresses exempt from the per-host limit are outside the network group limits, and so is every
+    // address when there is no per-host limit
+    bool node_impl::is_outside_group_limits(const fc::ip::address& address) const
+    {
+      return _node_configuration.maximum_connections_per_host == 0 || address.is_loopback_address() ||
+             is_in_any_subnet(address, _host_limit_exempt_subnets);
+    }
+
+    // Whether a hello from a peer dialing us from @p address, or its connection at accept, is past its network group's
+    // share of the inbound connections whose hello we accepted (GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT); those
+    // outside the group limits, the operator-configured ones and @p excluded don't count, and neither do those we
+    // dialed: on a network of few groups our dials would leave peers dialing us no room.  While the per-host limit
+    // may be relaxed, the share gives way when the connections held and the peer database's candidates span too few
+    // groups to fill the slots under it (get_relaxed_connections_per_group()).  The caller exempts the
+    // operator-configured peers
+    bool node_impl::exceeds_inbound_group_share(const fc::ip::address& address, const peer_connection* excluded)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (is_outside_group_limits(address))
+        return false;
+      std::vector<fc::ip::address> inbound;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
+          if (peer.get() == excluded || !remote_endpoint || peer->direction != peer_connection_direction::inbound ||
+              peer->their_state != peer_connection::their_connection_state::connection_accepted ||
+              is_outside_group_limits(remote_endpoint->get_address()) || is_operator_configured_peer(peer.get()))
+            continue;
+          inbound.push_back(remote_endpoint->get_address());
+        }
+      const uint32_t maximum_connections = _node_configuration.maximum_number_of_connections;
+      if (!exceeds_connections_per_group(address, inbound, get_maximum_connections_per_group(maximum_connections)))
+        return false;
+      if (!_node_configuration.relax_per_host_limit)
+        return true;
+      std::vector<fc::ip::address> reachable{address};
+      for (const fc::ip::address& held : get_connection_addresses(false, excluded))
+        if (!is_outside_group_limits(held))
+          reachable.push_back(held);
+      for (const potential_peer_record& record : _potential_peer_db)
+        if (!is_outside_group_limits(record.endpoint.get_address()))
+          reachable.push_back(record.endpoint.get_address());
+      return exceeds_connections_per_group(address, inbound, get_relaxed_connections_per_group(reachable, maximum_connections));
     }
 
     // A relaxed per-host limit (relax_per_host_limit) spreads connections over hosts while other hosts can fill the slots, and gives way
@@ -2804,10 +3592,14 @@ namespace graphene { namespace net {
       return selected ? peers[*selected] : peer_connection_ptr();
     }
 
-    // see dial_new_host_for_connection_over_host_limit()
+    // see dial_new_host_for_connection_over_host_limit(): only the connection it dialed takes a slot this way, not a
+    // peer that dials us
     void node_impl::give_way_to_connection_under_host_limit(const peer_connection* new_peer)
     {
       VERIFY_CORRECT_THREAD();
+      if (_host_limit_give_way_dial.lock().get() != new_peer)
+        return;
+      _host_limit_give_way_dial.reset();
       if (!is_host_limit_relaxed() || _active_connections.size() <= get_desired_number_of_connections() ||
           !new_peer->get_remote_endpoint())
         return;
@@ -2822,9 +3614,19 @@ namespace graphene { namespace net {
       const peer_connection_ptr over_limit = find_active_connection_over_host_limit(new_peer);
       if (!over_limit)
         return;
-      ilog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
-           ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
-           ("new_peer", new_peer->get_remote_endpoint()));
+      const fc::ip::address over_limit_address = over_limit->get_remote_endpoint()->get_address();
+      if (over_limit->direction == peer_connection_direction::inbound &&
+          shares_host_with_most_inbound_connections(over_limit_address, over_limit.get()))
+        wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot. "
+             "Most inbound peers come from ${host}: if it is a proxy that rewrites source addresses (docker-proxy, rootless "
+             "Docker), add it to p2p-host-limit-exempt (host_limit_exempt_subnets in p2p-parameters) or set "
+             "p2p-max-connections-per-host = 0",
+             ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
+             ("new_peer", new_peer->get_remote_endpoint())("host", connection_host_of(over_limit_address)));
+      else
+        wlog("closing ${peer}, a connection over the per-host limit of ${limit}: ${new_peer}, on a host under it, takes its slot",
+             ("peer", over_limit->get_remote_endpoint())("limit", _node_configuration.maximum_connections_per_host)
+             ("new_peer", new_peer->get_remote_endpoint()));
       // not caused by an error: the peer may dial us again, and we refuse it while we have enough connections
       disconnect_from_peer(over_limit.get(), "I'm making room for a peer on another host than yours");
     }
@@ -2834,21 +3636,37 @@ namespace graphene { namespace net {
     // connection the connect loop dialed past the limit, it picked it one step at a time already
     // (select_connection_candidates).  A peer that dials us gets no more than its host's share of the desired
     // connections, and half of them at most (accepts_inbound_hello_over_host_limit()): nodes behind a NAT or on a
-    // shared /64 reach us past the limit, but one host dialing us first, right after a restart say, doesn't fill the
-    // slots so that the connect loop would then dial nobody
+    // shared /48 reach us past the limit, but one host dialing us first, right after a restart say, doesn't fill the
+    // slots so that the connect loop would then dial nobody.  While a peer expansion runs, its target is the desired
+    // number here
     bool node_impl::accept_hello_over_host_limit(const peer_connection* peer, const fc::ip::address& address)
     {
       VERIFY_CORRECT_THREAD();
       if (!is_host_limit_relaxed())
         return false;
       std::vector<fc::ip::address> addresses = get_connection_addresses(true, peer);
+      const uint32_t desired = get_desired_number_of_connections();
       if (peer->direction == peer_connection_direction::outbound
-            ? addresses.size() >= _node_configuration.desired_number_of_connections
-            : !accepts_inbound_hello_over_host_limit(address, addresses, _node_configuration.desired_number_of_connections))
+            ? addresses.size() >= desired
+            : !accepts_inbound_hello_over_host_limit(address, addresses, desired))
         return false;
       addresses.push_back(address);
       log_host_limit_relaxed(addresses);
       return true;
+    }
+
+    // see inbound_connections_share_host(); @p excluded, the connection from @p address itself if we hold it, is not
+    // counted among the inbound ones
+    bool node_impl::shares_host_with_most_inbound_connections(const fc::ip::address& address, const peer_connection* excluded)
+    {
+      VERIFY_CORRECT_THREAD();
+      std::vector<fc::ip::address> inbound_addresses;
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+          if (peer.get() != excluded && peer->direction == peer_connection_direction::inbound &&
+              peer->their_state == peer_connection::their_connection_state::connection_accepted && peer->get_remote_endpoint())
+            inbound_addresses.push_back(peer->get_remote_endpoint()->get_address());
+      return inbound_connections_share_host(address, inbound_addresses);
     }
 
     void node_impl::warn_if_inbound_connections_share_host(const fc::ip::address& refused_address)
@@ -2858,35 +3676,34 @@ namespace graphene { namespace net {
       if (_last_shared_inbound_host_warning_time != fc::time_point() &&
           now - _last_shared_inbound_host_warning_time < fc::seconds(GRAPHENE_NET_SHARED_INBOUND_HOST_WARNING_INTERVAL_SEC))
         return;
-      std::vector<fc::ip::address> inbound_addresses;
-      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
-        for (const peer_connection_ptr& peer : *connections)
-          if (peer->direction == peer_connection_direction::inbound &&
-              peer->their_state == peer_connection::their_connection_state::connection_accepted && peer->get_remote_endpoint())
-            inbound_addresses.push_back(peer->get_remote_endpoint()->get_address());
-      if (!inbound_connections_share_host(refused_address, inbound_addresses))
+      if (!shares_host_with_most_inbound_connections(refused_address, nullptr))
         return;
       _last_shared_inbound_host_warning_time = now;
       wlog("Most inbound peers come from ${host}, and the per-host limit of ${limit} refuses more of them. If ${host} is a proxy "
-           "that rewrites source addresses (docker-proxy, rootless Docker), add it to p2p-host-limit-exempt or set "
-           "p2p-max-connections-per-host = 0",
+           "that rewrites source addresses (docker-proxy, rootless Docker), add it to p2p-host-limit-exempt "
+           "(host_limit_exempt_subnets in p2p-parameters) or set p2p-max-connections-per-host = 0",
            ("host", connection_host_of(refused_address))("limit", _node_configuration.maximum_connections_per_host));
     }
 
-    // merge addresses received from a peer into our database
-    bool node_impl::merge_address_info_with_potential_peer_database(const std::vector<address_info> addresses)
+    // merge addresses received from a peer into our database, those new to it stored from @p source; a time they were
+    // seen that lies ahead is taken as now, as the database stores it
+    bool node_impl::merge_address_info_with_potential_peer_database(const std::vector<address_info> addresses,
+                                                                     const fc::optional<fc::ip::address>& source)
     {
       VERIFY_CORRECT_THREAD();
       bool new_information_received = false;
+      const fc::time_point_sec now(fc::time_point::now());
       for (const address_info& address : addresses)
       {
         if (address.firewalled == graphene::net::firewalled_state::not_firewalled &&
             !_potential_peer_db.is_own_endpoint(address.remote_endpoint))
         {
           potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(address.remote_endpoint);
-          if (address.last_seen_time > updated_peer_record.last_seen_time)
+          const fc::time_point_sec last_seen_time = std::min(address.last_seen_time, now);
+          if (last_seen_time > updated_peer_record.last_seen_time)
             new_information_received = true;
-          updated_peer_record.last_seen_time = std::max(address.last_seen_time, updated_peer_record.last_seen_time);
+          updated_peer_record.last_seen_time = std::max(last_seen_time, updated_peer_record.last_seen_time);
+          updated_peer_record.source = source;
           _potential_peer_db.update_entry(updated_peer_record);
         }
       }
@@ -2957,12 +3774,51 @@ namespace graphene { namespace net {
       }
     }
 
+    // for the messages that start with a list or a string, the least bytes one of its elements takes on the wire, so
+    // that a count the payload can't hold is refused before decoding resizes for it; 0 for the other messages
+    static size_t leading_element_size(uint32_t message_type)
+    {
+      switch (message_type)
+      {
+      case core_message_type_enum::connection_rejected_message_type:
+      case core_message_type_enum::legacy_connection_rejected_message_type:
+        return 1; // user_agent
+      case core_message_type_enum::address_message_type:
+        return fc::raw::pack_size(address_info());
+      case core_message_type_enum::legacy_address_message_type:
+        return fc::raw::pack_size(legacy_address_info());
+      default:
+        return 0;
+      }
+    }
+
     void node_impl::on_message(peer_connection* originating_peer, const message& received_message)
     {
       VERIFY_CORRECT_THREAD();
 
       activity_tracer aTracer(__FUNCTION__, *this);
 
+      if (originating_peer->performing_firewall_check() &&
+          originating_peer->our_state == peer_connection::our_connection_state::just_connected)
+      {
+        // a connection we made only to test whether a node accepts connections (on_check_firewall_message()): we send
+        // no hello on it, and the test is over once it connected.  The node is no peer of ours; acting on its hello
+        // would put its endpoint in our database for the connect loop to dial
+        dlog("ignoring ${type} from ${endpoint}: we connected to it only for a firewall check",
+             ("type", graphene::net::core_message_type_enum(received_message.msg_type))
+             ("endpoint", originating_peer->get_remote_endpoint()));
+        return;
+      }
+      // a closing connection still delivers what the peer sent before it saw our closing message.  None of it is
+      // handled but the peer's own closing message, after which we close the socket
+      if (received_message.msg_type != core_message_type_enum::closing_connection_message_type &&
+          is_closing(originating_peer->shared_from_this()))
+      {
+        dlog("ignoring ${type} from ${endpoint}: its connection is closing",
+             ("type", graphene::net::core_message_type_enum(received_message.msg_type))
+             ("endpoint", originating_peer->get_remote_endpoint()));
+        return;
+      }
       if (originating_peer->their_state != peer_connection::their_connection_state::connection_accepted &&
           !is_handshake_message(received_message.msg_type))
       {
@@ -2974,6 +3830,10 @@ namespace graphene { namespace net {
              ("endpoint", originating_peer->get_remote_endpoint()));
         return;
       }
+      if (const size_t element_size = leading_element_size(received_message.msg_type))
+        FC_ASSERT(leading_count_fits(received_message.data, element_size),
+                  "${type} declares more elements than its ${size} bytes hold",
+                  ("type", graphene::net::core_message_type_enum(received_message.msg_type))("size", received_message.data.size()));
       if (exchanges_items(received_message.msg_type))
         originating_peer->last_item_exchange_time = fc::time_point::now();
       message_hash_type message_hash = received_message.id();
@@ -2987,6 +3847,9 @@ namespace graphene { namespace net {
       // New IPv6-aware message types (5018-5022)
       case core_message_type_enum::hello_message_type:
         originating_peer->peer_supports_ipv6 = true;
+        originating_peer->hello_received = true;
+        if (refuse_hello_before_decoding(originating_peer, received_message))
+          break;
         on_hello_message(originating_peer, received_message.as<hello_message>());
         break;
       case core_message_type_enum::connection_rejected_message_type:
@@ -3009,6 +3872,9 @@ namespace graphene { namespace net {
       {
         if (originating_peer->peer_supports_ipv6)
           break; // already processed new hello_message (5018)
+        originating_peer->hello_received = true;
+        if (refuse_hello_before_decoding(originating_peer, received_message))
+          break;
         auto legacy_msg = received_message.as<legacy_hello_message>();
         hello_message converted(legacy_msg.user_agent, legacy_msg.core_protocol_version,
                                 legacy_msg.inbound_address.to_address(), legacy_msg.inbound_port,
@@ -3088,22 +3954,17 @@ namespace graphene { namespace net {
         break;
       case core_message_type_enum::closing_connection_message_type:
         {
-          closing_connection_message closing_message_received;
-          try
+          // only the reason and the error flag are read: the exception that follows (older peers send whole chain
+          // exceptions) is never decoded.  The peer is closing the connection regardless of whether we can read its
+          // reason for doing so, so an unreadable goodbye is not a protocol error
+          fc::optional<closing_connection_message> closing_message_received = read_closing_connection_message(received_message.data);
+          if (!closing_message_received)
           {
-            closing_message_received = received_message.as<closing_connection_message>();
+            wlog("Unable to read the reason in the closing_connection_message from peer ${peer}, treating it as a close request "
+                 "with no details", ("peer", originating_peer->get_remote_endpoint()));
+            closing_message_received = closing_connection_message("<unable to decode the closing_connection_message this peer sent us>");
           }
-          catch (const fc::exception& e)
-          {
-            // The peer is closing the connection regardless of whether we can read its reason for
-            // doing so, so don't treat an undecodable goodbye as a protocol error (e.g. older peers
-            // embed an exception whose serialization can nest deeper than our recursion limit).
-            wlog("Unable to decode closing_connection_message from peer ${peer}, treating it as a close request "
-                 "with no details: ${e}",
-                 ("peer", originating_peer->get_remote_endpoint())("e", e.to_detail_string()));
-            closing_message_received.reason_for_closing = "<unable to decode the closing_connection_message this peer sent us>";
-          }
-          on_closing_connection_message(originating_peer, closing_message_received);
+          on_closing_connection_message(originating_peer, *closing_message_received);
           break;
         }
       case core_message_type_enum::block_message_type:
@@ -3112,11 +3973,13 @@ namespace graphene { namespace net {
         // the read loop goes on to the next message before the block is processed
         const message_in_progress* in_progress = originating_peer->get_block_message_in_progress();
         const fc::time_point arrival_completed = in_progress ? in_progress->last_progress : fc::time_point::now();
-        fc::async( [=, this]() { process_block_message(originating_peer, received_message, message_hash, arrival_completed); }, "process_block_msg");
+        // the task owns a reference: the connection may end, and the peer be deleted, before it runs
+        const peer_connection_ptr peer = originating_peer->shared_from_this();
+        fc::async( [=, this]() { process_block_message(peer.get(), received_message, message_hash, arrival_completed); }, "process_block_msg");
         break;
       }
       case core_message_type_enum::trx_message_type:
-        process_trx_message(originating_peer, received_message.as_trx_message( _thread_pool ));
+        process_trx_message(originating_peer, received_message.as_trx_message());
         break;
       case core_message_type_enum::current_time_request_message_type:
         on_current_time_request_message(originating_peer, received_message.as<current_time_request_message>());
@@ -3128,7 +3991,9 @@ namespace graphene { namespace net {
         on_get_current_connections_request_message(originating_peer, received_message.as<get_current_connections_request_message>());
         break;
       case core_message_type_enum::get_current_connections_reply_message_type:
-        on_get_current_connections_reply_message(originating_peer, received_message.as<get_current_connections_reply_message>());
+        // this node never sends get_current_connections_request_message, so a reply is unsolicited and not decoded
+        dlog("ignoring get_current_connections_reply_message from peer ${endpoint}: we did not ask for one",
+             ("endpoint", originating_peer->get_remote_endpoint()));
         break;
 
       default:
@@ -3136,7 +4001,10 @@ namespace graphene { namespace net {
         // to allow us to add messages in the future
         if (received_message.msg_type < core_message_type_enum::core_message_type_first ||
             received_message.msg_type > core_message_type_enum::core_message_type_last)
-          fc::async([=, this](){ process_ordinary_message(originating_peer, received_message, message_hash); }, "process_ord_msg");
+        {
+          const peer_connection_ptr peer = originating_peer->shared_from_this();
+          fc::async([=, this](){ process_ordinary_message(peer.get(), received_message, message_hash); }, "process_ord_msg");
+        }
         break;
       }
     }
@@ -3182,6 +4050,7 @@ namespace graphene { namespace net {
       user_data["last_available_zstd_compression_dictionary_number"] = hive::chain::get_last_available_zstd_compression_dictionary_number();
       user_data[GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES] = true;
       user_data[GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY] = true;
+      user_data[GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME] = true;
 
       return user_data;
     }
@@ -3214,6 +4083,47 @@ namespace graphene { namespace net {
       const auto says = [&](const char* key) { return user_data.contains(key) && user_data[key].as_bool(); };
       originating_peer->received_transaction_size.set_peer_defers_replies(says(GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES));
       originating_peer->understands_item_busy = says(GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY);
+      originating_peer->keeps_transactions_by_time = says(GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME);
+    }
+
+    // Returns whether @p received_hello, a hello or legacy hello, was refused undecoded: a hello after the peer's
+    // first ends the connection, and one find_hello_payload_problem() finds fault with is rejected
+    bool node_impl::refuse_hello_before_decoding( peer_connection* originating_peer, const message& received_hello )
+    {
+      VERIFY_CORRECT_THREAD();
+      if (originating_peer->their_state != peer_connection::their_connection_state::just_connected)
+      {
+        disconnect_after_unexpected_hello(originating_peer);
+        return true;
+      }
+      const char* problem = find_hello_payload_problem(received_hello.data, received_hello.msg_type == legacy_hello_message::type);
+      if (!problem)
+        return false;
+      wlog("Rejecting the ${size}-byte hello from peer ${peer} undecoded: ${problem}",
+           ("size", received_hello.data.size())("peer", originating_peer->get_remote_endpoint())("problem", problem));
+      originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+      send_connection_rejected_message(originating_peer,
+                                       originating_peer->get_socket().remote_endpoint(),
+                                       rejection_reason_code::invalid_hello_message,
+                                       problem);
+      fc::exception detailed_error(FC_LOG_MESSAGE(warn, "${problem}", ("problem", problem)));
+      disconnect_from_peer(originating_peer, problem, true, detailed_error);
+      return true;
+    }
+
+    void node_impl::disconnect_after_unexpected_hello( peer_connection* originating_peer )
+    {
+      VERIFY_CORRECT_THREAD();
+      wlog("unexpected hello_message from peer, disconnecting");
+      fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Received a unexpected hello_message"));
+      disconnect_from_peer(originating_peer, "Received a unexpected hello_message", true, detailed_error);
+    }
+
+    void node_impl::request_addresses( peer_connection* peer )
+    {
+      VERIFY_CORRECT_THREAD();
+      peer->addresses_requested = true;
+      peer->send_message(address_request_message());
     }
 
     void node_impl::on_hello_message( peer_connection* originating_peer, const hello_message& hello_message_received )
@@ -3231,10 +4141,13 @@ namespace graphene { namespace net {
       }
       remember_own_endpoint_of_connection(originating_peer);
       if (originating_peer->direction == peer_connection_direction::outbound && originating_peer->get_remote_endpoint())
-        remember_node_id_of_dialed_endpoint(*originating_peer->get_remote_endpoint(), peer_node_id);
+        remember_node_public_key_of_dialed_endpoint(*originating_peer->get_remote_endpoint(), hello_message_received.node_public_key);
 
-      bool already_connected_to_this_peer = is_already_connected_to_id(peer_node_id);
-      if (already_connected_to_this_peer && !rejects_duplicate_hello(_node_id, peer_node_id))
+      // the same node is the same key, which the signature check below proves before this rejects the hello.  Of two
+      // connections to one node, the node ids order which one survives, as released nodes order them
+      bool already_connected_to_this_peer = is_already_connected_to_key(hello_message_received.node_public_key);
+      if (already_connected_to_this_peer && hello_message_received.node_public_key != _node_public_key &&
+          !rejects_duplicate_hello(_node_id, peer_node_id))
       {
         dlog("already connected to node ${id}, but its node id is lower, so it chooses which connection survives",
              ("id", peer_node_id));
@@ -3294,6 +4207,19 @@ namespace graphene { namespace net {
           // for this type of message, we're immediately disconnecting this peer
           fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Invalid signature in hello message"));
           disconnect_from_peer(originating_peer, "Invalid signature in hello message", true, detailed_error);
+          return;
+        }
+        if (originating_peer->node_id == node_id_t())
+        {
+          // the zero id is what a connection carries before its hello, so it would name no node at all
+          wlog("Hello message from peer ${peer} names the zero node id", ("peer", originating_peer->get_remote_endpoint()));
+          originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+          send_connection_rejected_message(originating_peer,
+                                           originating_peer->get_socket().remote_endpoint(),
+                                           rejection_reason_code::invalid_hello_message,
+                                           "Your hello names the zero node id");
+          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Your hello names the zero node id"));
+          disconnect_from_peer(originating_peer, "Your hello names the zero node id", true, detailed_error);
           return;
         }
         if (hello_message_received.core_protocol_version < GRAPHENE_NET_MINIMUM_PROTOCOL_VERSION)
@@ -3365,6 +4291,10 @@ namespace graphene { namespace net {
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::different_chain,
                                              "Your client is running a different chain id");
+            // a peer we dialed is on another chain: count it as rejected so its retry backoff grows.  Its own
+            // connection_rejected usually arrives after we started closing and is then never handled
+            if (originating_peer->direction == peer_connection_direction::outbound)
+              count_failed_connection_attempt(originating_peer, last_connection_rejected, std::numeric_limits<uint32_t>::max());
             // for this type of message, we're immediately disconnecting this peer, instead of trying to
             // allowing her to ask us for peers (any of our peers will be on the same chain as us, so there's no
             // benefit of sharing them)
@@ -3376,19 +4306,36 @@ namespace graphene { namespace net {
         {
 
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
-          if (_node_id == originating_peer->node_id)
+          if (is_hello_from_self(originating_peer))
+          {
             send_connection_rejected_message(originating_peer,
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::connected_to_self,
                                              "I'm connecting to myself");
+            wlog("Received a hello_message from peer ${peer} with my own key and node id, rejection",
+                 ("peer", originating_peer->get_remote_endpoint()));
+          }
+          else if (originating_peer->node_public_key == _node_public_key)
+          {
+            // a node with our key and a node id of its own is another node, so its endpoint is not ours; the code is
+            // one any dialer counts as a failed attempt, so it backs off
+            send_connection_rejected_message(originating_peer,
+                                             originating_peer->get_socket().remote_endpoint(),
+                                             rejection_reason_code::unspecified,
+                                             "You use my node key; each node needs a key of its own");
+            warn_of_node_sharing_our_key(originating_peer);
+          }
           else
+          {
             send_connection_rejected_message(originating_peer,
                                              originating_peer->get_socket().remote_endpoint(),
                                              rejection_reason_code::already_connected,
                                              "I'm already connected to you");
-          wlog("Received a hello_message from peer ${peer} that I'm already connected to (with id ${id}), rejection",
-               ("peer", originating_peer->get_remote_endpoint())
-               ("id", originating_peer->node_id));
+            wlog("Received a hello_message from peer ${peer} that I'm already connected to (with key ${key}, id ${id}), rejection",
+                 ("peer", originating_peer->get_remote_endpoint())
+                 ("key", originating_peer->node_public_key)
+                 ("id", originating_peer->node_id));
+          }
         }
         else if (!is_exempt_from_host_limit(originating_peer) &&
                  exceeds_connections_per_host(originating_peer->get_socket().remote_endpoint().get_address(),
@@ -3410,19 +4357,37 @@ namespace graphene { namespace net {
                ("limit", _node_configuration.maximum_connections_per_host));
           warn_if_inbound_connections_share_host(originating_peer->get_socket().remote_endpoint().get_address());
         }
-        else if (const fc::optional<fc::time_point> backoff_end = replaced_peer_backoff_end(originating_peer->node_id, originating_peer->get_endpoint_for_db()))
+        else if (originating_peer->direction == peer_connection_direction::inbound && !is_operator_configured_peer(originating_peer) &&
+                 exceeds_inbound_group_share(originating_peer->get_socket().remote_endpoint().get_address(), originating_peer))
+        {
+          // the same reason as the per-host limit, which released nodes back off from
+          originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
+          std::ostringstream rejection_message;
+          rejection_message << "I'm already connected to "
+                            << get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections)
+                            << " nodes on your network";
+          send_connection_rejected_message(originating_peer,
+                                           originating_peer->get_socket().remote_endpoint(),
+                                           rejection_reason_code::too_many_connections_from_host,
+                                           rejection_message.str());
+          ilog("Received a hello_message from peer ${peer}, but its network group ${group} holds its share of ${limit} connections already, rejection",
+               ("peer", originating_peer->get_remote_endpoint())
+               ("group", connection_network_group_of(originating_peer->get_socket().remote_endpoint().get_address()))
+               ("limit", get_maximum_connections_per_group(_node_configuration.maximum_number_of_connections)));
+        }
+        else if (const fc::optional<fc::time_point> backoff_end = replaced_peer_backoff_end(originating_peer->node_public_key, originating_peer->get_endpoint_for_db()))
         {
           // dialing us or dialed, a peer we replaced would start a fresh window in its old slot.
           // Any rejection but a duplicate connection counts as a failed attempt, so the dialer backs off too
           const int64_t backoff_seconds = (*backoff_end - fc::time_point::now()).to_seconds() + 1;
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
           std::ostringstream rejection_message;
-          rejection_message << "You gave me nothing I could use; I won't take you back for " << backoff_seconds << " seconds";
+          rejection_message << "I disconnected you; I won't take you back for " << backoff_seconds << " seconds";
           send_connection_rejected_message(originating_peer,
                                            originating_peer->get_socket().remote_endpoint(),
                                            rejection_reason_code::unspecified,
                                            rejection_message.str());
-          ilog("Received a hello_message from peer ${peer}, which I replaced, ${seconds}s before its backoff ends, rejection",
+          ilog("Received a hello_message from peer ${peer}, which I replaced or banned, ${seconds}s before its backoff ends, rejection",
                ("peer", originating_peer->get_remote_endpoint())("seconds", backoff_seconds));
         }
 #ifdef ENABLE_P2P_DEBUGGING_API
@@ -3435,6 +4400,8 @@ namespace graphene { namespace net {
                                            rejection_reason_code::blocked,
                                            "you are not in my allowed_peers list");
           wlog( "Received a hello_message from peer ${peer} who isn't in my allowed_peers list, rejection", ("peer", originating_peer->get_remote_endpoint() ) );
+          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "you are not in my allowed_peers list"));
+          disconnect_from_peer(originating_peer, "you are not in my allowed_peers list", true, detailed_error);
         }
 #endif // ENABLE_P2P_DEBUGGING_API
         else
@@ -3461,6 +4428,7 @@ namespace graphene { namespace net {
               if (endpoint_for_db)
               {
                 potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
+                updated_peer_record.source = get_peer_database_source(originating_peer);
                 _potential_peer_db.update_entry(updated_peer_record);
               }
               originating_peer->is_firewalled = firewalled_state::not_firewalled;
@@ -3528,27 +4496,35 @@ namespace graphene { namespace net {
         //  can't really guard against is if we do a simulatenous open, we
         // probably need to think through that case.  We're not attempting that
         // yet, though, so it's ok to just disconnect here.
-        wlog("unexpected hello_message from peer, disconnecting");
-        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Received a unexpected hello_message"));
-        disconnect_from_peer(originating_peer, "Received a unexpected hello_message", true, detailed_error);
+        disconnect_after_unexpected_hello(originating_peer);
       }
     }
 
     void node_impl::on_connection_accepted_message(peer_connection* originating_peer, const connection_accepted_message& connection_accepted_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      // only the answer to our hello: none is waiting for one before we sent it, nor once it was accepted or rejected
+      if (originating_peer->our_state != peer_connection::our_connection_state::just_connected ||
+          originating_peer->negotiation_status != peer_connection::connection_negotiation_status::hello_sent)
+      {
+        dlog("ignoring a connection_accepted from ${peer} that answers no hello of ours (our state ${our_state}, negotiation ${status})",
+             ("peer", originating_peer->get_remote_endpoint())("our_state", originating_peer->our_state)
+             ("status", originating_peer->negotiation_status));
+        return;
+      }
       dlog("Received a connection_accepted in response to my \"hello\" from ${peer}", ("peer", originating_peer->get_remote_endpoint()));
       originating_peer->negotiation_status = peer_connection::connection_negotiation_status::peer_connection_accepted;
       originating_peer->our_state = peer_connection::our_connection_state::connection_accepted;
-      originating_peer->send_message(address_request_message());
+      request_addresses(originating_peer);
       fc::time_point now = fc::time_point::now();
-      if (_is_firewalled == firewalled_state::unknown &&
+      if (_is_firewalled == firewalled_state::unknown && !originating_peer->firewall_check_state &&
           _last_firewall_check_message_sent < now - fc::minutes(GRAPHENE_NET_FIREWALL_CHECK_MESSAGE_INTERVAL_MINUTES) &&
           originating_peer->core_protocol_version >= GRAPHENE_NET_PROTOCOL_FIREWALL_CHECK_VERSION)
       {
         wlog("I don't know if I'm firewalled.  Sending a firewall check message to peer ${peer}",
              ("peer", originating_peer->get_remote_endpoint()));
         originating_peer->firewall_check_state = new firewall_check_state_data;
+        originating_peer->firewall_check_state->kind = firewall_check_state_data::kind_t::own_check;
 
         if (originating_peer->peer_supports_ipv6)
           originating_peer->send_message(check_firewall_message());
@@ -3563,13 +4539,18 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       if (originating_peer->our_state == peer_connection::our_connection_state::just_connected)
       {
+        const std::string reason = connection_rejected_message_received.reason_string.substr(0, GRAPHENE_NET_MAXIMUM_REJECTION_REASON_LENGTH);
         ilog("Received a rejection from ${peer} in response to my \"hello\", reason: \"${reason}\"",
              ("peer", originating_peer->get_remote_endpoint())
-             ("reason", connection_rejected_message_received.reason_string));
-        originating_peer->record_connection_closed_error(fc::exception(FC_LOG_MESSAGE(info, "Peer rejected our connection, reason: ${reason} (${code})",
-                                                                                      ("reason", connection_rejected_message_received.reason_string)
-                                                                                      ("code", connection_rejected_message_received.reason_code))),
-                                                         rejection_is_failure(connection_rejected_message_received.reason_code));
+             (reason));
+        // a rejection says something about the endpoint we dialed; an inbound peer's says nothing about the record it
+        // is kept under (an endpoint it only claims) nor about our own addresses
+        const bool dialed = originating_peer->direction == peer_connection_direction::outbound;
+        if (dialed)
+          originating_peer->record_connection_closed_error(fc::exception(FC_LOG_MESSAGE(info, "Peer rejected our connection, reason: ${reason} (${code})",
+                                                                                        (reason)
+                                                                                        ("code", connection_rejected_message_received.reason_code))),
+                                                           rejection_is_failure(connection_rejected_message_received.reason_code));
 
         // the endpoint the rejecting peer reports seeing us at is not taken as one of our own: it is only the
         // peer's word, and an address we remember as ours is erased from the peer database and never dialed.
@@ -3577,7 +4558,18 @@ namespace graphene { namespace net {
 
         if (connection_rejected_message_received.reason_code == rejection_reason_code::connected_to_self)
         {
-          remember_own_endpoint(originating_peer->get_socket().remote_endpoint());
+          // only a dial that reached us is ours: its hello, which comes before the rejection, carries our key and node id
+          if (dialed && is_hello_from_self(originating_peer))
+          {
+            // the endpoint we dialed, which may not be the one the socket reports (0.0.0.0 is reported as the
+            // loopback address it reached), and the one the socket reports
+            if (originating_peer->get_remote_endpoint())
+              remember_own_endpoint(*originating_peer->get_remote_endpoint());
+            remember_own_endpoint(originating_peer->get_socket().remote_endpoint());
+            // an expected outcome of the dial, no failed one (rejection_is_failure()); from a peer that is not us the
+            // rejection is not, and the close counts it as a failed dial
+            originating_peer->dial_outcome_recorded = true;
+          }
           move_peer_to_closing_list(originating_peer->shared_from_this());
           originating_peer->close_connection();
         }
@@ -3588,12 +4580,14 @@ namespace graphene { namespace net {
           // host name resolves to both an IPv4 and an IPv6 address has one database entry per
           // address and both are dialed, so one such rejection per startup is expected; recording it
           // as a failure would push the losing family further back on every restart.  The entry
-          // keeps the handshaking disposition connect_to_task gave it, i.e. a flat retry delay, and the node id
-          // in its hello (remember_node_id_of_dialed_endpoint()) keeps it from being dialed while that node is connected
+          // keeps the handshaking disposition connect_to_task gave it, i.e. a flat retry delay, and the node key
+          // in its hello (remember_node_public_key_of_dialed_endpoint()) keeps it from being dialed while that node is connected
           dlog("not counting the already_connected rejection from ${peer} against its retry backoff; it is not dialed "
-               "while node ${id} stays connected", ("peer", originating_peer->get_remote_endpoint())("id", originating_peer->node_id));
+               "while node ${key} stays connected", ("peer", originating_peer->get_remote_endpoint())("key", originating_peer->node_public_key));
+          // nor as a failed dial of a verified record
+          originating_peer->dial_outcome_recorded = true;
         }
-        else
+        else if (dialed)
         {
           // update our database to record that we were rejected so we won't try to connect again for a while
           // this only happens on connections we originate, so we should already know that peer is not firewalled.
@@ -3602,7 +4596,7 @@ namespace graphene { namespace net {
           // peer_connection_retry_timeout forever -- against a node with a reduced
           // connection limit this was measured at ~75 attempts/minute network-wide,
           // sustained for as long as the condition lasted.  A per-host limit refusal grows it only so far: another
-          // node behind our address (a NAT, a shared /64) may be what fills our host's share there, and then an
+          // node behind our address (a NAT, a shared /48) may be what fills our host's share there, and then an
           // unbounded backoff would keep us away from an honest peer long after that node left
           count_failed_connection_attempt(originating_peer, last_connection_rejected,
                                           connection_rejected_message_received.reason_code == rejection_reason_code::too_many_connections_from_host
@@ -3611,7 +4605,7 @@ namespace graphene { namespace net {
 
         originating_peer->negotiation_status = peer_connection::connection_negotiation_status::peer_connection_rejected;
         originating_peer->our_state = peer_connection::our_connection_state::connection_rejected;
-        originating_peer->send_message(address_request_message());
+        request_addresses(originating_peer);
       }
       else
         FC_THROW( "unexpected connection_rejected_message from peer" );
@@ -3668,25 +4662,52 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       dlog("Received an address message containing ${size} addresses", ("size", address_message_received.addresses.size()));
-      for (const address_info& address : address_message_received.addresses)
-      {
-        dlog("    ${endpoint} last seen ${time}", ("endpoint", address.remote_endpoint)("time", address.last_seen_time));
-      }
       // the peer's remote address without a socket is none we could match a local address against
       const fc::optional<fc::ip::endpoint> relayed_from = originating_peer->get_remote_endpoint();
-      std::vector<graphene::net::address_info> updated_addresses;
-      for (const address_info& address : address_message_received.addresses)
-        if (relayed_from && accepts_exchanged_address(address.remote_endpoint.get_address(), relayed_from->get_address()))
+      // a connection that skipped its hello, or sent one we found invalid (those we disconnect at once), is no peer we
+      // trust to tell us whom to dial.  One whose valid hello we turned down for reasons of our own (we are full, already
+      // connected to it, ...) is, but only in its answer to our address request: exchanging addresses is what such a
+      // rejection leaves the connection open for, and two full nodes rejecting each other is how a node learns of peers
+      // beyond its own connections
+      const bool answers_our_request = originating_peer->addresses_requested;
+      originating_peer->addresses_requested = false;
+      const bool sent_valid_hello =
+        originating_peer->their_state == peer_connection::their_connection_state::connection_accepted ||
+        (originating_peer->their_state == peer_connection::their_connection_state::connection_rejected &&
+         !originating_peer->we_have_requested_close);
+      if (!sent_valid_hello)
+        dlog("not storing the addresses from ${peer}: it has sent no hello we found valid", ("peer", relayed_from));
+      else if (originating_peer->their_state != peer_connection::their_connection_state::connection_accepted && !answers_our_request)
+        dlog("not storing the addresses from ${peer}: we rejected its hello and did not ask it for addresses", ("peer", relayed_from));
+      else
+      {
+        // what is over the caps is ignored, the connection kept: released nodes send up to GRAPHENE_NET_MAX_PEERDB_SIZE
+        const size_t offered = address_message_received.addresses.size();
+        const size_t taken = originating_peer->take_addresses(offered, fc::time_point::now());
+        if (taken < offered)
+          dlog("ignoring ${ignored} of the ${offered} addresses from ${peer}: over ${per_message} in a message or ${per_minute} a minute",
+               ("ignored", offered - taken)(offered)("peer", relayed_from)("per_message", GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE)
+               ("per_minute", GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE));
+        std::vector<graphene::net::address_info> updated_addresses;
+        updated_addresses.reserve(taken);
+        for (size_t i = 0; i < taken; ++i)
         {
-          updated_addresses.push_back(address);
-          updated_addresses.back().last_seen_time = fc::time_point_sec(fc::time_point::now());
+          const address_info& address = address_message_received.addresses[i];
+          dlog("    ${endpoint} last seen ${time}", ("endpoint", address.remote_endpoint)("time", address.last_seen_time));
+          if (relayed_from && accepts_exchanged_address(address.remote_endpoint, relayed_from->get_address()))
+          {
+            updated_addresses.push_back(address);
+            updated_addresses.back().last_seen_time = fc::time_point_sec(fc::time_point::now());
+          }
+          else
+            dlog("not storing ${endpoint} from ${peer}: a local address from a peer outside its network",
+                 ("endpoint", address.remote_endpoint)("peer", relayed_from));
         }
-        else
-          dlog("not storing ${endpoint} from ${peer}: a local address from a peer outside its network",
-               ("endpoint", address.remote_endpoint)("peer", relayed_from));
-      bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses);
-      if (new_information_received)
-        trigger_p2p_network_connect_loop();
+        bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses,
+                                                                                        get_peer_database_source(originating_peer));
+        if (new_information_received)
+          trigger_p2p_network_connect_loop();
+      }
 
       if (_handshaking_connections.find(originating_peer->shared_from_this()) != _handshaking_connections.end())
       {
@@ -3712,6 +4733,14 @@ namespace graphene { namespace net {
               // a completed handshake clears the retry backoff accumulated from earlier
               // failures or rejections
               updated_peer_record->number_of_failed_connection_attempts = 0;
+              updated_peer_record->last_failed_time.reset();
+              // only a dial of ours completing the hello exchange verifies the endpoint: the one a peer that dialed us
+              // is recorded under is its word
+              if (originating_peer->direction == peer_connection_direction::outbound)
+              {
+                record_completed_hello(*updated_peer_record);
+                originating_peer->dial_outcome_recorded = true;
+              }
               _potential_peer_db.update_entry(*updated_peer_record);
             }
           }
@@ -3725,10 +4754,64 @@ namespace graphene { namespace net {
       // we've processed it, there's nothing else to do
     }
 
+    // Sync covers blocks only (_sync_item_type), and a sync message holds at most max_ids ids; one that doesn't keep to
+    // that ends the connection before anything else is done with it.  Returns whether the message is to be handled.
+    bool node_impl::accept_sync_message(peer_connection* originating_peer, const char* message_name, uint32_t item_type,
+                                        size_t id_count, size_t max_ids)
+    {
+      VERIFY_CORRECT_THREAD();
+      std::string reason;
+      if (item_type != block_message_type)
+        reason = std::string("You sent me a ") + message_name + " of item type " + std::to_string(item_type) + ", only blocks are synced";
+      else if (id_count > max_ids)
+        reason = std::string("You sent me a ") + message_name + " of " + std::to_string(id_count) + " ids, more than the " +
+                 std::to_string(max_ids) + " I accept";
+      if (reason.empty())
+        return true;
+      wlog("Disconnecting from peer ${peer}: ${reason}", ("peer", originating_peer->get_remote_endpoint())(reason));
+      fc::exception error_for_peer(FC_LOG_MESSAGE(error, "${reason}", (reason)));
+      disconnect_from_peer(originating_peer, reason, true, error_for_peer);
+      return false;
+    }
+
+    // A synopsis of more than GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS ids is counted against its sender: past
+    // GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES recent ones it is left unanswered and the sender is demoted as a
+    // block source, past GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES the connection ends.  Returns whether to answer it.
+    bool node_impl::accept_long_synopsis(peer_connection* originating_peer, size_t synopsis_size)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (synopsis_size <= GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS)
+        return true;
+      const uint32_t recent = originating_peer->long_synopses_received.record(fc::time_point::now());
+      if (recent > GRAPHENE_NET_MAX_LONG_BLOCKCHAIN_SYNOPSES)
+      {
+        const std::string reason = "You sent me " + std::to_string(recent) + " blockchain synopses of more than " +
+                                   std::to_string(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS) + " ids within " +
+                                   std::to_string(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC) + " s";
+        wlog("Disconnecting from peer ${peer}: ${reason}", ("peer", originating_peer->get_remote_endpoint())(reason));
+        fc::exception error_for_peer(FC_LOG_MESSAGE(error, "${reason}", (reason)));
+        disconnect_from_peer(originating_peer, reason, true, error_for_peer);
+        return false;
+      }
+      if (recent > GRAPHENE_NET_MAX_ANSWERED_LONG_BLOCKCHAIN_SYNOPSES)
+      {
+        dlog("sync: leaving a synopsis of ${size} ids from peer ${peer} unanswered, ${recent} long ones came recently",
+             ("size", synopsis_size)("peer", originating_peer->get_remote_endpoint())(recent));
+        originating_peer->deprioritize_block_fetching();
+        return false;
+      }
+      return true;
+    }
+
     void node_impl::on_fetch_blockchain_item_ids_message(peer_connection* originating_peer,
                                                          const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      if (!accept_sync_message(originating_peer, "blockchain synopsis", fetch_blockchain_item_ids_message_received.item_type,
+                               fetch_blockchain_item_ids_message_received.blockchain_synopsis.size(), GRAPHENE_NET_MAX_BLOCKCHAIN_SYNOPSIS_IDS))
+        return;
+      if (!accept_long_synopsis(originating_peer, fetch_blockchain_item_ids_message_received.blockchain_synopsis.size()))
+        return;
       item_id peers_last_item_seen = item_id(fetch_blockchain_item_ids_message_received.item_type, item_hash_t());
       if (fetch_blockchain_item_ids_message_received.blockchain_synopsis.empty())
       {
@@ -3757,6 +4840,8 @@ namespace graphene { namespace net {
         return;
       }
 
+      static_assert(DEFAULT_MAX_BLOCK_IDS_TO_FETCH <= GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY,
+                    "our replies to fetch_blockchain_item_ids must stay within what peers accept");
       blockchain_item_ids_inventory_message reply_message;
       reply_message.item_type = fetch_blockchain_item_ids_message_received.item_type;
       reply_message.total_remaining_item_count = 0;
@@ -3783,6 +4868,7 @@ namespace graphene { namespace net {
       }
 
       bool disconnect_from_inhibited_peer = false;
+      originating_peer->asked_us_for_block_ids = true;
       // if our client doesn't have any items after the item the peer requested, it will send back
       // a list containing the last item the peer requested
       //wdump((reply_message)(fetch_blockchain_item_ids_message_received.blockchain_synopsis));
@@ -3853,10 +4939,12 @@ namespace graphene { namespace net {
         {
           // mark the connection as successful in the database
           potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
+          updated_peer_record.source = get_peer_database_source(originating_peer);
           updated_peer_record.last_connection_disposition = last_connection_succeeded;
           // a completed handshake clears the retry backoff accumulated from earlier
           // failures or rejections
           updated_peer_record.number_of_failed_connection_attempts = 0;
+          updated_peer_record.last_failed_time.reset();
           _potential_peer_db.update_entry(updated_peer_record);
         }
 
@@ -3985,6 +5073,9 @@ namespace graphene { namespace net {
                                                              const blockchain_item_ids_inventory_message& blockchain_item_ids_inventory_message_received)
     {
       VERIFY_CORRECT_THREAD();
+      if (!accept_sync_message(originating_peer, "list of sync item ids", blockchain_item_ids_inventory_message_received.item_type,
+                               blockchain_item_ids_inventory_message_received.item_hashes_available.size(), GRAPHENE_NET_MAX_BLOCK_IDS_PER_INVENTORY))
+        return;
       // ignore unless we asked for the data
       if( originating_peer->item_ids_requested_from_peer )
       {
@@ -4056,6 +5147,7 @@ namespace graphene { namespace net {
           }
         }
         originating_peer->item_ids_requested_from_peer.reset();
+        originating_peer->last_sync_progress_time = fc::time_point::now();
 
         // if exceptions are throw after clearing the item_ids_requested_from_peer (above),
         // it could leave our sync in a stalled state.  Wrap a try/catch around the rest
@@ -4161,8 +5253,12 @@ namespace graphene { namespace net {
               originating_peer->last_block_delegate_has_seen = item_hashes_received.front();
               originating_peer->last_block_time_delegate_has_seen = _delegate->get_block_time(item_hashes_received.front());
               item_hashes_received.pop_front();
-              originating_peer->first_id_block_number = _delegate->get_block_number(item_hashes_received.front());
-              originating_peer->reset_id_search_for_peer();
+              // a reply of just that block offers nothing new to search
+              if (!item_hashes_received.empty())
+              {
+                originating_peer->first_id_block_number = _delegate->get_block_number(item_hashes_received.front());
+                originating_peer->reset_id_search_for_peer();
+              }
             }
             else
             {
@@ -4174,8 +5270,24 @@ namespace graphene { namespace net {
           if (!item_hashes_received.empty() && !originating_peer->ids_of_items_to_get.empty())
             assert(item_hashes_received.front() != originating_peer->ids_of_items_to_get.back());
 
+          if (originating_peer->ids_of_items_to_get.size() + item_hashes_received.size() > GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER)
+          {
+            wlog("Disconnecting from peer ${peer} whose block ids would take the list of ids to fetch from it to ${count}, over ${limit}",
+                 ("peer", originating_peer->get_remote_endpoint())
+                 ("count", originating_peer->ids_of_items_to_get.size() + item_hashes_received.size())
+                 ("limit", GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER));
+            fc::exception error_for_peer(FC_LOG_MESSAGE(error, "You offered me more sync block ids than I keep for one peer (${limit})",
+                                                        ("limit", GRAPHENE_NET_MAX_BLOCK_IDS_TO_GET_PER_PEER)));
+            disconnect_from_peer(originating_peer, "You offered me more sync block ids than I keep for one peer", true, error_for_peer);
+            return;
+          }
+
           // append the remaining items to the peer's list
           boost::push_back(originating_peer->ids_of_items_to_get, item_hashes_received);
+          // blocks received before the list was cleared (start_synchronizing_with_peer()) are pushed from the backlog,
+          // which pushes only the block at the front of some peer's list: no request or delivery will run it for them
+          if (!originating_peer->ids_of_items_to_get.empty() && have_already_received_sync_item(originating_peer->ids_of_items_to_get.front()))
+            trigger_process_backlog_of_sync_blocks();
 
           originating_peer->number_of_unfetched_item_ids = blockchain_item_ids_inventory_message_received.total_remaining_item_count;
 
@@ -4337,7 +5449,10 @@ namespace graphene { namespace net {
     void node_impl::on_fetch_items_message(peer_connection* originating_peer, const fetch_items_message& fetch_items_message_received)
     {
       VERIFY_CORRECT_THREAD();
-      const size_t max_items_per_request = fetch_items_message_received.item_type == block_message_type ? GRAPHENE_NET_MAX_BLOCKS_PER_FETCH_REQUEST :
+      static_assert(GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST * (GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES + sizeof(item_hash_t)) <=
+                    GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES - GRAPHENE_NET_TRANSACTION_BUDGET_BYTES,
+                    "the placeholders of the largest block request served must fit the queue outside the transaction budget");
+      const size_t max_items_per_request = fetch_items_message_received.item_type == block_message_type ? GRAPHENE_NET_MAX_BLOCKS_PER_SERVED_FETCH_REQUEST :
                                            fetch_items_message_received.item_type == trx_message_type ? GRAPHENE_NET_MAX_TRANSACTIONS_PER_FETCH_REQUEST :
                                            std::numeric_limits<size_t>::max();
       if (fetch_items_message_received.items_to_fetch.size() > max_items_per_request)
@@ -4423,6 +5538,7 @@ namespace graphene { namespace net {
               originating_peer->send_message(item_not_available_message(item));
           }
         // a peer that asks for more than it reads gets this answer to every request, so the warning is per interval
+        originating_peer->transaction_replies_refused += refused;
         if (refused > 0)
         {
           originating_peer->not_available_answers_since_warning += refused;
@@ -4453,6 +5569,7 @@ namespace graphene { namespace net {
       if (regular_item_iter != originating_peer->items_requested_from_peer.end())
       {
         originating_peer->items_requested_from_peer.erase( regular_item_iter );
+        on_item_request_ended(*originating_peer);
         forget_item_advertised_to_us(originating_peer, requested_item);
         // before handing the request to another peer, re-check that we still need the item:
         // the chain may have advanced past it while it was in flight.  (Only possible for
@@ -4520,6 +5637,7 @@ namespace graphene { namespace net {
       const fc::time_point now = fc::time_point::now();
       originating_peer->transaction_busy_time.record_busy(item_iter->second, now);
       originating_peer->items_requested_from_peer.erase(item_iter);
+      on_item_request_ended(*originating_peer);
       originating_peer->transaction_replies_backlogged = true;
       if (originating_peer->transaction_busy_time.mostly_busy(now) && originating_peer->transaction_fetching_inhibited_until <= now)
       {
@@ -4543,18 +5661,6 @@ namespace graphene { namespace net {
       {
         wlog("received inventory of items of unrecognized type type ${type} from peer ${endpoint}, ignoring",
              ("type", item_ids_inventory_message_received.item_type)("endpoint", originating_peer->get_remote_endpoint()));
-        return;
-      }
-
-      // a connection that is closing keeps delivering what the peer sent before it saw our disconnect, but we
-      // won't send it any request, so its inventory is no source to fetch from
-      const peer_connection_ptr originating_peer_ptr = originating_peer->shared_from_this();
-      if (_closing_connections.find(originating_peer_ptr) != _closing_connections.end() ||
-          _terminating_connections.find(originating_peer_ptr) != _terminating_connections.end())
-      {
-        dlog("ignoring inventory of ${count} items from peer ${endpoint}: its connection is closing",
-             ("count", item_ids_inventory_message_received.item_hashes_available.size())
-             ("endpoint", originating_peer->get_remote_endpoint()));
         return;
       }
 
@@ -4612,7 +5718,13 @@ namespace graphene { namespace net {
         if (item_ids_inventory_message_received.item_type == graphene::net::trx_message_type)
         {
           if (_transaction_message_cache.contains_item(item_hash))
+          {
+            // one we hold is advertised only once released, however much later: by then this peer must count as
+            // having it, as the ones that advertised it before we validated it do (transaction_inventory::mark_received())
+            if (originating_peer->transaction_inventory_slot)
+              _transaction_inventory.mark_peer_has(*originating_peer->transaction_inventory_slot, item_hash);
             continue;
+          }
         }
         else if (item_ids_inventory_message_received.item_type == graphene::net::block_message_type)
         {
@@ -4627,20 +5739,32 @@ namespace graphene { namespace net {
             {
             case block_id_classification::known:
               skip_this_item = true; // we already have it; nothing to fetch
+              originating_peer->highest_known_block_advertised = std::max(originating_peer->highest_known_block_advertised,
+                                                                          _delegate->get_block_number(item_hash));
               break;
             case block_id_classification::dead_fork:
               dlog("ignoring advertisement of block ${hash} from ${endpoint}: it is at or below our last irreversible block and is not ours",
                    ("hash", item_hash)("endpoint", originating_peer->get_remote_endpoint()));
               skip_this_item = true;
               break;
+            case block_id_classification::refused:
+              skip_this_item = true; // we had it and refused it
+              break;
             case block_id_classification::implausible_future:
               if (stalled_head_resync_due(originating_peer))
               {
-                wlog("peer ${endpoint} advertised block ${hash} far past our head, and our head has not advanced for "
-                     "${seconds}s: we have probably fallen behind, restarting sync with them",
+                wlog("peer ${endpoint} advertised block ${hash} far past our head, and no peer's block has advanced our "
+                     "head for ${seconds}s: we have probably fallen behind, restarting sync with them",
                      ("endpoint", originating_peer->get_remote_endpoint())("hash", item_hash)
-                     ("seconds", (fc::time_point::now() - _last_head_advance_time).to_seconds()));
+                     ("seconds", (fc::time_point::now() - _last_head_advance_by_peer_time).to_seconds()));
                 start_synchronizing_with_peer(originating_peer->shared_from_this());
+              }
+              else if (far_ahead_resync_due(originating_peer, _delegate->get_block_number(item_hash)))
+              {
+                wlog("peer ${endpoint} keeps advertising blocks far past our head, the last ${hash}: it is probably on a "
+                     "longer branch, restarting sync with them",
+                     ("endpoint", originating_peer->get_remote_endpoint())("hash", item_hash));
+                start_synchronizing_with_peer(originating_peer->shared_from_this(), true);
               }
               else
                 wlog("ignoring advertisement of block ${hash} from ${endpoint}: it claims a height implausibly far past our head",
@@ -4657,7 +5781,7 @@ namespace graphene { namespace net {
           {
             // then it's a legacy_block_message_hash: it has no embedded block number, so the
             // recent-message cache remains the only dedupe available for these peers
-            if (_block_message_cache.contains_item(item_hash))
+            if (_block_message_cache.contains_item(item_hash) || is_recently_refused_block(item_hash))
               continue;
           }
         }
@@ -4692,19 +5816,33 @@ namespace graphene { namespace net {
       advertised_item_status status;
       status.is_block = advertised_item_id.item_type == graphene::net::block_message_type;
       status.being_processed = _message_ids_currently_being_processed.find(item_hash) != _message_ids_currently_being_processed.end();
+      // we still record that this peer also offered us the item, so if we fail to get it from the peer asked, we can
+      // know to ask `originating_peer` instead
+      fc::time_point first_requested = fc::time_point::maximum();
       for (const peer_connection_ptr& peer : _active_connections)
-        if (peer->items_requested_from_peer.find(advertised_item_id) != peer->items_requested_from_peer.end())
+      {
+        const auto requested = peer->items_requested_from_peer.find(advertised_item_id);
+        if (requested != peer->items_requested_from_peer.end())
         {
           status.requested = true;
-          // don't just continue; we want to record the fact that this peer also offered us the item, so if we fail
-          // to get it from `peer`, we can know to ask `originating_peer` instead
-          break;
+          first_requested = std::min(first_requested, requested->second);
         }
+      }
 
       status.new_from_this_peer = record_item_advertised_to_us(originating_peer, advertised_item_id);
       status.recently_failed = _recently_failed_items.find(advertised_item_id) != _recently_failed_items.end();
       auto items_to_fetch_iter = _items_to_fetch.get<item_id_index>().find(advertised_item_id);
       status.queued = items_to_fetch_iter != _items_to_fetch.get<item_id_index>().end();
+      // a block is taken as first advertised when it was queued to be fetched, or first requested (no earlier than
+      // that), and now if neither: a peer that advertises it within the faster-source wait of that may set the
+      // measure of slow sources again (see rate_block_sources())
+      if (status.is_block && !status.being_processed && !status.recently_failed)
+      {
+        const fc::time_point now = fc::time_point::now();
+        const fc::time_point first_advertised = status.queued ? items_to_fetch_iter->queued : status.requested ? first_requested : now;
+        if (now - first_advertised <= fc::milliseconds(GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS))
+          originating_peer->faster_block_source_waits_missed = 0;
+      }
 
       const advertised_item_fetch_decision decision = decide_advertised_item_fetch(status);
       if (status.recently_failed && !status.being_processed && !status.requested)
@@ -4839,17 +5977,15 @@ namespace graphene { namespace net {
 
       if( closing_connection_message_received.closing_due_to_error )
       {
-        elog( "Peer ${peer} is disconnecting us because of an error: ${msg}, exception: ${error}",
+        elog( "Peer ${peer} is disconnecting us because of an error: ${msg}",
              ( "peer", originating_peer->get_remote_endpoint() )
-             ( "msg", closing_connection_message_received.reason_for_closing )
-             ( "error", closing_connection_message_received.error ) );
+             ( "msg", closing_connection_message_received.reason_for_closing ) );
         std::ostringstream message;
         message << "Peer " << fc::variant( originating_peer->get_remote_endpoint() ).as_string() <<
                   " disconnected us: " << closing_connection_message_received.reason_for_closing;
-        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Peer ${peer} is disconnecting us because of an error: ${msg}, exception: ${error}",
+        fc::exception detailed_error(FC_LOG_MESSAGE(warn, "Peer ${peer} is disconnecting us because of an error: ${msg}",
                                                     ( "peer", originating_peer->get_remote_endpoint() )
-                                                    ( "msg", closing_connection_message_received.reason_for_closing )
-                                                    ( "error", closing_connection_message_received.error ) ));
+                                                    ( "msg", closing_connection_message_received.reason_for_closing ) ));
         _delegate->error_encountered( message.str(),
                                       detailed_error );
         originating_peer->record_connection_closed_error( detailed_error, true );
@@ -4876,19 +6012,30 @@ namespace graphene { namespace net {
       peer_connection_ptr originating_peer_ptr = originating_peer->shared_from_this();
       _rate_limiter.remove_tcp_socket( &originating_peer->get_socket() );
 
-      //update peer_db record if possible
-      fc::optional<fc::ip::endpoint> endpoint_for_db = originating_peer->get_endpoint_for_db();
+      //update peer_db record if possible; a firewall check dial has none
+      fc::optional<fc::ip::endpoint> endpoint_for_db;
+      if (!originating_peer->performing_firewall_check())
+        endpoint_for_db = originating_peer->get_endpoint_for_db();
+      // whether a dial of ours had its outcome recorded before it closed: its hello exchange completed, or it was rejected
+      const bool dial_outcome_recorded_before_close = originating_peer->dial_outcome_recorded;
       if (endpoint_for_db)
       {
         fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint_for_db);
         if (updated_peer_record)
         {
           originating_peer->record_connection_closed_in(*updated_peer_record);
+          // a dial of ours closed before its hello exchange completed (after the key exchange, say) failed
+          if (originating_peer->direction == peer_connection_direction::outbound && !originating_peer->dial_outcome_recorded)
+          {
+            record_failed_dial(*updated_peer_record);
+            originating_peer->dial_outcome_recorded = true;
+          }
           _potential_peer_db.update_entry(*updated_peer_record);
         }
       }
 
       //remove peer from global lists
+      _firewall_check_dials.erase(originating_peer_ptr);
       _closing_connections.erase(originating_peer_ptr);
       _handshaking_connections.erase(originating_peer_ptr);
       _terminating_connections.erase(originating_peer_ptr);
@@ -4903,6 +6050,16 @@ namespace graphene { namespace net {
           if (updated_peer_record)
           {
             updated_peer_record->last_seen_time = fc::time_point::now();
+            // an active connection of ours worked until now unless it closed for a failure (invalid blocks, a fork we
+            // can't switch to, silence, an unexpected drop), which counts as a failed dial and verifies nothing.  A close
+            // without a failure keeps the failed dials, which only refresh_verified_time_of_active_dials() clears
+            if (originating_peer->direction == peer_connection_direction::outbound && dial_outcome_recorded_before_close)
+            {
+              if (originating_peer->connection_closed_by_failure)
+                record_failed_dial(*updated_peer_record);
+              else
+                record_completed_hello(*updated_peer_record);
+            }
             _potential_peer_db.update_entry(*updated_peer_record);
           }
         }
@@ -4919,57 +6076,74 @@ namespace graphene { namespace net {
         _delegate->connection_count_changed( _last_reported_number_of_connections );
       }
 
+      hand_back_requests_of_closing_peer(originating_peer);
+
+      schedule_peer_for_deletion(originating_peer_ptr);
+    } //on_connection_closed
+
+    // Called when the connection starts closing and again when it closed: what is handed back is cleared from the
+    // peer, so only the first call hands anything back.  A late copy the peer sends of an item handed back is not
+    // handled, as on_message() drops what a closing connection sends
+    void node_impl::hand_back_requests_of_closing_peer(peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
       // if we had delegated a firewall check to this peer, send it to another peer
-      if (originating_peer->firewall_check_state)
+      if (peer->firewall_check_state)
       {
-        if (originating_peer->firewall_check_state->requesting_peer != node_id_t())
+        switch (peer->firewall_check_state->kind)
+        {
+        case firewall_check_state_data::kind_t::forwarded:
         {
           // it's a check we're doing for another node
-          firewall_check_state_data* firewall_check_state = originating_peer->firewall_check_state;
-          originating_peer->firewall_check_state = nullptr;
+          firewall_check_state_data* firewall_check_state = peer->firewall_check_state;
+          peer->firewall_check_state = nullptr;
           forward_firewall_check_to_next_available_peer(firewall_check_state);
+          break;
         }
-        else
-        {
+        case firewall_check_state_data::kind_t::own_check:
           // we were asking them to check whether we're firewalled.  we'll just let it
           // go for now
-          delete originating_peer->firewall_check_state;
+          delete std::exchange(peer->firewall_check_state, nullptr);
+          break;
+        case firewall_check_state_data::kind_t::test_dial:
+          // connect_to_task() answers the peer that asked for it, and the state goes with the connection
+          break;
         }
       }
 
       // if we had requested any sync or regular items from this peer that we haven't
       // received yet, reschedule them to be fetched from another peer
-      if (!originating_peer->sync_items_requested_from_peer.empty())
+      if (!peer->sync_items_requested_from_peer.empty())
       {
-        for (const auto& sync_item : originating_peer->sync_items_requested_from_peer)
+        for (const auto& sync_item : peer->sync_items_requested_from_peer)
           _active_sync_requests.erase(sync_item);
-        for (const peer_connection_ptr& peer : _active_connections)
-          peer->reset_id_search_for_peer();
+        peer->sync_items_requested_from_peer.clear();
+        for (const peer_connection_ptr& active_peer : _active_connections)
+          active_peer->reset_id_search_for_peer();
         trigger_fetch_sync_items_loop();
       }
 
-      originating_peer->fetch_candidates.clear();
-      if (!originating_peer->items_requested_from_peer.empty())
+      peer->fetch_candidates.clear();
+      if (!peer->items_requested_from_peer.empty())
       {
         bool block_requeued = false;
-        for (const auto& item_and_time : originating_peer->items_requested_from_peer)
+        for (const auto& item_and_time : peer->items_requested_from_peer)
         {
           // as in on_item_not_available_message: don't reschedule fetches for blocks the chain
           // has already moved past while the request was in flight with the dead peer
           // nor for one asked of another peer already, when this one kept us waiting (rerequest_overdue_blocks())
-          bool still_needed = !is_block_requested_from_another_peer(originating_peer, item_and_time.first);
-          if (still_needed && item_and_time.first.item_type == block_message_type && originating_peer->advertise_blocks_by_block_id())
+          bool still_needed = !is_block_requested_from_another_peer(peer, item_and_time.first);
+          if (still_needed && item_and_time.first.item_type == block_message_type && peer->advertise_blocks_by_block_id())
             still_needed = classify_advertised_block_id(item_and_time.first.item_hash) == block_id_classification::fetchable;
           if (still_needed && queue_item_to_fetch_from_advertisers(item_and_time.first))
             block_requeued = block_requeued || item_and_time.first.item_type == block_message_type;
         }
+        peer->items_requested_from_peer.clear();
         trigger_fetch_items_loop(block_requeued);
       }
 
       discard_abandoned_sync_blocks();
-
-      schedule_peer_for_deletion(originating_peer_ptr);
-    } //on_connection_closed
+    }
 
     void node_impl::refresh_cached_chain_state()
     {
@@ -4977,6 +6151,8 @@ namespace graphene { namespace net {
       const uint32_t head_block_num = _delegate->get_block_number(_delegate->get_head_block_id());
       if (head_block_num > _cached_head_block_num)
       {
+        if (_cached_head_block_num == 0)
+          _last_head_advance_by_peer_time = fc::time_point::now();
         _cached_head_block_num = head_block_num;
         _last_head_advance_time = fc::time_point::now();
       }
@@ -4998,6 +6174,8 @@ namespace graphene { namespace net {
       refresh_cached_chain_state();
       if (block_num > _cached_head_block_num + GRAPHENE_NET_FUTURE_BLOCK_IDS_GRACE_BLOCKS)
         return block_id_classification::implausible_future;
+      if (is_recently_refused_block(block_id_hash))
+        return block_id_classification::refused;
       if (_delegate->has_item(item_id(block_message_type, block_id_hash)))
         return block_id_classification::known;
       if (block_num <= _cached_last_irreversible_block_num)
@@ -5005,26 +6183,88 @@ namespace graphene { namespace net {
       return block_id_classification::fetchable;
     }
 
+    bool node_impl::is_recently_refused_block(const item_hash_t& item_hash) const
+    {
+      VERIFY_CORRECT_THREAD();
+      return std::find(_recently_refused_blocks.begin(), _recently_refused_blocks.end(), item_hash) != _recently_refused_blocks.end();
+    }
+
+    // Whether the blocks of @p peer kept unchecked, live and sync ones, reached GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER in
+    // its window of GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, which starts anew (with its refused live blocks) once it
+    // ended by @p now
+    bool node_impl::is_past_unchecked_block_rate(peer_connection* peer, fc::time_point now)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (now - peer->refused_live_blocks_window_start >= fc::seconds(GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC))
+      {
+        peer->refused_live_blocks_window_start = now;
+        peer->refused_live_blocks_in_window = 0;
+        peer->unchecked_blocks_in_window = 0;
+      }
+      return peer->unchecked_blocks_in_window >= GRAPHENE_NET_MAX_UNCHECKED_BLOCKS_PER_PEER;
+    }
+
+    // so a block the client refused is not fetched again from the other peers that advertise it, by either of its names
+    void node_impl::record_refused_block(const std::shared_ptr<full_block_type>& full_block)
+    {
+      VERIFY_CORRECT_THREAD();
+      const item_hash_t& block_id = full_block->get_block_id();
+      const item_hash_t& legacy_block_message_hash = full_block->get_legacy_block_message_hash();
+      if (!is_recently_refused_block(block_id))
+      {
+        _recently_refused_blocks.push_back(block_id);
+        _recently_refused_blocks.push_back(legacy_block_message_hash);
+      }
+      _items_to_fetch.get<item_id_index>().erase(item_id(block_message_type, block_id));
+      _items_to_fetch.get<item_id_index>().erase(item_id(block_message_type, legacy_block_message_hash));
+    }
+
     // Decide whether an implausible_future advertisement from this peer should restart sync
     // with it instead of being dropped.  The far-future filter is right when our head is
-    // moving; when it has been stuck for GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and a peer is
+    // moving; when no peer's block has moved it for GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and a peer is
     // still telling us about blocks past the grace window, we have most likely fallen behind
     // (a chain-thread stall of 2+ minutes at 3 s blocks is enough) and the filter would
-    // otherwise drop every advert until a new peer connected.  Rate-limited per peer so a
+    // otherwise drop every advert until a new peer connected.  Our own blocks don't count: a producer on a shorter
+    // branch moves its head with them.  Rate-limited per peer so a
     // peer fabricating far-future ids costs us one synopsis exchange per interval at most.
     bool node_impl::stalled_head_resync_due(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      if (_cached_head_block_num == 0 || _last_head_advance_time == fc::time_point())
+      if (_cached_head_block_num == 0 || _last_head_advance_by_peer_time == fc::time_point())
         return false; // no head observed yet; startup sync handles that
       const fc::time_point now = fc::time_point::now();
-      if (now - _last_head_advance_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
+      if (now - _last_head_advance_by_peer_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return false; // head is moving (or only momentarily behind), the filter's assumption holds
       if (peer->we_need_sync_items_from_peer)
         return false; // a sync with this peer is already under way; let it finish
       if (now - peer->last_stalled_head_resync_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return false; // already restarted with this peer recently
       peer->last_stalled_head_resync_time = now;
+      return true;
+    }
+
+    // Decide whether an implausible_future advertisement of block @p advertised_block_num from this peer should restart
+    // sync with it, whether our head moves or not: once it advertised GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC
+    // such blocks, each of a higher number than the last, it is most likely on a longer branch than ours that its answer
+    // to a synopsis didn't offer us (it found us in sync then).  At most once per GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC per
+    // peer, so a peer fabricating ever higher ids costs us one synopsis exchange per interval at most.  A sync with the
+    // peer under way keeps it off only while it makes progress (GRAPHENE_NET_STUCK_SYNC_SEC)
+    bool node_impl::far_ahead_resync_due(peer_connection* peer, uint32_t advertised_block_num)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (advertised_block_num <= peer->highest_far_ahead_block_advertised)
+        return false; // no block of a branch growing past ours
+      peer->highest_far_ahead_block_advertised = advertised_block_num;
+      if (++peer->far_ahead_blocks_advertised < GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC)
+        return false;
+      const fc::time_point now = fc::time_point::now();
+      if (peer->we_need_sync_items_from_peer && now - peer->last_sync_progress_time < fc::seconds(GRAPHENE_NET_STUCK_SYNC_SEC))
+        return false; // a sync with this peer is under way; let it finish
+      if (peer->last_far_ahead_resync_time != fc::time_point() &&
+          now - peer->last_far_ahead_resync_time < fc::seconds(GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC))
+        return false;
+      peer->last_far_ahead_resync_time = now;
+      peer->far_ahead_blocks_advertised = 0;
       return true;
     }
 
@@ -5044,21 +6284,22 @@ namespace graphene { namespace net {
     // stalled_head_resync_due() restarts sync only on a far-future advertisement, but a peer that has
     // seen our synopsis and knows we are behind advertises nothing to us: it waits for our requests.
     // If sync with such peers stopped (e.g. it was set up while the chain was stalled and could not
-    // accept blocks), nothing else asks them again.  So once our head has not advanced for
-    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC and nothing we asked for is outstanding, restart sync with
+    // accept blocks), nothing else asks them again.  So once no peer's block has advanced our head for
+    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC (our own blocks don't count, see _last_head_advance_by_peer_time)
+    // and nothing we asked for is outstanding, restart sync with
     // every active peer that may be ahead of us, at most once per that interval per peer.  A peer
     // whose head we know to be at or below ours is left alone, so an in-sync node on a quiet chain
-    // doesn't restart sync over and over
+    // doesn't restart sync over and over, and so is one on a fork we can't switch to (on_unreachable_fork)
     void node_impl::restart_sync_if_head_stalled()
     {
       VERIFY_CORRECT_THREAD();
       if (_active_connections.empty())
         return;
       refresh_cached_chain_state();
-      if (_cached_head_block_num == 0 || _last_head_advance_time == fc::time_point())
+      if (_cached_head_block_num == 0 || _last_head_advance_by_peer_time == fc::time_point())
         return; // no head observed yet; startup sync handles that
       const fc::time_point now = fc::time_point::now();
-      if (now - _last_head_advance_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
+      if (now - _last_head_advance_by_peer_time < fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
         return;
       // blocks still being handed to the chain mean it is busy (or stalled itself): asking peers for
       // more can't help until it takes them
@@ -5070,22 +6311,21 @@ namespace graphene { namespace net {
         if (peer->item_ids_requested_from_peer || !peer->sync_items_requested_from_peer.empty())
           return; // a sync request is outstanding: it either completes or times out the peer
         const uint32_t peer_head = highest_block_number_known_for_peer(*peer);
-        if ((peer_head == 0 || peer_head > _cached_head_block_num) &&
+        if (!peer->on_unreachable_fork && (peer_head == 0 || peer_head > _cached_head_block_num) &&
             now - peer->last_stalled_head_resync_time >= fc::seconds(GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC))
           peers_to_resync.push_back(peer);
       }
       if (peers_to_resync.empty())
         return;
-      wlog("restarting sync: head stalled for ${seconds}s with ${count} peers",
-           ("seconds", (now - _last_head_advance_time).to_seconds())("count", peers_to_resync.size()));
+      wlog("restarting sync: no peer's block advanced our head for ${seconds}s, with ${count} peers",
+           ("seconds", (now - _last_head_advance_by_peer_time).to_seconds())("count", peers_to_resync.size()));
+      // sync blocks already received are pushed once a peer's new list of ids reaches them
+      // (on_blockchain_item_ids_inventory_message()): the restarted sync won't fetch them again
       for (const peer_connection_ptr& peer : peers_to_resync)
       {
         peer->last_stalled_head_resync_time = now;
         start_synchronizing_with_peer(peer);
       }
-      // sync blocks already received are pushed from the backlog, which otherwise runs only when a
-      // block arrives or the chain finishes one; the restarted sync won't fetch them again
-      trigger_process_backlog_of_sync_blocks();
     }
 
     // The peer delivered a block that we pushed (not one only stored on a shorter fork): it is useful to us, and
@@ -5107,7 +6347,27 @@ namespace graphene { namespace net {
     void node_impl::record_requested_delivery(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      peer->unavailable_item_strikes.clear();
+      peer->unavailable_item_strikes.clear(fc::time_point::now());
+    }
+
+    // @p item, delivered by @p delivering_peer, passed validation: a transaction the chain accepted, or a block pushed
+    // onto the chain we follow.  Each other peer that answered item_not_available for it within
+    // GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC, and delivered nothing we asked for since, withheld an item that was
+    // available, and is struck (record_withholding_strike()).  Answers for transactions are kept only from peers whose
+    // transaction cache keeps items for a fixed time (record_unavailable_advertised_item())
+    void node_impl::record_item_shown_available(const item_id& item, const node_id_t& delivering_peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      for (const unavailable_answers::answer& answer : _unavailable_answers.take(item, now))
+      {
+        if (answer.peer == delivering_peer)
+          continue;
+        const peer_connection_ptr peer = get_peer_by_node_public_key(answer.peer);
+        if (!peer || peer->unavailable_item_strikes.last_cleared() > answer.answered)
+          continue;
+        record_withholding_strike(peer.get(), item, answer.answered);
+      }
     }
 
     // A node can hold a full set of peers that answer keepalives and give it nothing else, and the connect loop dials
@@ -5116,13 +6376,19 @@ namespace graphene { namespace net {
     // GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS connections past those it holds (see
     // get_desired_number_of_connections()) for one more timeout, and the connect loop dials candidates for them.  That
     // alone disconnects nobody: a head claimed in a hello, offered block ids or advertised blocks cost a peer nothing,
-    // and dropping peers on their strength would let one peer get honest ones dropped.  Once a peer taken up for the
-    // expansion delivers a block, end_peer_expansion() closes the peers we had that delivered none; if none does, it
-    // closes the peers taken up that delivered nothing, and the ones we had are kept.  The next expansion comes a whole
-    // timeout after one ends at the soonest.  The time counts only since we fell behind: a node in sync gets each
-    // block from whichever peer is first, so most of its peers never deliver one.  Nor does it count while blocks we
-    // handed the chain wait on it: the peers are not why we are behind then.  The timeout is longer than
-    // GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so restart_sync_if_head_stalled() asks the peers we have first
+    // and dropping peers on their strength would let one peer get honest ones dropped.  Only the peers this node dialed
+    // for the expansion are taken up for it (is_taken_up_for_peer_expansion()); a peer that dialed us meanwhile is
+    // neither taken up nor one we had, and decides nothing.  The expansion ends (end_peer_expansion()):
+    //  - once a peer we had, or one that dialed us meanwhile, delivers a block: we were not starved of peers, and no
+    //    peer is closed;
+    //  - otherwise once a peer taken up delivers a block: for each one that did, one peer we had that delivered none is
+    //    closed, and never below desired_number_of_connections;
+    //  - otherwise after the timeout: the peers taken up, none of which delivered, are closed.
+    // The next expansion comes a whole timeout after one ends at the soonest.  The time counts only since we fell
+    // behind: a node in sync gets each block from whichever peer is first, so most of its peers never deliver one.  Nor
+    // does it count while blocks we handed the chain wait on it: the peers are not why we are behind then.  The
+    // timeout is longer than GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC, so restart_sync_if_head_stalled() asks the peers we
+    // have first
     void node_impl::expand_peers_while_starved()
     {
       VERIFY_CORRECT_THREAD();
@@ -5130,18 +6396,26 @@ namespace graphene { namespace net {
       const fc::microseconds timeout = fc::seconds(_node_configuration.peer_expansion_timeout);
       if (_peer_expansion_target != 0)
       {
-        const bool new_peer_delivered = std::any_of(_active_connections.begin(), _active_connections.end(), [this](const peer_connection_ptr& peer) {
-          return peer->delivered_block && is_taken_up_for_peer_expansion(*peer);
-        });
-        if (new_peer_delivered || now - _peer_expansion_started >= timeout)
-          end_peer_expansion(new_peer_delivered);
+        size_t dialed_peers_delivered = 0;
+        bool other_peer_delivered = false;
+        for (const peer_connection_ptr& peer : _active_connections)
+          if (peer->delivered_block)
+          {
+            if (is_taken_up_for_peer_expansion(*peer))
+              ++dialed_peers_delivered;
+            // no peer delivered between _peer_expansion_starved_since and the start, so this one did during the expansion
+            else if (peer->last_useful_data_time > _peer_expansion_starved_since)
+              other_peer_delivered = true;
+          }
+        if (other_peer_delivered || dialed_peers_delivered != 0 || now - _peer_expansion_started >= timeout)
+          end_peer_expansion(dialed_peers_delivered, other_peer_delivered);
         return;
       }
       if (timeout.count() == 0)
         return;
       refresh_cached_chain_state();
       const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
-      const bool head_behind = head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC);
+      const bool head_behind = head_block_time < now - fc::seconds(GRAPHENE_NET_HEAD_BEHIND_SEC);
       const bool chain_held = get_number_of_handle_message_calls_in_progress() != 0 &&
                               now - _last_head_advance_time >= fc::seconds(_recent_block_interval_in_seconds);
       if (!head_behind || chain_held)
@@ -5158,62 +6432,103 @@ namespace graphene { namespace net {
       const uint32_t held = get_number_of_connections_holding_slots();
       _peer_expansion_started = now;
       _peer_expansion_starved_since = starved_since;
+      _peer_expansion_head_block_num = _cached_head_block_num;
       _peer_expansion_target = std::min(std::max(held, _node_configuration.desired_number_of_connections) + GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS,
                                         _node_configuration.maximum_number_of_connections);
       uint32_t unroutable_ipv4_candidates = 0;
       uint32_t unroutable_ipv6_candidates = 0;
       const uint32_t extra = _peer_expansion_target > held ? _peer_expansion_target - held : 0;
       const size_t candidates = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                             get_connection_addresses(false), get_connection_selection_limits(extra)).size();
+                                                             get_held_connections(), get_connection_selection_limits(extra)).size();
       wlog("no peer delivered a block for ${seconds}s while our head #${head} is behind: taking up to ${extra} peers past the "
-           "${held} connections held for ${timeout}s, ${candidates} candidates to dial now; peers we have are closed only if a new one delivers blocks",
+           "${held} connections held for ${timeout}s, ${candidates} candidates to dial now; a peer we have is closed only for a "
+           "dialed one that delivers blocks while none we have does",
            ("seconds", (now - starved_since).to_seconds())("head", _cached_head_block_num)(extra)(held)
            ("timeout", _node_configuration.peer_expansion_timeout)(candidates));
       trigger_p2p_network_connect_loop();
     }
 
-    // whether @p peer connected while the running peer expansion did, so it holds one of its slots
+    // whether we dialed @p peer while the running peer expansion did, so it holds one of its slots
     bool node_impl::is_taken_up_for_peer_expansion(const peer_connection& peer) const
     {
-      return peer.connection_initiation_time >= _peer_expansion_started;
+      return peer.direction == peer_connection_direction::outbound && peer.connection_initiation_time >= _peer_expansion_started;
     }
 
-    // Ends the running peer expansion (see expand_peers_while_starved()) and returns to desired_number_of_connections,
-    // never below it.  When a peer taken up for it delivered a block (@p new_peer_delivered), the peers we had that
-    // delivered no block since we were starved of them are closed and may not take a slot again for one
-    // peer_expansion_timeout, the longest idle first; when none did, the peers taken up that delivered nothing are
-    // closed.  A peer we are waiting for sync blocks from is judged by the request timeouts instead
-    void node_impl::end_peer_expansion(bool new_peer_delivered)
+    // whether @p peer syncs from us: it asked us for block ids, and the last time it did we had blocks it lacks.
+    // peer_needs_sync_items_from_us alone is true too for a peer that never asked
+    bool node_impl::is_syncing_from_us(const peer_connection& peer) const
+    {
+      return peer.asked_us_for_block_ids && peer.peer_needs_sync_items_from_us;
+    }
+
+    // whether @p peer advertised to us a block past our head when the running peer expansion started that we have now,
+    // before or after we had it: it had the block a peer taken up delivered, and only wasn't first.  A reply to our
+    // synopsis doesn't count: one naming our own head says nothing of which blocks the peer has
+    bool node_impl::advertised_block_pushed_in_peer_expansion(const peer_connection& peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (peer.highest_known_block_advertised > _peer_expansion_head_block_num)
+        return true;
+      return std::any_of(peer.block_inventory_peer_advertised_to_us.begin(), peer.block_inventory_peer_advertised_to_us.end(),
+                         [this](const peer_connection::timestamped_item_id& advertised) {
+                           return _delegate->get_block_number(advertised.item.item_hash) > _peer_expansion_head_block_num &&
+                                  _delegate->has_item(advertised.item);
+                         });
+    }
+
+    // Ends the running peer expansion (see expand_peers_while_starved()) and returns to desired_number_of_connections.
+    // When a peer we had, or one that dialed us meanwhile, delivered a block (@p other_peer_delivered), no peer is
+    // closed.  Otherwise, when @p dialed_peers_delivered peers taken up for it did, as many of the peers we had that
+    // delivered no block since we were starved of them are closed at most, the longest idle first, never below
+    // desired_number_of_connections.  Not closed are a peer we are waiting for sync blocks from (the request timeouts
+    // judge it), a peer syncing from us, a peer that advertised a block pushed during the expansion, and a peer the
+    // operator configured.  When none did, the peers taken up are closed.  A peer closed here did nothing wrong that we
+    // know of: it may connect again at once, and its record counts no failed attempt
+    void node_impl::end_peer_expansion(size_t dialed_peers_delivered, bool other_peer_delivered)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
-      idle_peer_sweep sweep;
-      sweep.now = now;
-      sweep.window = now - _peer_expansion_starved_since;
-      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
-      std::vector<peer_connection_ptr> peers;
-      std::vector<idle_peer_candidate> candidates;
-      for (const peer_connection_ptr& peer : _active_connections)
-      {
-        idle_peer_candidate candidate;
-        // a peer that never delivered a block is idle however recently it connected
-        candidate.last_useful_data_time = peer->delivered_block ? peer->last_useful_data_time : fc::time_point();
-        // settling closes peers we had, otherwise only peers taken up for the expansion are closed
-        candidate.exempt = is_taken_up_for_peer_expansion(*peer) == new_peer_delivered || !peer->sync_items_requested_from_peer.empty();
-        peers.push_back(peer);
-        candidates.push_back(candidate);
-      }
-      const std::vector<size_t> selected = select_idle_peers_to_disconnect(candidates, sweep);
       const uint32_t timeout = _node_configuration.peer_expansion_timeout;
-      if (new_peer_delivered)
-        wlog("a peer taken up while no peer delivered us blocks delivered one: closing ${count} of the peers we had that delivered "
-             "none for ${seconds}s, down to the ${desired} desired connections; they may not take a slot again for ${timeout}s",
-             ("count", selected.size())("seconds", sweep.window.to_seconds())
-             ("desired", _node_configuration.desired_number_of_connections)(timeout));
+      const bool replacing = dialed_peers_delivered != 0 && !other_peer_delivered;
+      std::vector<peer_connection_ptr> peers;
+      std::vector<size_t> selected;
+      if (other_peer_delivered)
+        ilog("a peer other than those dialed while no peer delivered us blocks delivered one: keeping every peer; the next "
+             "expansion is ${timeout}s away at the soonest", (timeout));
       else
-        ilog("none of the peers taken up in ${timeout}s while no peer delivered us blocks delivered one: closing ${count} of them, "
-             "keeping the peers we had; the next expansion is ${timeout}s away at the soonest",
-             (timeout)("count", selected.size()));
+      {
+        silent_peer_sweep sweep;
+        sweep.now = now;
+        sweep.window = now - _peer_expansion_starved_since;
+        sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections);
+        std::vector<silent_peer_candidate> candidates;
+        for (const peer_connection_ptr& peer : _active_connections)
+        {
+          silent_peer_candidate candidate;
+          // a peer that never delivered a block is idle however recently it connected
+          candidate.last_useful_data_time = peer->delivered_block ? peer->last_useful_data_time : fc::time_point();
+          if (replacing)
+            candidate.exempt = peer->connection_initiation_time >= _peer_expansion_started ||
+                               !peer->sync_items_requested_from_peer.empty() || is_syncing_from_us(*peer) ||
+                               is_operator_configured_peer(peer.get()) || advertised_block_pushed_in_peer_expansion(*peer);
+          else
+            candidate.exempt = !is_taken_up_for_peer_expansion(*peer) || !peer->sync_items_requested_from_peer.empty();
+          peers.push_back(peer);
+          candidates.push_back(candidate);
+        }
+        selected = select_silent_peers_to_disconnect(candidates, sweep);
+        if (replacing && selected.size() > dialed_peers_delivered)
+          selected.resize(dialed_peers_delivered);
+        if (replacing)
+          wlog("${delivered} of the peers dialed while no peer delivered us blocks delivered some: closing ${count} of the peers we "
+               "had that delivered none for ${seconds}s, one for each at most and down to the ${desired} desired connections at most",
+               ("delivered", dialed_peers_delivered)("count", selected.size())("seconds", sweep.window.to_seconds())
+               ("desired", _node_configuration.desired_number_of_connections));
+        else
+          ilog("none of the peers dialed in ${timeout}s while no peer delivered us blocks delivered one: closing ${count} of them, "
+               "keeping the peers we had; the next expansion is ${timeout}s away at the soonest",
+               (timeout)("count", selected.size()));
+      }
       _peer_expansion_target = 0;
       _peer_expansion_started = fc::time_point();
       _peer_expansion_ended = now;
@@ -5221,26 +6536,23 @@ namespace graphene { namespace net {
       {
         peer_connection* peer = peers[i].get();
         dlog("closing ${peer} at the end of a peer expansion: it delivered us no block", ("peer", peer->get_remote_endpoint()));
-        if (new_peer_delivered)
-        {
-          back_off_replaced_peer(peer, timeout);
-          fc::exception detailed_error(FC_LOG_MESSAGE(warn, "You gave me no blocks for ${seconds} seconds while I was behind and a new peer gave me some",
-                                                      ("seconds", sweep.window.to_seconds())));
-          disconnect_from_peer(peer, "You gave me nothing I could use while I was behind", true, detailed_error);
-        }
+        if (replacing)
+          disconnect_from_peer(peer, "You gave me nothing I could use while I was behind, and a peer I dialed did");
         else
           disconnect_from_peer(peer, "I took you up to find blocks, and you gave me none");
-        count_failed_connection_attempt(peer, last_connection_failed);
       }
     }
 
     // The peer answered item_not_available for @p item, which it advertised and we asked it for.  It is demoted (no
     // transactions are asked of it for GRAPHENE_NET_UNAVAILABLE_ITEM_DEMOTION_SEC, or a block only if no other peer has
-    // it for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC), which counts as a strike; a peer that is only busy says so
-    // instead (on_item_busy_message()); at GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES strikes it is disconnected (see
-    // unavailable_item_strikes: answers while it is demoted, the rest of one request say, are no new strike, and
-    // strikes decay).  Advertising items it doesn't have and answering just before the request timeout would otherwise
-    // let a peer hold our requests, and the fetch gate's headroom, for nothing, again and again
+    // it for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC); a peer that is only busy says so instead
+    // (on_item_busy_message()).  The answer is a strike only if another peer then delivers the item and it passes
+    // validation (record_item_shown_available()): an honest peer answers so for an item that left its cache since it
+    // advertised it, as would every other peer it reached.  For a transaction, only from a peer whose transaction cache
+    // keeps items for a fixed time (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME): one that expires its cache by block
+    // count can lose a transaction within seconds of advertising it, so its answer is not kept and only demotes it.
+    // The demotion alone keeps a peer that advertises items nobody has from holding our requests, and the fetch gate's
+    // headroom, for more than one window per demotion
     void node_impl::record_unavailable_advertised_item(peer_connection* peer, const item_id& item)
     {
       VERIFY_CORRECT_THREAD();
@@ -5250,38 +6562,61 @@ namespace graphene { namespace net {
       if (item.item_type == block_message_type)
         peer->deprioritize_block_fetching();
       else
+      {
         peer->transaction_fetching_inhibited_until = std::max(peer->transaction_fetching_inhibited_until, now + demotion);
-      record_withholding_strike(peer, item);
+        if (!peer->keeps_transactions_by_time)
+          return;
+      }
+      _unavailable_answers.record(item, peer->node_public_key, now);
     }
 
     // The peer completed its copy of @p item, a block we asked it for, after its request's deadline (see
-    // block_request_deadline()).  It is deprioritized for block fetching for GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC,
-    // so other advertisers are asked first next time, and takes no strike: a copy that is slow because our own link
+    // block_request_deadline()), and after another peer's copy.  It is deprioritized for block fetching for
+    // GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, so other advertisers are asked first next time, and takes no strike: a copy that is slow because our own link
     // is slow can't be told from one that is withheld, and a peer that is slow is asked later, not punished.  One that
     // never sends the block is dropped at its request's timeout (requested_items::timed_out())
     void node_impl::record_late_block_copy(peer_connection* peer, const item_id& item)
     {
       VERIFY_CORRECT_THREAD();
-      ++_statistics.withholding.late_block_copies;
+      ++_statistics.block_fetching.late_block_copies;
       peer->deprioritize_block_fetching();
       dlog("peer ${peer} sent block ${item} past its request's deadline: asking for blocks elsewhere first",
            ("peer", peer->get_remote_endpoint())("item", item.item_hash));
     }
 
-    // Counts a strike against @p peer for answering item_not_available for @p item, which it advertised (see
-    // unavailable_item_strikes): at GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES it is disconnected.  Every strike is
+    // Counts a strike against @p peer for answering item_not_available for @p item at @p answered, which it advertised
+    // and another peer then delivered (see unavailable_item_strikes; the strike dates from the answer, so answers
+    // within a demotion of the last strike are no new one, however late the deliveries come): at
+    // GRAPHENE_NET_MAX_UNAVAILABLE_ITEM_STRIKES it is disconnected, unless the withholding disconnect breaker
+    // (GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT) is tripped: then it stays demoted, and the first peer kept so
+    // is logged once per tripping.  Every strike is
     // logged at debug level and counted in the p2p statistics; a warning names one at most once per
     // GRAPHENE_NET_WITHHOLDING_WARNING_INTERVAL_SEC, with how many strikes and disconnects came since the last one
-    void node_impl::record_withholding_strike(peer_connection* peer, const item_id& item)
+    void node_impl::record_withholding_strike(peer_connection* peer, const item_id& item, fc::time_point answered)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
-      if (!peer->unavailable_item_strikes.record(now))
+      if (!peer->unavailable_item_strikes.record(answered))
         return;
       ++_statistics.withholding.strikes;
       ++_strikes_since_withholding_warning;
       const uint32_t strikes = peer->unavailable_item_strikes.count(now);
-      const bool disconnecting = peer->unavailable_item_strikes.exhausted(now);
+      bool disconnecting = peer->unavailable_item_strikes.exhausted(now);
+      if (disconnecting && _withholding_disconnect_breaker.tripped(now))
+      {
+        disconnecting = false;
+        if (!_withholding_disconnect_breaker_warned)
+        {
+          wlog("withholding disconnect circuit breaker tripped: keeping peer ${peer} at ${strikes} strikes, demoted, as "
+               "${count} peers were disconnected for strikes within ${window} s; further peers kept so until the window "
+               "drains are not logged",
+               ("peer", peer->get_remote_endpoint())(strikes)("count", GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_COUNT)
+               ("window", GRAPHENE_NET_WITHHOLDING_DISCONNECT_BREAKER_WINDOW_SEC));
+          _withholding_disconnect_breaker_warned = true;
+        }
+      }
+      else if (disconnecting)
+        _withholding_disconnect_breaker_warned = false;
       if (disconnecting)
       {
         ++_statistics.withholding.disconnects;
@@ -5318,41 +6653,53 @@ namespace graphene { namespace net {
     // block ids and no items (see exchanges_items()), is replaced.  Both directions count: a node in sync gets each
     // block from whichever peer is first, so a peer downstream of us, or of a producer we are near, only asks us for
     // what we advertise, and a peer syncing from us only asks for blocks and block ids.  Asking costs nothing, so a peer
-    // that only asks keeps its slot; this only clears peers that exchange nothing.  Only as many peers are replaced as
-    // the connect loop has candidates to dial in their place, and at least GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST or
-    // half the desired connections are kept
+    // that only asks keeps its slot; this only clears peers that exchange nothing.  Silence counts only since our head
+    // became current: while the chain is halted no peer has anything to relay.  A peer is only replaced when the
+    // connect loop will dial a candidate in its place: while we hold no more connections than desired, and only as
+    // many as there are candidates to dial.  At least GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST or half the desired
+    // connections are kept, and a peer the operator configured is never replaced
     std::vector<peer_connection_ptr> node_impl::find_silent_peers_to_replace()
     {
       VERIFY_CORRECT_THREAD();
       std::vector<peer_connection_ptr> silent_peers;
-      if (_node_configuration.silent_peer_disconnect_timeout == 0 || _active_connections.empty())
+      if (_node_configuration.silent_peer_disconnect_timeout == 0)
         return silent_peers;
       const fc::time_point now = fc::time_point::now();
-      idle_peer_sweep sweep;
+      refresh_cached_chain_state();
+      const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
+      if (head_block_time < now - fc::seconds(GRAPHENE_NET_HEAD_BEHIND_SEC))
+      {
+        _head_current_since = fc::time_point();
+        return silent_peers;
+      }
+      if (_head_current_since == fc::time_point())
+        _head_current_since = now;
+      // the connect loop dials only below the desired connections
+      if (_active_connections.empty() || get_number_of_connections_holding_slots() > get_desired_number_of_connections())
+        return silent_peers;
+
+      silent_peer_sweep sweep;
       sweep.now = now;
       sweep.window = fc::seconds(_node_configuration.silent_peer_disconnect_timeout);
-      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_IDLE_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections / 2);
+      sweep.kept_at_least = std::max<size_t>(GRAPHENE_NET_SILENT_PEERS_KEPT_AT_LEAST, _node_configuration.desired_number_of_connections / 2);
       std::vector<peer_connection_ptr> peers;
-      std::vector<idle_peer_candidate> candidates;
+      std::vector<silent_peer_candidate> candidates;
       for (const peer_connection_ptr& peer : _active_connections)
       {
-        idle_peer_candidate candidate;
-        candidate.last_useful_data_time = peer->last_item_exchange_time;
+        silent_peer_candidate candidate;
+        candidate.last_useful_data_time = std::max(peer->last_item_exchange_time, _head_current_since);
+        candidate.exempt = is_operator_configured_peer(peer.get());
         peers.push_back(peer);
         candidates.push_back(candidate);
       }
-      std::vector<size_t> selected = select_idle_peers_to_disconnect(candidates, sweep);
+      std::vector<size_t> selected = select_silent_peers_to_disconnect(candidates, sweep);
       if (selected.empty())
         return silent_peers;
 
-      refresh_cached_chain_state();
-      const fc::time_point head_block_time = _delegate->get_block_time(_delegate->get_head_block_id());
-      if (head_block_time < now - fc::seconds(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC))
-        return silent_peers;
       uint32_t unroutable_ipv4_candidates = 0;
       uint32_t unroutable_ipv6_candidates = 0;
       const size_t replacements = select_connection_candidates(get_connection_candidates(unroutable_ipv4_candidates, unroutable_ipv6_candidates),
-                                                               get_connection_addresses(false),
+                                                               get_held_connections(),
                                                                get_connection_selection_limits(static_cast<uint32_t>(selected.size()))).size();
       if (selected.size() > replacements)
         selected.resize(replacements);
@@ -5367,9 +6714,9 @@ namespace graphene { namespace net {
     void node_impl::disconnect_silent_peer(peer_connection* peer)
     {
       VERIFY_CORRECT_THREAD();
-      const int64_t silent_seconds = (fc::time_point::now() - peer->last_item_exchange_time).to_seconds();
+      const int64_t silent_seconds = (fc::time_point::now() - std::max(peer->last_item_exchange_time, _head_current_since)).to_seconds();
       wlog("disconnecting silent peer ${peer}: for ${seconds}s it relayed us no block or inventory and asked us for nothing while "
-           "our head #${head} is not behind; its slot goes to a candidate, and it may not take one for ${window}s",
+           "our head #${head} is not behind; its slot goes to a candidate the connect loop dials, and it may not take one for ${window}s",
            ("peer", peer->get_remote_endpoint())("seconds", silent_seconds)("head", _cached_head_block_num)
            ("window", _node_configuration.silent_peer_disconnect_timeout));
       back_off_replaced_peer(peer, _node_configuration.silent_peer_disconnect_timeout);
@@ -5379,16 +6726,16 @@ namespace graphene { namespace net {
       count_failed_connection_attempt(peer, last_connection_failed);
     }
 
-    // Keeps a peer we replaced from taking a slot again, dialed or dialing us, for @p seconds: back sooner, its time
-    // would start over and it could hold the slot again for a whole window
+    // Keeps a peer we replaced, or banned, from taking a slot again, dialed or dialing us, for @p seconds: a replaced
+    // one back sooner would start its time over and could hold the slot again for a whole window
     void node_impl::back_off_replaced_peer(peer_connection* peer, uint32_t seconds)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
       forget_expired_replaced_peer_backoffs(now);
       const fc::time_point backoff_end = now + fc::seconds(seconds);
-      if (peer->node_id != node_id_t())
-        _replaced_peer_backoff_by_node_id[peer->node_id] = backoff_end;
+      if (peer->node_public_key != node_id_t())
+        _replaced_peer_backoff_by_node_public_key[peer->node_public_key] = backoff_end;
       // an inbound peer only claims the endpoint it listens at: one at another host could name a third node's
       const fc::optional<fc::ip::endpoint> endpoint = peer->get_endpoint_for_db();
       const fc::optional<fc::ip::endpoint> remote_endpoint = peer->get_remote_endpoint();
@@ -5399,56 +6746,56 @@ namespace graphene { namespace net {
     // A node reachable at several addresses (a seed whose name resolves to an IPv4 and an IPv6 address, a node whose
     // addresses peers pass around) has one peer database entry per address.  Once we hold a connection to it, dialing
     // another of its addresses ends in an already_connected rejection, which is no failure and so is retried every
-    // peer_connection_retry_timeout, a key exchange on both sides each time.  So the node id that answers at each
+    // peer_connection_retry_timeout, a key exchange on both sides each time.  So the node key that answers at each
     // endpoint we dial is remembered, and the connect loop skips an endpoint whose node is connected; once that
     // connection is gone the endpoint is dialed as before.  Only endpoints we dialed are remembered: an inbound peer
     // only claims where it listens.  The map is bounded by forgetting endpoints no longer in the peer database
-    void node_impl::remember_node_id_of_dialed_endpoint(const fc::ip::endpoint& endpoint, const node_id_t& node_id)
+    void node_impl::remember_node_public_key_of_dialed_endpoint(const fc::ip::endpoint& endpoint, const node_id_t& node_public_key)
     {
       VERIFY_CORRECT_THREAD();
-      if (node_id == _node_id)
-        return; // connected_to_self remembers the endpoint as our own instead
-      if (_node_id_by_dialed_endpoint.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE && !_node_id_by_dialed_endpoint.count(endpoint))
+      if (node_public_key == _node_public_key)
+        return; // connected_to_self remembers the endpoint as our own instead, and a node sharing our key is refused
+      if (_node_public_key_by_dialed_endpoint.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE && !_node_public_key_by_dialed_endpoint.count(endpoint))
       {
-        for (auto iter = _node_id_by_dialed_endpoint.begin(); iter != _node_id_by_dialed_endpoint.end();)
-          iter = _potential_peer_db.lookup_entry_for_endpoint(iter->first) ? std::next(iter) : _node_id_by_dialed_endpoint.erase(iter);
-        if (_node_id_by_dialed_endpoint.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE)
-          _node_id_by_dialed_endpoint.erase(_node_id_by_dialed_endpoint.begin());
+        for (auto iter = _node_public_key_by_dialed_endpoint.begin(); iter != _node_public_key_by_dialed_endpoint.end();)
+          iter = _potential_peer_db.lookup_entry_for_endpoint(iter->first) ? std::next(iter) : _node_public_key_by_dialed_endpoint.erase(iter);
+        if (_node_public_key_by_dialed_endpoint.size() >= GRAPHENE_NET_MAX_PEERDB_SIZE)
+          _node_public_key_by_dialed_endpoint.erase(_node_public_key_by_dialed_endpoint.begin());
       }
-      _node_id_by_dialed_endpoint[endpoint] = node_id;
+      _node_public_key_by_dialed_endpoint[endpoint] = node_public_key;
     }
 
     // Whether the node that answered when we last dialed @p endpoint is connected, active or handshaking, over another connection
     bool node_impl::is_endpoint_of_connected_node(const fc::ip::endpoint& endpoint)
     {
       VERIFY_CORRECT_THREAD();
-      const auto known = _node_id_by_dialed_endpoint.find(endpoint);
-      if (known == _node_id_by_dialed_endpoint.end())
+      const auto known = _node_public_key_by_dialed_endpoint.find(endpoint);
+      if (known == _node_public_key_by_dialed_endpoint.end())
         return false;
-      if (!get_peer_by_node_id(known->second))
+      if (!get_peer_by_node_public_key(known->second))
         return false;
-      dlog("not dialing ${endpoint}: node ${id}, which answered there, is connected", ("endpoint", endpoint)("id", known->second));
+      dlog("not dialing ${endpoint}: node ${key}, which answered there, is connected", ("endpoint", endpoint)("key", known->second));
       return true;
     }
 
     void node_impl::forget_expired_replaced_peer_backoffs(fc::time_point now)
     {
       VERIFY_CORRECT_THREAD();
-      for (auto iter = _replaced_peer_backoff_by_node_id.begin(); iter != _replaced_peer_backoff_by_node_id.end();)
-        iter = iter->second <= now ? _replaced_peer_backoff_by_node_id.erase(iter) : std::next(iter);
+      for (auto iter = _replaced_peer_backoff_by_node_public_key.begin(); iter != _replaced_peer_backoff_by_node_public_key.end();)
+        iter = iter->second <= now ? _replaced_peer_backoff_by_node_public_key.erase(iter) : std::next(iter);
       for (auto iter = _replaced_peer_backoff_by_endpoint.begin(); iter != _replaced_peer_backoff_by_endpoint.end();)
         iter = iter->second <= now ? _replaced_peer_backoff_by_endpoint.erase(iter) : std::next(iter);
     }
 
-    // When the replaced-peer backoff of the peer with @p node_id, or the one we dial at @p endpoint, ends; none if neither has one
-    fc::optional<fc::time_point> node_impl::replaced_peer_backoff_end(const node_id_t& node_id, const fc::optional<fc::ip::endpoint>& endpoint)
+    // When the replaced-peer backoff of the peer with @p node_public_key, or the one we dial at @p endpoint, ends; none if neither has one
+    fc::optional<fc::time_point> node_impl::replaced_peer_backoff_end(const node_id_t& node_public_key, const fc::optional<fc::ip::endpoint>& endpoint)
     {
       VERIFY_CORRECT_THREAD();
       const fc::time_point now = fc::time_point::now();
       fc::optional<fc::time_point> end;
-      const auto by_node_id = _replaced_peer_backoff_by_node_id.find(node_id);
-      if (by_node_id != _replaced_peer_backoff_by_node_id.end() && by_node_id->second > now)
-        end = by_node_id->second;
+      const auto by_key = _replaced_peer_backoff_by_node_public_key.find(node_public_key);
+      if (by_key != _replaced_peer_backoff_by_node_public_key.end() && by_key->second > now)
+        end = by_key->second;
       if (endpoint)
       {
         const auto by_endpoint = _replaced_peer_backoff_by_endpoint.find(*endpoint);
@@ -5476,6 +6823,11 @@ namespace graphene { namespace net {
       updated_peer_record->last_failed_time = updated_peer_record->last_connection_attempt_time;
       if (updated_peer_record->number_of_failed_connection_attempts < counted_at_most)
         updated_peer_record->number_of_failed_connection_attempts++;
+      if (peer->direction == peer_connection_direction::outbound && !peer->dial_outcome_recorded)
+      {
+        record_failed_dial(*updated_peer_record);
+        peer->dial_outcome_recorded = true;
+      }
       _potential_peer_db.update_entry(*updated_peer_record);
     }
 
@@ -5519,35 +6871,65 @@ namespace graphene { namespace net {
       bool discontinue_fetching_blocks_from_peer = false;
       bool sync_block_could_not_link = false;
       bool sync_block_body_mismatch = false;
+      bool sync_block_producer_refused = false;
       const uint32_t block_number = full_block->get_block_num();
       const block_id_type& block_id = full_block->get_block_id();
+      // past the rate of blocks of the delivering peer kept unchecked, a block the client would check against its branch
+      // is not handed over, without a strike, as in process_block_during_normal_operation(); one on our head is
+      const peer_connection_ptr peer_that_delivered = item.delivering_peer.lock();
+      const bool sync_block_ignored = peer_that_delivered &&
+        is_past_unchecked_block_rate(peer_that_delivered.get(), fc::time_point::now()) &&
+        item_hash_t(full_block->get_block_header().previous) != _delegate->get_head_block_id();
+      if (sync_block_ignored)
+        dlog("ignoring sync block #${block_number} (id:${block_id}) from peer ${peer}: ${unchecked} of its blocks were kept unchecked within ${window}s",
+             (block_number)(block_id)("peer", peer_that_delivered->get_remote_endpoint())
+             ("unchecked", peer_that_delivered->unchecked_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
 
       fc::oexception handle_message_exception;
 
       try
       {
-        fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
-        const block_handling_result result = _delegate->handle_block(full_block, true);
+        if (!sync_block_ignored)
+        {
+          fc_dlog(fc::logger::get("sync"), "p2p pushing sync block #${block_number} ${block_id}", (block_number)(block_id));
+          const block_handling_result result = _delegate->handle_block(full_block, true);
+          const bool validated = result == block_handling_result::applied || result == block_handling_result::switched_forks;
+          if (result == block_handling_result::refused || result == block_handling_result::refused_producer)
+            record_refused_block(full_block);
+          else if (result == block_handling_result::kept_unchecked && peer_that_delivered)
+            ++peer_that_delivered->unchecked_blocks_in_window;
+          sync_block_producer_refused = result == block_handling_result::refused_producer;
 
-        if (block_number % 1000 == 0)
-          ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
+          if (block_number % 1000 == 0)
+            ilog("Successfully pushed sync block ${block_number} ${block_id}", (block_number)(block_id));
 
-        // a block only stored on a shorter fork was not validated, so it isn't recorded as accepted
-        // (later copies are still recognized as known through has_item())
-        if (result != block_handling_result::ignored)
-          _most_recent_blocks_accepted.push_back(block_id);
-        refresh_cached_chain_state();
-
-        client_accepted_block = true;
-        // as in process_block_during_normal_operation(): the delivering peer's copy matched its header, but a block
-        // only stored on a shorter fork was not validated, so it says nothing about the peer
-        if (const peer_connection_ptr delivering_peer = item.delivering_peer.lock())
-          if (result != block_handling_result::ignored)
+          // a block only stored on a shorter fork (or not at all) was not validated, so it isn't recorded as accepted
+          // (later copies are still recognized as known through has_item())
+          if (validated)
           {
-            delivering_peer->restore_block_fetching_priority();
-            record_block_delivered_by(delivering_peer.get());
-            record_requested_delivery(delivering_peer.get());
+            _most_recent_blocks_accepted.push_back(block_id);
+            _last_head_advance_by_peer_time = fc::time_point::now();
           }
+          refresh_cached_chain_state();
+
+          client_accepted_block = true;
+          // as in process_block_during_normal_operation(): the delivering peer's copy matched its header, but a block
+          // only stored on a shorter fork was not validated, so it says nothing about the peer
+          if (const peer_connection_ptr delivering_peer = item.delivering_peer.lock())
+            if (validated)
+            {
+              delivering_peer->restore_block_fetching_priority();
+              record_block_delivered_by(delivering_peer.get());
+              record_requested_delivery(delivering_peer.get());
+            }
+          if (validated)
+          {
+            const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
+            const node_id_t delivered_by = delivering_peer ? delivering_peer->node_public_key : node_id_t();
+            record_item_shown_available(item_id(block_message_type, block_id), delivered_by);
+            record_item_shown_available(item_id(block_message_type, full_block->get_legacy_block_message_hash()), delivered_by);
+          }
+        }
       }
       catch (const block_older_than_undo_history& e)
       {
@@ -5610,6 +6992,31 @@ namespace graphene { namespace net {
       std::set<peer_connection_ptr> peers_to_fetch_ids_from;
       std::set<peer_connection_ptr> peers_we_need_to_sync_to;
       std::map<peer_connection_ptr, std::pair<std::string, fc::oexception>> peers_to_disconnect; // map peer -> pair<reason_string, exception>
+      if (sync_block_producer_refused)
+      {
+        // the delivering peer listed the block as part of its chain; the others that offered it are left to the
+        // refusal of every block built on it
+        const peer_connection_ptr delivering_peer = item.delivering_peer.lock();
+        if (delivering_peer && _active_connections.find(delivering_peer) != _active_connections.end())
+        {
+          if (invalid_block_disconnect_breaker_tripped())
+          {
+            wlog("invalid-block disconnect circuit breaker tripped: keeping peer ${endpoint} despite sync block #${block_number}, refused for its producer",
+                 ("endpoint", delivering_peer->get_remote_endpoint())(block_number));
+            delivering_peer->block_rejected_while_breaker_tripped = true;
+            delivering_peer->deprioritize_block_fetching();
+          }
+          else
+          {
+            wlog("banning peer ${endpoint} for ${seconds}s: its sync block #${block_number} ${block_id} was refused for its producer",
+                 ("endpoint", delivering_peer->get_remote_endpoint())("seconds", GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC)(block_number)(block_id));
+            back_off_replaced_peer(delivering_peer.get(), GRAPHENE_NET_REFUSED_PRODUCER_PEER_BAN_SEC);
+            peers_to_disconnect[delivering_peer] = std::make_pair(std::string("You offered us a block whose producer does not fit its branch"),
+                                                                  fc::oexception(fc::exception(FC_LOG_MESSAGE(error, "You offered us block number ${block_number} with hash ${block_id}, whose producer does not fit its branch",
+                                                                                                              (block_number)(block_id)))));
+          }
+        }
+      }
       if (client_accepted_block)
       {
         --_total_number_of_unfetched_items;
@@ -5619,8 +7026,8 @@ namespace graphene { namespace net {
         for (const peer_connection_ptr& peer : _active_connections)
         {
           ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
-          bool disconnecting_this_peer = false;
-          if (is_fork_block)
+          bool disconnecting_this_peer = peers_to_disconnect.count(peer) != 0;
+          if (is_fork_block && !disconnecting_this_peer)
           {
             // we just pushed a hard fork block.  Find out if this peer is running a client
             // that will be unable to process future blocks
@@ -5684,10 +7091,11 @@ namespace graphene { namespace net {
 
         } //for active peers
       }
-      else if (sync_block_could_not_link)
+      else if (sync_block_could_not_link || sync_block_ignored)
       {
         // The block was stale (or on an orphaned branch) by the time we processed it -- see the
-        // catch above.  This is not peer misbehavior: clean up the in-flight bookkeeping exactly
+        // catch above -- or was ignored past its peer's rate of blocks kept unchecked.  This is not
+        // peer misbehavior: clean up the in-flight bookkeeping exactly
         // as if the block had been handled, and let the sync state machine ask the affected peers
         // for their next batch of item ids.  The fresh synopsis exchange naturally skips anything
         // we already have.
@@ -5764,6 +7172,7 @@ namespace graphene { namespace net {
               wlog("inhibiting fetching sync blocks from peer ${endpoint} because it is on a fork that's too old",
                    ("endpoint", peer->get_remote_endpoint()));
               peer->inhibit_fetching_sync_blocks = true;
+              peer->on_unreachable_fork = true;
             }
             else if (breaker_tripped)
             {
@@ -5891,7 +7300,8 @@ namespace graphene { namespace net {
             auto received_block_iter = _received_sync_items.find(peer->ids_of_items_to_get.front());
             if (received_block_iter != _received_sync_items.end())
             {
-              const block_id_type& received_block_id = received_block_iter->full_block->get_block_id();
+              // a copy: the block is erased from _received_sync_items below while the id is still used
+              const block_id_type received_block_id = received_block_iter->full_block->get_block_id();
               // remove from front of any other peer's item to get list
               for (const peer_connection_ptr& peer : _active_connections)
               {
@@ -6025,7 +7435,7 @@ namespace graphene { namespace net {
     }
 
     void node_impl::process_block_during_normal_operation(peer_connection *originating_peer, const std::shared_ptr<full_block_type>& full_block,
-                                                          bool late)
+                                                          bool late, std::optional<fc::microseconds> delivery_time)
     {
       // we'll probably want to refer to these a lot
       const uint32_t block_num = full_block->get_block_num();
@@ -6059,9 +7469,24 @@ namespace graphene { namespace net {
         // one fork-db/block-log lookup per delivered block is trivial next to a push
         const bool block_recently_accepted = std::find(_most_recent_blocks_accepted.begin(), _most_recent_blocks_accepted.end(), block_id) != _most_recent_blocks_accepted.end();
         bool block_has_been_accepted = block_recently_accepted || _delegate->has_item(item_id(block_message_type, block_id));
+        // whether the block we push extends our chain or makes us switch to its fork: one only stored doesn't tick the
+        // message caches' block clocks
+        bool block_applied = false;
         if (!block_has_been_accepted &&
             _message_ids_currently_being_processed.find(block_id) == _message_ids_currently_being_processed.end())
         {
+          // past its rate of refused live blocks, or of blocks kept unchecked, a block of the peer that the client would
+          // check against its branch is not handed over; one on our head is
+          if ((is_past_unchecked_block_rate(originating_peer, message_receive_time) ||
+               originating_peer->refused_live_blocks_in_window >= GRAPHENE_NET_MAX_REFUSED_LIVE_BLOCKS_PER_PEER) &&
+              item_hash_t(full_block->get_block_header().previous) != _delegate->get_head_block_id())
+          {
+            dlog("ignoring block ${block_num} (id:${block_id}) from peer ${peer}: ${refused} of its live blocks were refused and ${unchecked} of its blocks kept unchecked within ${window}s",
+                 (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())
+                 ("refused", originating_peer->refused_live_blocks_in_window)
+                 ("unchecked", originating_peer->unchecked_blocks_in_window)("window", GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC));
+            return;
+          }
           _message_ids_currently_being_processed.insert(legacy_block_message_hash);
           _message_ids_currently_being_processed.insert(block_id);
           BOOST_SCOPE_EXIT(this_, &legacy_block_message_hash, &block_id) {
@@ -6073,16 +7498,37 @@ namespace graphene { namespace net {
                   (block_num)(block_id)("peer", originating_peer->get_remote_endpoint())(legacy_block_message_hash));
           const block_handling_result result = _delegate->handle_block(full_block, false);
           message_validated_time = fc::time_point::now();
+          if (result == block_handling_result::refused || result == block_handling_result::refused_producer ||
+              result == block_handling_result::kept_unchecked)
+          {
+            // honest peers relay such blocks without checking them, so the peer is neither blamed nor credited, and
+            // the block is neither cached nor advertised
+            if (result != block_handling_result::kept_unchecked)
+            {
+              record_refused_block(full_block);
+              ++originating_peer->refused_live_blocks_in_window;
+            }
+            else
+              ++originating_peer->unchecked_blocks_in_window;
+            dlog("block ${block_num} (id:${block_id}) was not accepted to be relayed", (block_num)(block_id));
+            return;
+          }
+          block_applied = result != block_handling_result::ignored;
           // the peer's copy matched its header, so its earlier bad copy no longer makes it a source of last resort.  A
           // block only stored on a shorter fork was not validated, and is no block we could use: it neither lifts a
           // demotion nor makes the peer a source
           if (result != block_handling_result::ignored)
           {
+            _last_head_advance_by_peer_time = fc::time_point::now();
             record_block_delivered_by(originating_peer);
             record_requested_delivery(originating_peer);
-            if (late)
-              record_late_block_copy(originating_peer, item_id(block_message_type, block_id));
-            else
+            record_item_shown_available(item_id(block_message_type, block_id), originating_peer->node_public_key);
+            record_item_shown_available(item_id(block_message_type, legacy_block_message_hash), originating_peer->node_public_key);
+            // the first copy to arrive is no strike however late it is, but one past its deadline restores nothing:
+            // the peer was deprioritized when the block was asked of another advertiser for it, and stays so
+            if (delivery_time)
+              originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now(), neutral_block_delivery_time());
+            if (!late)
               originating_peer->restore_block_fetching_priority();
           }
           ilog("Successfully pushed block ${block_num} (id:${block_id})", (block_num)(block_id));
@@ -6110,10 +7556,15 @@ namespace graphene { namespace net {
                   ("block_num", block_num)("block_hash", block_id)
                   ("peer", originating_peer->get_remote_endpoint())("id", legacy_block_message_hash));
           dlog("Already received and accepted this block (presumably through sync mechanism), treating it as accepted");
-          // a copy we have already gives us nothing, so it clears no strikes
+          // a copy we have already gives us nothing, so it clears no strikes; it still says how fast the peer delivers
+          if (delivery_time)
+            originating_peer->block_delivery_time.record(*delivery_time, fc::time_point::now(), neutral_block_delivery_time());
           if (late)
             record_late_block_copy(originating_peer, item_id(block_message_type, block_id));
           if (!block_has_been_accepted) //if we haven't finished processing this block yet, don't talk to peers about it
+            return;
+          // a block kept unchecked is served to peers that ask for it, not advertised
+          if (!block_recently_accepted && _delegate->is_unchecked_block(block_id))
             return;
           // the peer answered our request within its deadline, only later than another peer: that is no withholding,
           // so a good source is not left out of block fetching for the demotion's length, again each time another is
@@ -6157,7 +7608,7 @@ namespace graphene { namespace net {
         else
         {
           message_propagation_data propagation_data{message_receive_time, message_validated_time, originating_peer->node_id};
-          broadcast(full_block, propagation_data);
+          broadcast(full_block, propagation_data, block_applied);
         }
 
         if (is_hard_fork_block(block_num))
@@ -6203,7 +7654,16 @@ namespace graphene { namespace net {
              ("num", block_num)("id", block_id)("peer", originating_peer->get_remote_endpoint()));
         refetch_block_from_other_peers(originating_peer, item_id(block_message_type, block_id));
         refetch_block_from_other_peers(originating_peer, item_id(block_message_type, legacy_block_message_hash));
-        if (block_body_mismatch_disconnect_breaker_tripped())
+        // a block not above our head is one a sender may hold on a side branch it hasn't validated, so its copy only
+        // demotes the sender as a block source: that neither counts toward the breaker nor marks the peer for the
+        // breaker's stall override
+        if (block_num <= _delegate->get_block_number(_delegate->get_head_block_id()))
+        {
+          wlog("keeping peer ${peer} despite rejected block ${num} (id:${id}): the block is not above our head",
+               ("peer", originating_peer->get_remote_endpoint())("num", block_num)("id", block_id));
+          originating_peer->deprioritize_block_fetching();
+        }
+        else if (block_body_mismatch_disconnect_breaker_tripped())
         {
           wlog("block-body-mismatch disconnect circuit breaker tripped: keeping peer ${peer} despite rejected block ${num} (id:${id})",
                ("peer", originating_peer->get_remote_endpoint())("num", block_num)("id", block_id));
@@ -6271,6 +7731,12 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       // keep the peer from being deleted until we're done processing this message
       peer_connection_ptr peer = originating_peer->shared_from_this();
+      // the connection may have started closing since the message arrived: what it owed was handed back then
+      if (is_closing(peer))
+      {
+        dlog("ignoring a block from ${endpoint}: its connection is closing", ("endpoint", originating_peer->get_remote_endpoint()));
+        return;
+      }
 
       // the message may be either a uncompressed or a compressed block message.  Either way
       // we just want to convert it to a full_block
@@ -6313,6 +7779,7 @@ namespace graphene { namespace net {
         try
         {
           originating_peer->last_sync_item_received_time = fc::time_point::now();
+          originating_peer->last_sync_progress_time = originating_peer->last_sync_item_received_time;
           _active_sync_requests.erase(full_block->get_block_id());
           process_block_during_sync(originating_peer, full_block);
           if (originating_peer->idle())
@@ -6365,11 +7832,20 @@ namespace graphene { namespace net {
         if (item_iter != originating_peer->items_requested_from_peer.end())
         {
           // judged by when the copy completed after the request left us (the request's time in our send queue is not
-          // the peer's), against the deadline that had another advertiser asked for it
+          // the peer's), against the deadline that had another advertiser asked for it; only if another peer
+          // advertised the block too, as a copy only one peer could give is no comparison
           const requested_items& requested = originating_peer->items_requested_from_peer;
-          const bool late = arrival_completed - requested.block_request_sent(requested_item) > requested.block_deadline(requested_item);
+          const std::optional<fc::time_point> sent = requested.block_request_sent(requested_item);
+          const item_id block_item(graphene::net::block_message_type, full_block->get_block_id());
+          const bool compared = std::any_of(_active_connections.begin(), _active_connections.end(), [&](const peer_connection_ptr& peer) {
+            return peer.get() != originating_peer && (peer_advertised_item(peer.get(), requested_item) || peer_advertised_item(peer.get(), block_item));
+          });
+          const std::optional<fc::microseconds> delivery_time = sent && compared ? std::optional<fc::microseconds>(arrival_completed - *sent)
+                                                                                 : std::nullopt;
+          const bool late = delivery_time && *delivery_time > requested.block_deadline(requested_item);
           originating_peer->items_requested_from_peer.erase(item_iter);
-          process_block_during_normal_operation(originating_peer, full_block, late);
+          on_item_request_ended(*originating_peer);
+          process_block_during_normal_operation(originating_peer, full_block, late, delivery_time);
           if (originating_peer->can_take_item_request())
             trigger_fetch_items_loop(peer_advertised_a_queued_block(originating_peer));
           return;
@@ -6419,10 +7895,9 @@ namespace graphene { namespace net {
         const transaction_size_estimate& window = originating_peer->received_transaction_size;
         const bool window_had_room = window.transactions_to_request(originating_peer->items_requested_from_peer.transactions()) > 0;
         originating_peer->items_requested_from_peer.erase(iter);
+        on_item_request_ended(*originating_peer);
         originating_peer->items_requested_from_peer.record_transaction_delivery(message_receive_time);
         originating_peer->transaction_busy_time.record_delivery(message_receive_time);
-        originating_peer->received_transaction_size.record(full_transaction->get_transaction_size());
-        _transaction_bytes_being_validated += full_transaction->get_transaction_size();
         // a busy peer's replies to us are draining
         const bool backlog_drained = std::exchange(originating_peer->transaction_replies_backlogged, false);
         if (originating_peer->idle() || backlog_drained)
@@ -6431,6 +7906,50 @@ namespace graphene { namespace net {
                  window.transactions_to_request(originating_peer->items_requested_from_peer.transactions()) > 0)
           trigger_fetch_items_loop(false);
 
+        // the size we expect of the peer's transactions moves only with those the chain accepts
+        // (apply_transaction_completion()); one larger than the chain accepts at all is not handed to it
+        if (full_transaction->get_transaction_size() > largest_transaction_size())
+        {
+          dlog("transaction ${trx} sent by peer ${peer} is larger than the chain accepts (${size} bytes)",
+               ("trx", full_transaction->get_transaction_id())("peer", originating_peer->get_remote_endpoint())
+               ("size", full_transaction->get_transaction_size()));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
+        // A fast-confirm of a shape the client refuses anyway (database::process_fast_confirm_transaction()) is refused
+        // here, before any key is recovered from it, and quietly: unpatched peers relay such messages.  Only the
+        // transaction is judged, the bytes the message hash covers (a longer encoding of its signature count counts):
+        // bytes past it were dropped at decoding, so they don't make an approval another peer could send unfetchable
+        const bool fast_confirm = hive::chain::holds_block_approval(full_transaction->get_transaction());
+        if (fast_confirm && !hive::chain::has_acceptable_fast_confirm_shape(*full_transaction))
+        {
+          dlog("refusing fast-confirm ${trx} of ${size} bytes from peer ${peer}: not one operation and one signature in at most ${max} bytes",
+               ("trx", full_transaction->get_transaction_id())("size", full_transaction->get_transaction_size())
+               ("peer", originating_peer->get_remote_endpoint())("max", hive::chain::max_fast_confirm_transaction_size));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
+        // Nor is one with more signatures than the authorities it requires can use (the client refuses it too,
+        // database::process_non_fast_confirm_transaction()).  Quietly: the authority check, not the count, decides
+        // the transaction in a block, and since redundant signatures are allowed extra ones say nothing of the peer
+        if (!hive::chain::has_acceptable_pending_signature_count(*full_transaction))
+        {
+          dlog("refusing transaction ${trx} from peer ${peer}: ${signatures} signatures, at most ${max} usable",
+               ("trx", full_transaction->get_transaction_id())("peer", originating_peer->get_remote_endpoint())
+               ("signatures", full_transaction->get_transaction().signatures.size())
+               ("max", hive::chain::max_pending_transaction_signatures(*full_transaction)));
+          // record it so we don't try to fetch this item again
+          _recently_failed_items.insert(peer_connection::timestamped_item_id(item_id(trx_message_type, message_hash), fc::time_point::now()));
+          return;
+        }
+        // a fast-confirm's one signature is checked only if the approval can change something, so it is not
+        // recovered ahead in the worker threads
+        if (!fast_confirm)
+          _thread_pool.enqueue_work(full_transaction, hive::chain::blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_p2p);
+        _transaction_bytes_being_validated += full_transaction->get_transaction_size();
+
         // Next: have the delegate validate the transaction; apply_transaction_completion() applies the outcome.
         // It counts as being processed until then, so no other peer is asked for it meanwhile
         _message_ids_currently_being_processed.insert(message_hash);
@@ -6438,28 +7957,34 @@ namespace graphene { namespace net {
         {
           // a transaction we asked for is submitted at once, whatever is in flight, so the peer's read loop never
           // waits for validation and its blocks are read as they come.  maximum_transactions_in_flight instead stops
-          // the fetch passes from requesting more (transaction_fetch_window()) until enough have been validated
+          // the fetch passes from requesting more (transaction_fetch_window()) until enough have been validated, and
+          // GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER from requesting more of this peer (unjudged_transaction_room())
           _transactions_in_flight.acquire(0);
           const fc::time_point submitted_time = message_receive_time;
           const uint32_t in_flight_cap = _node_configuration.maximum_transactions_in_flight;
           if (in_flight_cap != 0 && _transactions_in_flight.in_flight() >= in_flight_cap && !_in_flight_cap_reached_since)
             _in_flight_cap_reached_since = message_receive_time;
           _statistics.record_submission(_transactions_in_flight.in_flight());
+          ++originating_peer->transactions_being_validated;
           try
           {
             dlog("passing message containing transaction ${trx} to client", ("trx", full_transaction->get_transaction_id()));
-            transaction_completion completion{full_transaction, message_hash, message_receive_time, originating_peer->node_id, submitted_time};
-            _delegate->submit_transaction(full_transaction,
-              [completions = _transaction_completions, completion](const fc::exception_ptr& error) {
+            transaction_completion completion{full_transaction, message_hash, message_receive_time, originating_peer->node_id,
+                                              originating_peer->node_public_key, submitted_time};
+            _delegate->submit_transaction(full_transaction, originating_peer->node_public_key,
+              [completions = _transaction_completions, completion](const fc::exception_ptr& error, bool relay, bool ignored) {
                 transaction_completion validated = completion;
                 validated.validated_time = fc::time_point::now();
                 validated.error = error;
+                validated.relay = relay;
+                validated.ignored = ignored;
                 completions->push(std::move(validated));
               });
           }
           catch (...)
           {
             _transactions_in_flight.release(1);
+            --originating_peer->transactions_being_validated;
             throw;
           }
         }
@@ -6492,10 +8017,19 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       const std::deque<transaction_completion> completions = _transaction_completions->take_all();
+      bool peer_below_unjudged_bound = false;
       for (const transaction_completion& completion : completions)
       {
         _statistics.record_completion(completion.validated_time - completion.submitted_time);
         _transaction_bytes_being_validated -= completion.full_transaction->get_transaction_size();
+        // a peer that reconnected with the same key since counts only its new connection's submissions
+        if (const peer_connection_ptr originating_peer = get_peer_by_node_public_key(completion.originating_peer_key);
+            originating_peer && originating_peer->transactions_being_validated > 0)
+        {
+          if (unjudged_transaction_room(*originating_peer) == 0)
+            peer_below_unjudged_bound = true;
+          --originating_peer->transactions_being_validated;
+        }
         try
         {
           apply_transaction_completion(completion);
@@ -6523,6 +8057,8 @@ namespace graphene { namespace net {
         _in_flight_cap_reached_since.reset();
         trigger_fetch_items_loop(false);
       }
+      else if (!completions.empty() && (std::exchange(_fetch_bound_by_in_flight_cap, false) || peer_below_unjudged_bound))
+        trigger_fetch_items_loop(false);
     }
 
     void node_impl::apply_transaction_completion(const transaction_completion& completion)
@@ -6539,19 +8075,48 @@ namespace graphene { namespace net {
         _recently_failed_items.insert(peer_connection::timestamped_item_id(received_item_id, fc::time_point::now()));
         return;
       }
+      // quietly, as unpatched peers relay such approvals; and it is no delivery: it neither clears the sender's
+      // strikes (record_requested_delivery()) nor shows other peers withheld it (record_item_shown_available())
+      if (completion.ignored)
+      {
+        dlog("client ignored transaction ${trx} sent by peer ${peer}",
+             ("trx", completion.full_transaction->get_transaction_id())("peer", completion.originating_peer));
+        // record it so we don't try to fetch this item again
+        _recently_failed_items.insert(peer_connection::timestamped_item_id(received_item_id, fc::time_point::now()));
+        return;
+      }
 
-      _validated_transaction_size.record(completion.full_transaction->get_transaction_size());
+      const size_t largest = largest_transaction_size();
+      _validated_transaction_size.record(completion.full_transaction->get_transaction_size(), largest);
       _transaction_inventory.mark_received(completion.message_hash);
-      if (const peer_connection_ptr originating_peer = get_peer_by_node_id(completion.originating_peer))
+      if (const peer_connection_ptr originating_peer = get_peer_by_node_public_key(completion.originating_peer_key))
+      {
+        originating_peer->received_transaction_size.record(completion.full_transaction->get_transaction_size(), largest);
+        ++originating_peer->transactions_accepted;
         record_requested_delivery(originating_peer.get());
+      }
+      record_item_shown_available(received_item_id, completion.originating_peer_key);
       for (const peer_connection_ptr& active_peer : _active_connections)
       {
         ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
         process_deferred_transaction_advertisements(active_peer.get());
       }
 
-      // finally, as the delegate validated the transaction, broadcast it to our other peers
       message_propagation_data propagation_data{completion.received_time, completion.validated_time, completion.originating_peer};
+      if (!completion.relay)
+      {
+        // the client keeps it but it is not to spread any further: cached, so no other advertiser is asked for it
+        // again, but not added to the inventory we advertise, and dropped before the transactions we advertised when
+        // the cache is at its byte bound, so a flood held here doesn't keep peers from fetching those.  Its record is
+        // held, so that when the client releases it, however much later, it still says who advertised it to us; until
+        // then, or until the client reports it dropped (advertise_released_transactions())
+        _transaction_message_cache.cache_unadvertised_message(completion.full_transaction, propagation_data);
+        _transaction_inventory.hold(completion.message_hash, completion.full_transaction->get_runtime_expiration(), fc::time_point::now());
+        _statistics.record_not_relayed();
+        return;
+      }
+
+      // finally, as the delegate validated the transaction, broadcast it to our other peers
       broadcast(completion.full_transaction, propagation_data);
     }
 
@@ -6580,9 +8145,9 @@ namespace graphene { namespace net {
     {
       for (const peer_connection_ptr& peer : _active_connections)
       {
-        if (firewall_check_state->expected_node_id != peer->node_id && // it's not the node who is asking us to test
+        if (firewall_check_state->requesting_peer != peer->node_public_key && // it's not the node who is asking us to test
             !peer->firewall_check_state && // the peer isn't already performing a check for another node
-            firewall_check_state->nodes_already_tested.find(peer->node_id) == firewall_check_state->nodes_already_tested.end() &&
+            firewall_check_state->nodes_already_tested.find(peer->node_public_key) == firewall_check_state->nodes_already_tested.end() &&
             peer->core_protocol_version >= GRAPHENE_NET_PROTOCOL_FIREWALL_CHECK_VERSION &&
             // a legacy peer can't be asked to check an IPv6 endpoint (not encodable in the legacy message)
             (peer->peer_supports_ipv6 || firewall_check_state->endpoint_to_test.get_address().is_ipv4()))
@@ -6590,7 +8155,7 @@ namespace graphene { namespace net {
           wlog("forwarding firewall check for node ${to_check} to peer ${checker}",
                ("to_check", firewall_check_state->endpoint_to_test)
                ("checker", peer->get_remote_endpoint()));
-          firewall_check_state->nodes_already_tested.insert(peer->node_id);
+          firewall_check_state->nodes_already_tested.insert(peer->node_public_key);
           peer->firewall_check_state = firewall_check_state;
           if (peer->peer_supports_ipv6)
           {
@@ -6612,37 +8177,53 @@ namespace graphene { namespace net {
       wlog("Unable to forward firewall check for node ${to_check} to any other peers, returning 'unable'",
            ("to_check", firewall_check_state->endpoint_to_test));
 
-      peer_connection_ptr originating_peer = get_peer_by_node_id(firewall_check_state->expected_node_id);
+      peer_connection_ptr originating_peer = get_peer_by_node_public_key(firewall_check_state->requesting_peer);
       if (originating_peer)
-      {
-        if (originating_peer->peer_supports_ipv6)
-        {
-          check_firewall_reply_message reply;
-          reply.node_id = firewall_check_state->expected_node_id;
-          reply.endpoint_checked = firewall_check_state->endpoint_to_test;
-          reply.result = firewall_check_result::unable_to_check;
-          originating_peer->send_message(reply);
-        }
-        else if (firewall_check_state->endpoint_to_test.get_address().is_ipv4())
-        {
-          legacy_check_firewall_reply_message reply;
-          reply.node_id = firewall_check_state->expected_node_id;
-          reply.endpoint_checked = fc::ip::legacy_endpoint(firewall_check_state->endpoint_to_test);
-          reply.result = firewall_check_result::unable_to_check;
-          originating_peer->send_message(reply);
-        }
-        else
-          wlog("Not sending 'unable' firewall check reply to legacy peer ${peer}: endpoint ${endpoint} is not encodable in the legacy message",
-               ("peer", originating_peer->get_remote_endpoint())
-               ("endpoint", firewall_check_state->endpoint_to_test));
-      }
+        send_firewall_check_reply(originating_peer.get(), firewall_check_state->expected_node_id, firewall_check_state->endpoint_to_test,
+                                  firewall_check_result::unable_to_check);
       delete firewall_check_state;
+    }
+
+    // in the form @p peer understands; a legacy peer gets no answer about an IPv6 endpoint
+    void node_impl::send_firewall_check_reply(peer_connection* peer, const node_id_t& node_id, const fc::ip::endpoint& endpoint_checked,
+                                              firewall_check_result result)
+    {
+      if (peer->peer_supports_ipv6)
+      {
+        check_firewall_reply_message reply;
+        reply.node_id = node_id;
+        reply.endpoint_checked = endpoint_checked;
+        reply.result = result;
+        peer->send_message(reply);
+      }
+      else if (endpoint_checked.get_address().is_ipv4())
+      {
+        legacy_check_firewall_reply_message reply;
+        reply.node_id = node_id;
+        reply.endpoint_checked = fc::ip::legacy_endpoint(endpoint_checked);
+        reply.result = result;
+        peer->send_message(reply);
+      }
+      else
+        wlog("Not sending firewall check reply to legacy peer ${peer}: endpoint ${endpoint} is not encodable in the legacy message",
+             ("peer", peer->get_remote_endpoint())
+             ("endpoint", endpoint_checked));
     }
 
     void node_impl::on_check_firewall_message(peer_connection* originating_peer,
                                               const check_firewall_message& check_firewall_message_received)
     {
       VERIFY_CORRECT_THREAD();
+
+      // a check is coordinated or done for a peer whose hello we accepted, and so whose node id we know
+      if (originating_peer->their_state != peer_connection::their_connection_state::connection_accepted ||
+          originating_peer->node_id == node_id_t())
+      {
+        dlog("ignoring a firewall check request from ${peer}: we accepted no hello naming its node id",
+             ("peer", originating_peer->get_remote_endpoint()));
+        return;
+      }
+      const fc::ip::address requester_address = originating_peer->get_socket().remote_endpoint().get_address();
 
       if (check_firewall_message_received.node_id == node_id_t() &&
           check_firewall_message_received.endpoint_to_check == fc::ip::endpoint())
@@ -6652,15 +8233,23 @@ namespace graphene { namespace net {
         // instead, we're going to coordinate requests by asking some of our peers
         // to try to connect to the originating peer, and relay the results back
         wlog("Peer ${peer} wants us to check whether it is firewalled", ("peer", originating_peer->get_remote_endpoint()));
-        firewall_check_state_data* firewall_check_state = new firewall_check_state_data;
         // if they are using the same inbound and outbound port, try connecting to their outbound endpoint.
         // if they are using a different inbound port, use their outbound address but the inbound port they reported
         fc::ip::endpoint endpoint_to_check = originating_peer->get_socket().remote_endpoint();
         if (originating_peer->inbound_port != originating_peer->outbound_port)
           endpoint_to_check = fc::ip::endpoint(endpoint_to_check.get_address(), originating_peer->inbound_port);
+        if (!accepts_exchanged_address(endpoint_to_check, requester_address))
+        {
+          dlog("not having ${endpoint} checked for ${peer}: it is no endpoint we take from it",
+               ("endpoint", endpoint_to_check)("peer", originating_peer->get_remote_endpoint()));
+          send_firewall_check_reply(originating_peer, originating_peer->node_id, endpoint_to_check, firewall_check_result::unable_to_check);
+          return;
+        }
+        firewall_check_state_data* firewall_check_state = new firewall_check_state_data;
+        firewall_check_state->kind = firewall_check_state_data::kind_t::forwarded;
         firewall_check_state->endpoint_to_test = endpoint_to_check;
         firewall_check_state->expected_node_id = originating_peer->node_id;
-        firewall_check_state->requesting_peer = originating_peer->node_id;
+        firewall_check_state->requesting_peer = originating_peer->node_public_key;
 
         forward_firewall_check_to_next_available_peer(firewall_check_state);
       }
@@ -6669,14 +8258,35 @@ namespace graphene { namespace net {
         // we're being asked to check another node
         // we can't perform the test if we're currently connected to that node, or if
         // we have no route to the endpoint (attempting it anyway would report
-        // unable_to_connect, falsely branding them firewalled)
-        if (is_already_connected_to_id(check_firewall_message_received.node_id) ||
-            is_connection_to_endpoint_in_progress(check_firewall_message_received.endpoint_to_check) ||
-            !can_route_to(check_firewall_message_received.endpoint_to_check.get_address()))
+        // unable_to_connect, falsely branding them firewalled).  Test dials are bounded: one at a time for each peer
+        // asking, GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS at a time in all
+        const fc::ip::endpoint& endpoint_to_check = check_firewall_message_received.endpoint_to_check;
+        const auto dial_for_requester = [&](const peer_connection_ptr& dial) {
+          return dial->firewall_check_state->requesting_peer == originating_peer->node_public_key;
+        };
+        const auto dial_to_endpoint = [&](const peer_connection_ptr& dial) {
+          return dial->get_remote_endpoint() && *dial->get_remote_endpoint() == endpoint_to_check;
+        };
+        const char* refusal = nullptr;
+        if (!accepts_exchanged_address(endpoint_to_check, requester_address))
+          refusal = "it is no endpoint we take from the peer";
+        else if (std::any_of(_firewall_check_dials.begin(), _firewall_check_dials.end(), dial_for_requester))
+          refusal = "a check for the peer is in progress";
+        else if (_firewall_check_dials.size() >= GRAPHENE_NET_MAX_FIREWALL_CHECK_DIALS)
+          refusal = "the most checks we do at a time are in progress";
+        else if (is_already_connected_to_id(check_firewall_message_received.node_id) ||
+                 is_connection_to_endpoint_in_progress(endpoint_to_check) ||
+                 std::any_of(_firewall_check_dials.begin(), _firewall_check_dials.end(), dial_to_endpoint))
+          refusal = "we are connected or connecting to it";
+        else if (!can_route_to(endpoint_to_check.get_address()))
+          refusal = "we have no route to it";
+        if (refusal)
         {
+          dlog("not checking ${endpoint} for ${peer}: ${refusal}", ("endpoint", endpoint_to_check)
+               ("peer", originating_peer->get_remote_endpoint())(refusal));
           check_firewall_reply_message reply;
           reply.node_id = check_firewall_message_received.node_id;
-          reply.endpoint_checked = check_firewall_message_received.endpoint_to_check;
+          reply.endpoint_checked = endpoint_to_check;
           reply.result = firewall_check_result::unable_to_check;
           originating_peer->send_message(reply);
         }
@@ -6686,10 +8296,11 @@ namespace graphene { namespace net {
           // to test.
           peer_connection_ptr peer_for_testing(create_peer_connection());
           peer_for_testing->firewall_check_state = new firewall_check_state_data;
-          peer_for_testing->firewall_check_state->endpoint_to_test = check_firewall_message_received.endpoint_to_check;
+          peer_for_testing->firewall_check_state->kind = firewall_check_state_data::kind_t::test_dial;
+          peer_for_testing->firewall_check_state->endpoint_to_test = endpoint_to_check;
           peer_for_testing->firewall_check_state->expected_node_id = check_firewall_message_received.node_id;
-          peer_for_testing->firewall_check_state->requesting_peer = originating_peer->node_id;
-          peer_for_testing->set_remote_endpoint(check_firewall_message_received.endpoint_to_check);
+          peer_for_testing->firewall_check_state->requesting_peer = originating_peer->node_public_key;
+          peer_for_testing->set_remote_endpoint(endpoint_to_check);
           initiate_connect_to(peer_for_testing);
         }
       }
@@ -6701,7 +8312,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
 
       if (originating_peer->firewall_check_state &&
-          originating_peer->firewall_check_state->requesting_peer != node_id_t())
+          originating_peer->firewall_check_state->kind == firewall_check_state_data::kind_t::forwarded)
       {
         // then this is a peer that is helping us check the firewalled state of one of our other peers
         // and they're reporting back
@@ -6715,7 +8326,7 @@ namespace graphene { namespace net {
         if (check_firewall_reply_message_received.result == firewall_check_result::unable_to_connect ||
             check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
         {
-          peer_connection_ptr original_peer = get_peer_by_node_id(originating_peer->firewall_check_state->requesting_peer);
+          peer_connection_ptr original_peer = get_peer_by_node_public_key(originating_peer->firewall_check_state->requesting_peer);
           if (original_peer)
           {
             if (check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
@@ -6731,6 +8342,7 @@ namespace graphene { namespace net {
                 {
                   potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint_for_db);
                   updated_peer_record.last_seen_time = fc::time_point::now();
+                  updated_peer_record.source = get_peer_database_source(originating_peer);
                   _potential_peer_db.update_entry(updated_peer_record);
                 }
               }
@@ -6763,31 +8375,87 @@ namespace graphene { namespace net {
           forward_firewall_check_to_next_available_peer(firewall_check_state);
         }
       }
-      else if (originating_peer->firewall_check_state)
+      else if (originating_peer->firewall_check_state &&
+               originating_peer->firewall_check_state->kind == firewall_check_state_data::kind_t::own_check)
       {
         // this is a reply to a firewall check we initiated.
         wlog("Firewall check we initiated has returned with result: ${result}, endpoint = ${endpoint}",
              ("result", check_firewall_reply_message_received.result)
              ("endpoint", check_firewall_reply_message_received.endpoint_checked));
+        delete std::exchange(originating_peer->firewall_check_state, nullptr);
         if (check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
-        {
-          _is_firewalled = firewalled_state::not_firewalled;
-          _publicly_visible_listening_endpoint = check_firewall_reply_message_received.endpoint_checked;
-          // not remembered as one of our own addresses (it is the replying peer's word, see on_connection_rejected_message)
-        }
+          on_own_firewall_check_succeeded(originating_peer, check_firewall_reply_message_received.endpoint_checked);
         else if (check_firewall_reply_message_received.result == firewall_check_result::unable_to_connect)
         {
           _is_firewalled = firewalled_state::firewalled;
           _publicly_visible_listening_endpoint = fc::optional<fc::ip::endpoint>();
         }
-        delete originating_peer->firewall_check_state;
-        originating_peer->firewall_check_state = nullptr;
       }
       else
       {
         wlog("Received a firewall check reply to a request I never sent");
       }
 
+    }
+
+    // The endpoint the answer names is only the word of the peer that answered.  It is announced as ours (in our hello)
+    // only when it is at our listening port and at an address we can announce, which is a local address of one of our
+    // connections or one GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED peers named.  Our state is settled also by an
+    // answer naming a local address of a connection we can't announce (loopback); we keep announcing that address
+    // then.  Any other answer leaves it unknown, as no answer would, and the next connection that accepts our hello is
+    // asked again
+    void node_impl::on_own_firewall_check_succeeded(peer_connection* reporter, const fc::ip::endpoint& endpoint_checked)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::ip::address& address = endpoint_checked.get_address();
+      const bool at_our_port = _actual_listening_endpoint.port() != 0 && endpoint_checked.port() == _actual_listening_endpoint.port();
+      const fc::ip::address unspecified = address.is_ipv4() ? fc::ip::address(uint32_t(0)) : fc::ip::address(fc::ip::ipv6_address());
+      const bool announceable = !address.is_loopback_address() && address != unspecified && !address.is_ipv4_mapped_ipv6() &&
+                                !address.is_multicast_address();
+      const bool local = is_local_address_of_a_connection(address);
+      size_t reports = 0;
+      if (at_our_port && announceable && !local)
+      {
+        _own_endpoint_reports.erase(std::remove_if(_own_endpoint_reports.begin(), _own_endpoint_reports.end(),
+                                                   [reporter](const std::pair<node_id_t, fc::ip::endpoint>& report) {
+                                                     return report.first == reporter->node_public_key;
+                                                   }),
+                                    _own_endpoint_reports.end());
+        _own_endpoint_reports.emplace_back(reporter->node_public_key, endpoint_checked);
+        if (_own_endpoint_reports.size() > GRAPHENE_NET_MAX_OWN_ENDPOINT_REPORTS)
+          _own_endpoint_reports.pop_front();
+        reports = std::count_if(_own_endpoint_reports.begin(), _own_endpoint_reports.end(),
+                                [&endpoint_checked](const std::pair<node_id_t, fc::ip::endpoint>& report) {
+                                  return report.second == endpoint_checked;
+                                });
+      }
+      if (!at_our_port || !(local || (announceable && reports >= GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED)))
+      {
+        dlog("not taking ${endpoint} from ${peer} as ours: our listening port is ${port}, ${reports} of the ${required} "
+             "peers needed named it", ("endpoint", endpoint_checked)("peer", reporter->get_remote_endpoint())
+             ("port", _actual_listening_endpoint.port())(reports)("required", GRAPHENE_NET_OWN_ENDPOINT_REPORTS_REQUIRED));
+        _last_firewall_check_message_sent = fc::time_point();
+        return;
+      }
+      _is_firewalled = firewalled_state::not_firewalled;
+      if (announceable)
+        _publicly_visible_listening_endpoint = endpoint_checked;
+      // not remembered as one of our own addresses (it is the replying peer's word, see on_connection_rejected_message)
+    }
+
+    bool node_impl::is_local_address_of_a_connection(const fc::ip::address& address) const
+    {
+      for (const std::unordered_set<peer_connection_ptr>* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          const fc::optional<fc::ip::endpoint> local_endpoint = peer->get_local_endpoint();
+          if (!local_endpoint)
+            continue;
+          const fc::ip::address& local_address = local_endpoint->get_address();
+          if ((local_address.is_ipv4_mapped_ipv6() ? local_address.to_ipv4_address() : local_address) == address)
+            return true;
+        }
+      return false;
     }
 
     void node_impl::on_get_current_connections_request_message(peer_connection* originating_peer,
@@ -6853,12 +8521,6 @@ namespace graphene { namespace net {
       originating_peer->send_message(reply);
     }
 
-    void node_impl::on_get_current_connections_reply_message(peer_connection* originating_peer,
-                                                             const get_current_connections_reply_message& get_current_connections_reply_message_received)
-    {
-      VERIFY_CORRECT_THREAD();
-    }
-
 
     // currently, there are no defined messages that would invoke this code, so this must be a message from a future version.
     // we shouldn't request items that we don't expect to be able to handle, so it must be unsolicited.
@@ -6870,16 +8532,21 @@ namespace graphene { namespace net {
            ("type", message_to_process.msg_type)("endpoint", originating_peer->get_remote_endpoint()));
     }
 
-    void node_impl::start_synchronizing_with_peer( const peer_connection_ptr& peer )
+    // @p keep_sync_fetching_inhibited for a restart on the peer's advertisements alone (far_ahead_resync_due()): the
+    // ids they carry cost the peer nothing, so they don't lift an inhibit_fetching_sync_blocks it earned
+    void node_impl::start_synchronizing_with_peer( const peer_connection_ptr& peer, bool keep_sync_fetching_inhibited )
     {
       VERIFY_CORRECT_THREAD();
       peer->ids_of_items_to_get.clear();
       peer->number_of_unfetched_item_ids = 0;
       peer->we_need_sync_items_from_peer = true;
+      peer->last_sync_progress_time = fc::time_point::now();
       peer->last_block_delegate_has_seen = item_hash_t();
       // the genesis time, not the epoch: the plausible number of sync blocks is measured from it
       peer->last_block_time_delegate_has_seen = _delegate->get_block_time(item_hash_t());
-      peer->inhibit_fetching_sync_blocks = false;
+      // a fork we can't switch to stays one for the connection
+      if (!keep_sync_fetching_inhibited)
+        peer->inhibit_fetching_sync_blocks = peer->on_unreachable_fork;
       fetch_next_batch_of_item_ids_from_peer( peer.get() );
     }
 
@@ -6910,6 +8577,9 @@ namespace graphene { namespace net {
 
       // transactions still being validated are discarded when their validation ends
       _transaction_completions->close();
+      _released_transactions->close();
+      // blocks and transactions handed over without waiting from now on are dropped
+      _handed_over_items->close();
       _transactions_in_flight.close();
 
       try
@@ -6925,6 +8595,8 @@ namespace graphene { namespace net {
         wlog( "Exception thrown while saving active peers to peer database, ignoring exception" );
       }
 
+      // the guard walks the connection sets, which are torn down from here on (and destroyed before the database)
+      _potential_peer_db.set_eviction_guard(nullptr);
       try
       {
         _potential_peer_db.close();
@@ -7108,6 +8780,7 @@ namespace graphene { namespace net {
       boost::push_back(all_peers, _active_connections);
       boost::push_back(all_peers, _handshaking_connections);
       boost::push_back(all_peers, _closing_connections);
+      boost::push_back(all_peers, _firewall_check_dials);
 
       do
       {
@@ -7117,6 +8790,7 @@ namespace graphene { namespace net {
          _active_connections.clear();
          _handshaking_connections.clear();
          _closing_connections.clear();
+         _firewall_check_dials.clear();
 
          for (const peer_connection_ptr& peer : all_peers)
          {
@@ -7138,6 +8812,7 @@ namespace graphene { namespace net {
          boost::push_back(all_peers, _active_connections);
          boost::push_back(all_peers, _handshaking_connections);
          boost::push_back(all_peers, _closing_connections);
+         boost::push_back(all_peers, _firewall_check_dials);
       }
       while(all_peers.empty() == false);
 
@@ -7273,8 +8948,11 @@ namespace graphene { namespace net {
       return new_peer;
     }
 
+    static_assert(GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS > 10, "fc::usleep() of 10 ms or less only yields");
+
     void node_impl::accept_loop()
     {
+      accept_failure_log failures;
       while ( !_accept_loop_complete.canceled() )
       {
         peer_connection_ptr new_peer(create_peer_connection());
@@ -7282,17 +8960,44 @@ namespace graphene { namespace net {
         try
         {
           _tcp_server.accept( new_peer->get_socket() );
+        }
+        catch (const fc::canceled_exception&)
+        {
+          throw;
+        }
+        catch (const fc::exception& e)
+        {
+          if (node_is_shutting_down())
+            return;
+          // a failure that persists (out of file descriptors) would otherwise have the loop retry at once, forever
+          if (const uint32_t count = record_accept_failure(failures, fc::time_point::now(), fc::seconds(GRAPHENE_NET_ACCEPT_FAILURE_LOG_INTERVAL_SEC)))
+            wlog("accepting an inbound connection failed ${count} time(s) since the last warning, retrying in ${pause} ms each time: ${e}",
+                 ("count", count)("pause", GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS)("e", e.to_string()));
+          fc::usleep( fc::milliseconds(GRAPHENE_NET_ACCEPT_FAILURE_PAUSE_MS) );
+          continue;
+        }
+
+        try
+        {
           if (node_is_shutting_down())
             return;
           const fc::ip::endpoint remote_endpoint = new_peer->get_socket().remote_endpoint();
-          if (const char* refusal = get_inbound_connection_refusal(remote_endpoint.get_address()))
+          peer_connection_ptr to_close;
+          if (const char* refusal = get_inbound_connection_refusal(remote_endpoint.get_address(), to_close))
           {
             dlog("closing inbound connection from ${remote_endpoint} at accept: ${refusal}", (remote_endpoint)(refusal));
-            warn_of_refused_inbound_connections();
+            ++_refused_inbound_connections_since_warning;
+            warn_of_inbound_connections_closed_at_accept();
             new_peer->get_socket().close();
           }
           else
           {
+            if (to_close)
+            {
+              close_handshaking_connection_for_new_one(to_close);
+              ++_replaced_handshaking_connections_since_warning;
+              warn_of_inbound_connections_closed_at_accept();
+            }
             new_peer->get_socket().set_receive_buffer_size(MAX_MESSAGE_SIZE);
             new_peer->get_socket().set_send_buffer_size(MAX_MESSAGE_SIZE);
             idump((new_peer->get_socket().get_no_delay()));
@@ -7314,9 +9019,6 @@ namespace graphene { namespace net {
               accept_connection_task(new_peer);
             }, "accept_connection_task" );
           }
-
-          // limit the rate at which we accept connections to mitigate DOS attacks
-          fc::usleep( fc::milliseconds(10) );
         } FC_CAPTURE_AND_LOG( () )
       }
     } // accept_loop()
@@ -7455,12 +9157,17 @@ namespace graphene { namespace net {
         // we connected to the peer.  guess they're not firewalled....
         new_peer->is_firewalled = firewalled_state::not_firewalled;
 
-        // connection succeeded, we've started handshaking.  record that in our database
-        potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
-        updated_peer_record.last_connection_disposition = last_connection_handshaking_failed;
-        updated_peer_record.number_of_successful_connection_attempts++;
-        updated_peer_record.last_seen_time = fc::time_point::now();
-        _potential_peer_db.update_entry(updated_peer_record);
+        // connection succeeded, we've started handshaking.  record that in our database, unless this is a firewall
+        // check: as when one fails (below), the node tested is no peer we tried to take, and recorded (never dialed
+        // before, so due at once) it would be dialed next
+        if (!new_peer->performing_firewall_check())
+        {
+          potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
+          updated_peer_record.last_connection_disposition = last_connection_handshaking_failed;
+          updated_peer_record.number_of_successful_connection_attempts++;
+          updated_peer_record.last_seen_time = fc::time_point::now();
+          _potential_peer_db.update_entry(updated_peer_record);
+        }
       }
       catch (const fc::exception& except)
       {
@@ -7471,17 +9178,26 @@ namespace graphene { namespace net {
           local_endpoint && is_local_endpoint_in_use_error(*connect_failed_exception))
       {
         // our previous connection to this endpoint still holds the address/port pair in the kernel
-        // (e.g. TIME_WAIT after we closed it); the peer did nothing wrong, so its record keeps its
-        // failure history and the connect loop simply tries again on a later pass
-        ilog("could not connect to ${peer} from ${local}: our previous connection to it still holds that address pair, will retry",
-             ("peer", remote_endpoint)("local", *local_endpoint));
+        // (still closing, or TIME_WAIT after we closed it); the peer did nothing wrong, so its record keeps its
+        // failure history, and the connect loop leaves it alone rather than redialing it every pass: briefly at
+        // first, as the pair is often held only while our connection is torn down, and as long as a TIME_WAIT
+        // lasts once the short retries found it still in use
+        const fc::microseconds hold = _local_endpoint_in_use_holds.record(remote_endpoint, fc::time_point::now());
+        ilog("could not connect to ${peer} from ${local}: our previous connection to it still holds that address pair, will retry in ${secs}s",
+             ("peer", remote_endpoint)("local", *local_endpoint)("secs", hold.to_seconds()));
       }
       else if (connect_failed_exception && !new_peer->performing_firewall_check())
       {
+        _local_endpoint_in_use_holds.forget(remote_endpoint);
         // connection failed.  record that in our database
         potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
         updated_peer_record.last_connection_disposition = last_connection_failed;
         updated_peer_record.number_of_failed_connection_attempts++;
+        if (!new_peer->dial_outcome_recorded)
+        {
+          record_failed_dial(updated_peer_record);
+          new_peer->dial_outcome_recorded = true;
+        }
         updated_peer_record.last_failed_time = fc::time_point::now();
         if (new_peer->connection_closed_error)
           updated_peer_record.last_error = *new_peer->connection_closed_error;
@@ -7494,7 +9210,7 @@ namespace graphene { namespace net {
       {
         // we were connecting to test whether the node is firewalled, and we now know the result.
         // send a message back to the requester
-        peer_connection_ptr requesting_peer = get_peer_by_node_id(new_peer->firewall_check_state->requesting_peer);
+        peer_connection_ptr requesting_peer = get_peer_by_node_public_key(new_peer->firewall_check_state->requesting_peer);
         if (requesting_peer)
         {
           check_firewall_reply_message reply;
@@ -7516,6 +9232,7 @@ namespace graphene { namespace net {
       {
         // if the connection failed or if this connection was just intended to check
         // whether the peer is firewalled, we want to disconnect now.
+        _firewall_check_dials.erase(new_peer);
         _handshaking_connections.erase(new_peer);
         _terminating_connections.erase(new_peer);
         assert(_active_connections.find(new_peer) == _active_connections.end());
@@ -7533,6 +9250,7 @@ namespace graphene { namespace net {
       else
       {
         // connection was successful and we want to stay connected
+        _local_endpoint_in_use_holds.forget(remote_endpoint);
         fc::ip::endpoint local_endpoint = *new_peer->get_local_endpoint();
         new_peer->inbound_address = local_endpoint.get_address();
         new_peer->inbound_port = _node_configuration.accept_incoming_connections ? _actual_listening_endpoint.port() : 0;
@@ -7551,7 +9269,12 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _delegate.reset();
       if (del)
+      {
         _delegate.reset(new statistics_gathering_node_delegate_wrapper(del));
+        _delegate->set_transaction_release_callback([outcomes = _released_transactions](const std::shared_ptr<full_transaction_type>& full_transaction, bool released) {
+          outcomes->push(held_transaction_outcome{full_transaction, released});
+        });
+      }
     }
 
     void node_impl::load_configuration( const fc::path& configuration_directory )
@@ -7559,63 +9282,61 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration_directory = configuration_directory;
       fc::path configuration_file_name( _node_configuration_directory / NODE_CONFIGURATION_FILENAME );
-      bool node_configuration_loaded = false;
+      _node_configuration = default_node_configuration();
+      _saved_configuration_fields.clear();
+      // rewritten when the file is missing, holds a whole configuration or no node key, so that from now on it keeps
+      // the key and only what the operator set; not when it can't be read, so that the operator can still correct it
+      bool save_configuration = true;
+      bool file_unreadable = false;
       if( fc::exists(configuration_file_name ) )
       {
         try
         {
-          _node_configuration = fc::json::from_file( configuration_file_name, fc::json::format_validation_mode::full ).as<node_configuration>();
-          ilog( "Loaded configuration from file ${filename}", ("filename", configuration_file_name ) );
-
-          if( _node_configuration.private_key == fc::ecc::private_key() )
-          {
-            ilog( "generating new private key for this node" );
-            _node_configuration.private_key = fc::ecc::private_key::generate();
-          }
-
-          // node_config.json holds the whole configuration of the last run, so a value saved there may be a default of
-          // an older build rather than the operator's choice: these are chosen with each run's p2p-parameters
-          // (set_advanced_node_parameters(), called after this)
-          _node_configuration.relax_per_host_limit = node_configuration().relax_per_host_limit;
-          _node_configuration.silent_peer_disconnect_timeout = node_configuration().silent_peer_disconnect_timeout;
-          _node_configuration.peer_expansion_timeout = node_configuration().peer_expansion_timeout;
-
-          node_configuration_loaded = true;
+          const fc::variant_object saved = fc::json::from_file( configuration_file_name, fc::json::format_validation_mode::full ).get_object();
+          const fc::mutable_variant_object operator_set = get_operator_set_values( saved );
+          assign_node_parameters( operator_set, _node_configuration );
+          if( saved.contains( "private_key" ) )
+            fc::from_variant( saved["private_key"], _node_configuration.private_key );
+          for( const fc::variant_object::entry& entry : operator_set )
+            _saved_configuration_fields.insert( entry.key() );
+          save_configuration = !saved.contains( operator_set_values_only_key );
+          ilog( "Loaded configuration from file ${filename}, set there: ${values}",
+                ("filename", configuration_file_name)("values", operator_set) );
         }
         catch ( fc::parse_error_exception& parse_error )
         {
           elog( "malformed node configuration file ${filename}: ${error}",
                ( "filename", configuration_file_name )("error", parse_error.to_detail_string() ) );
+          file_unreadable = true;
         }
         catch ( fc::exception& except )
         {
           elog( "unexpected exception while reading configuration file ${filename}: ${error}",
                ( "filename", configuration_file_name )("error", except.to_detail_string() ) );
+          file_unreadable = true;
+        }
+        if( file_unreadable )
+        {
+          _node_configuration = default_node_configuration();
+          _saved_configuration_fields.clear();
         }
       }
 
-      if( !node_configuration_loaded )
+      if( _node_configuration.private_key == fc::ecc::private_key() )
       {
-        _node_configuration = node_configuration();
-
-#ifdef GRAPHENE_TEST_NETWORK
-        uint32_t port = GRAPHENE_NET_TEST_P2P_PORT + GRAPHENE_TEST_NETWORK_VERSION;
-#else
-        uint32_t port = GRAPHENE_NET_DEFAULT_P2P_PORT;
-#endif
-        _node_configuration.listen_endpoint.set_port( port );
-        _node_configuration.accept_incoming_connections = true;
-        _node_configuration.wait_if_endpoint_is_busy = false;
-
         ilog( "generating new private key for this node" );
         _node_configuration.private_key = fc::ecc::private_key::generate();
+        save_configuration = true;
       }
 
       _node_public_key = _node_configuration.private_key.get_public_key().serialize();
+      if( save_configuration && !file_unreadable )
+        save_node_configuration();
 
       fc::path potential_peer_database_file_name(_node_configuration_directory / POTENTIAL_PEER_DATABASE_FILENAME);
       try
       {
+        _potential_peer_db.set_eviction_guard([this](const fc::ip::endpoint& endpoint) { return is_kept_in_peer_database(endpoint); });
         _potential_peer_db.open(potential_peer_database_file_name);
 
         // push back the time on all peers loaded from the database so we will be able to retry them immediately
@@ -7635,6 +9356,7 @@ namespace graphene { namespace net {
              ("filename", potential_peer_database_file_name)("error", except.to_detail_string()));
         throw;
       }
+
     }
 
     void node_impl::listen_to_p2p_network(std::function<bool()> break_callback)
@@ -7813,7 +9535,10 @@ namespace graphene { namespace net {
       idump((new_peer->get_socket().get_no_delay()));
   
       new_peer->connection_initiation_time = fc::time_point::now();
-      _handshaking_connections.insert(new_peer);
+      if (new_peer->performing_firewall_check())
+        _firewall_check_dials.insert(new_peer);
+      else
+        _handshaking_connections.insert(new_peer);
       _rate_limiter.add_tcp_socket(&new_peer->get_socket());
 
       if (node_is_shutting_down())
@@ -7894,6 +9619,7 @@ namespace graphene { namespace net {
               ("peer", peer->get_remote_endpoint())
               ("count", _active_connections.size())
               ("hosts", spread.hosts)("ipv4", spread.ipv4)("ipv6", spread.ipv6));
+      hand_back_requests_of_closing_peer(peer.get());
     }
 
     void node_impl::move_peer_to_terminating_list(const peer_connection_ptr& peer)
@@ -7909,6 +9635,12 @@ namespace graphene { namespace net {
               ("peer", peer->get_remote_endpoint())
               ("count", _active_connections.size())
               ("hosts", spread.hosts)("ipv4", spread.ipv4)("ipv6", spread.ipv6));
+    }
+
+    bool node_impl::is_closing(const peer_connection_ptr& peer) const
+    {
+      return _active_connections.find(peer) == _active_connections.end() &&
+             _handshaking_connections.find(peer) == _handshaking_connections.end();
     }
 
 
@@ -8053,7 +9785,7 @@ namespace graphene { namespace net {
             ("block_size", _new_block_inventory.size() )("transaction_size", _new_transaction_inventory.size() ) );
       ilog( "node._block_message_cache size: ${size}", ("size", _block_message_cache.size() ) );
       ilog( "node._transaction_message_cache size: ${size}", ("size", _transaction_message_cache.size() ) );
-      ilog( "node._transaction_inventory size: ${size}", ("size", _transaction_inventory.size() ) );
+      ilog( "node._transaction_inventory size: ${size}, ${held} held", ("size", _transaction_inventory.size() )("held", _transaction_inventory.held_count() ) );
       for( const peer_connection_ptr& peer : _active_connections )
       {
         ilog( "  peer ${endpoint}", ("endpoint", peer->get_remote_endpoint() ) );
@@ -8165,7 +9897,15 @@ namespace graphene { namespace net {
                                          const fc::oexception& error /* = fc::oexception() */)
     {
       VERIFY_CORRECT_THREAD();
-      move_peer_to_closing_list(peer_to_disconnect->shared_from_this());
+      const peer_connection_ptr peer = peer_to_disconnect->shared_from_this();
+      // a connection closes once: one closing message, and the deadline (connection_closed_time) set when it started
+      if (is_closing(peer))
+      {
+        dlog("not disconnecting ${peer} for ${reason}: its connection is closing already",
+             ("peer", peer_to_disconnect->get_remote_endpoint())("reason", reason_for_disconnect));
+        return;
+      }
+      move_peer_to_closing_list(peer);
 
       const fc::exception disconnect_reason = error ? *error : fc::exception(FC_LOG_MESSAGE(info, reason_for_disconnect.c_str()));
       peer_to_disconnect->record_connection_closed_error(disconnect_reason, caused_by_error);
@@ -8194,7 +9934,10 @@ namespace graphene { namespace net {
         peer_to_disconnect->we_have_requested_close = true;
         peer_to_disconnect->connection_closed_time = fc::time_point::now();
 
-        closing_connection_message closing_message( reason_for_disconnect, caused_by_error, error );
+        // a peer unpacks the error with the serializer's recursion limit, which an error capturing a transaction or a
+        // block exceeds, leaving the whole message undecodable: send only its bounded summary
+        const fc::oexception error_for_peer = error ? fc::oexception(bounded_peer_error(*error)) : fc::oexception();
+        closing_connection_message closing_message( reason_for_disconnect, caused_by_error, error_for_peer );
         peer_to_disconnect->send_message( closing_message );
       }
 
@@ -8235,6 +9978,8 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration.listen_endpoint = ep;
       _node_configuration.wait_if_endpoint_is_busy = wait_if_not_available;
+      _saved_configuration_fields.insert("listen_endpoint");
+      _saved_configuration_fields.insert("wait_if_endpoint_is_busy");
       save_node_configuration();
     }
 
@@ -8242,6 +9987,7 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       _node_configuration.accept_incoming_connections = accept;
+      _saved_configuration_fields.insert("accept_incoming_connections");
       save_node_configuration();
     }
 
@@ -8250,6 +9996,8 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       _node_configuration.listen_endpoint = fc::ip::endpoint( fc::ip::address(), port );
       _node_configuration.wait_if_endpoint_is_busy = wait_if_not_available;
+      _saved_configuration_fields.insert("listen_endpoint");
+      _saved_configuration_fields.insert("wait_if_endpoint_is_busy");
       save_node_configuration();
     }
 
@@ -8263,6 +10011,7 @@ namespace graphene { namespace net {
     {
       VERIFY_CORRECT_THREAD();
       std::vector<peer_status> statuses;
+      const std::optional<fc::microseconds> neutral_delivery_time = neutral_block_delivery_time();
       for (const peer_connection_ptr& peer : _active_connections)
       {
         ASSERT_TASK_NOT_PREEMPTED(); // don't yield while iterating over _active_connections
@@ -8331,7 +10080,10 @@ namespace graphene { namespace net {
         peer_details["last_item_exchange_time"] = peer->last_item_exchange_time;
         peer_details["withholding_strikes"] = peer->unavailable_item_strikes.count(fc::time_point::now());
         peer_details["block_fetching_deprioritized"] = peer->is_block_fetching_deprioritized();
+        if (const std::optional<fc::microseconds> delivery_time = peer->block_delivery_time.average(fc::time_point::now(), neutral_delivery_time))
+          peer_details["block_delivery_ms"] = delivery_time->count() / 1000;
         peer_details["transaction_replies_backlogged"] = peer->transaction_replies_backlogged;
+        peer_details["transaction_replies_refused"] = peer->transaction_replies_refused;
         peer_details["transaction_fetching_demoted"] = peer->transaction_fetching_inhibited_until > fc::time_point::now();
 
         this_peer_status.info = peer_details;
@@ -8374,7 +10126,8 @@ namespace graphene { namespace net {
       trigger_advertise_inventory_loop();
     }
 
-    void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data)
+    void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block, const message_propagation_data& propagation_data,
+                              bool applied)
     {
       VERIFY_CORRECT_THREAD();
       const block_id_type& block_id = full_block->get_block_id();
@@ -8388,9 +10141,47 @@ namespace graphene { namespace net {
       /** Trigger block_accepted methods to potentially flush caches in both cases:
           - when node receives a block,
           - just produce (broadcast) block (as single block producer node in the network)
+          A block only stored on a shorter fork doesn't count: the chain didn't advance
       */
-      _block_message_cache.block_accepted();
-      _transaction_message_cache.block_accepted();
+      if (applied)
+      {
+        _block_message_cache.block_accepted();
+        _transaction_message_cache.block_accepted();
+      }
+    }
+
+    // queue the transactions the client held when they were validated (apply_transaction_completion()) and has released
+    // since for advertisement, as broadcast() does.  They were cached then, so peers that advertised them are not asked
+    // for them again (unless the byte bound dropped them meanwhile, as it drops the unadvertised first); the cache is
+    // refreshed, and counts them as advertised, so it still has them when peers ask us for them.  Their inventory records
+    // were held since then, and are kept a window from now, so they are not advertised back to those peers.  The holds
+    // of the ones the client dropped instead end without keeping their records any longer
+    void node_impl::advertise_released_transactions()
+    {
+      VERIFY_CORRECT_THREAD();
+      const std::deque<held_transaction_outcome> outcomes = _released_transactions->take_all();
+      const fc::time_point now = fc::time_point::now();
+      const message_propagation_data propagation_data{now, now, _node_id};
+      size_t released = 0;
+      for (const held_transaction_outcome& outcome : outcomes)
+      {
+        const std::shared_ptr<full_transaction_type>& full_transaction = outcome.full_transaction;
+        if (!outcome.released)
+        {
+          _transaction_inventory.cancel_hold(full_transaction->get_legacy_transaction_message_hash());
+          continue;
+        }
+        ++released;
+        _transaction_inventory.end_hold(full_transaction->get_legacy_transaction_message_hash(), now);
+        if (!can_be_relayed(*full_transaction))
+          continue;
+        _transaction_message_cache.refresh_message(full_transaction, propagation_data);
+        _new_transaction_inventory.push_back(full_transaction);
+      }
+      if (released == 0)
+        return;
+      _statistics.record_released(released);
+      trigger_advertise_inventory_loop();
     }
 
     void node_impl::broadcast(const std::shared_ptr<full_transaction_type>& full_transaction, const message_propagation_data& propagation_data)
@@ -8400,9 +10191,23 @@ namespace graphene { namespace net {
         fc_ilog(fc::logger::get(GRAPHENE_NET_RELAY_SAMPLE_LOGGER), "relay sample broadcast ${trx} ${hash} at ${time_us}",
                 ("trx", full_transaction->get_transaction_id())("hash", full_transaction->get_legacy_transaction_message_hash())
                 ("time_us", raw_realtime_microseconds()));
+      if (!can_be_relayed(*full_transaction))
+      {
+        wlog("not relaying transaction ${trx} of ${size} bytes: no peer could be sent one larger than ${max}",
+             ("trx", full_transaction->get_transaction_id())("size", full_transaction->get_transaction_size())
+             ("max", GRAPHENE_NET_MAX_RELAYED_TRANSACTION_SIZE));
+        return;
+      }
       _transaction_message_cache.cache_message(full_transaction, propagation_data);
-      _new_transaction_inventory.insert(full_transaction);
+      _new_transaction_inventory.push_back(full_transaction);
       trigger_advertise_inventory_loop();
+    }
+
+    void node_impl::broadcast_handed_over_items()
+    {
+      VERIFY_CORRECT_THREAD();
+      for (const handed_over_item& item : _handed_over_items->take_all())
+        std::visit([this](const auto& full_item) { broadcast(full_item); }, item);
     }
 
     void node_impl::broadcast(const std::shared_ptr<full_block_type>& full_block)
@@ -8410,7 +10215,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       // this version is called directly from the client
       message_propagation_data propagation_data{fc::time_point::now(), fc::time_point::now(), _node_id};
-      broadcast(full_block, propagation_data);
+      broadcast(full_block, propagation_data, true);
     }
 
     void node_impl::broadcast(const std::shared_ptr<full_transaction_type>& full_transaction)
@@ -8452,10 +10257,7 @@ namespace graphene { namespace net {
       VERIFY_CORRECT_THREAD();
       ilog( "set_advanced_node_parameters ${params}", ("params", params) );
 
-      fc::from_variant( params, _node_configuration );
-      // fc::from_variant assigns only the fields params has: a limit set without saying whether it relaxes is hard
-      if( params.contains( "maximum_connections_per_host" ) && !params.contains( "relax_per_host_limit" ) )
-        _node_configuration.relax_per_host_limit = false;
+      assign_node_parameters( params, _node_configuration );
 
       std::vector<address_subnet> exempt_subnets;
       for (const std::string& subnet : _node_configuration.host_limit_exempt_subnets)
@@ -8549,6 +10351,9 @@ namespace graphene { namespace net {
       info["node_public_key"] = _node_public_key;
       info["node_id"] = _node_id;
       info["firewalled"] = _is_firewalled;
+      info["handshaking_connection_count"] = (uint32_t)_handshaking_connections.size();
+      info["closing_connection_count"] = (uint32_t)_closing_connections.size();
+      info["terminating_connection_count"] = (uint32_t)_terminating_connections.size();
       return info;
     }
     fc::variant_object node_impl::network_get_usage_stats() const
@@ -8710,6 +10515,17 @@ namespace graphene { namespace net {
     INVOKE_IN_IMPL(broadcast, full_transaction);
   }
 
+  // not through INVOKE_IN_IMPL: the queue is thread-safe and broadcast_handed_over_items() runs on our thread
+  void node::broadcast_without_waiting(const std::shared_ptr<full_block_type>& full_block)
+  {
+    my->_handed_over_items->push(full_block);
+  }
+
+  void node::broadcast_without_waiting(const std::shared_ptr<full_transaction_type>& full_transaction)
+  {
+    my->_handed_over_items->push(full_transaction);
+  }
+
   void node::sync_from(const item_id& current_head_block, const std::vector<uint32_t>& hard_fork_block_numbers)
   {
     INVOKE_IN_IMPL(sync_from, current_head_block, hard_fork_block_numbers);
@@ -8820,7 +10636,7 @@ namespace graphene { namespace net {
                        destination_node->delegate->handle_block(full_block, false);
                      },
                      [&](const std::shared_ptr<full_transaction_type>& full_transaction) {
-                       destination_node->delegate->submit_transaction(full_transaction, [](const fc::exception_ptr&) {});
+                       destination_node->delegate->submit_transaction(full_transaction, node_id_t(), [](const fc::exception_ptr&, bool, bool) {});
                      }
                    }, message_to_deliver);
       }
@@ -8925,6 +10741,11 @@ namespace graphene { namespace net {
       INVOKE_AND_COLLECT_STATISTICS(has_item, id);
     }
 
+    bool statistics_gathering_node_delegate_wrapper::is_unchecked_block( const item_hash_t& block_id )
+    {
+      INVOKE_AND_COLLECT_STATISTICS(is_unchecked_block, block_id);
+    }
+
     void statistics_gathering_node_delegate_wrapper::handle_message( const message& message_to_handle )
     {
       INVOKE_AND_COLLECT_STATISTICS(handle_message, message_to_handle);
@@ -8936,9 +10757,10 @@ namespace graphene { namespace net {
     }
 
     void statistics_gathering_node_delegate_wrapper::submit_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+                                                                        const node_id_t& originating_peer,
                                                                         transaction_validated_callback on_validated)
     {
-      INVOKE_AND_COLLECT_STATISTICS(submit_transaction, full_transaction, std::move(on_validated));
+      INVOKE_AND_COLLECT_STATISTICS(submit_transaction, full_transaction, originating_peer, std::move(on_validated));
     }
 
     std::vector<item_hash_t> statistics_gathering_node_delegate_wrapper::get_block_ids(const std::vector<item_hash_t>& blockchain_synopsis,
@@ -9015,6 +10837,17 @@ namespace graphene { namespace net {
       return _node_delegate->get_pending_transaction_pool_size();
     }
 
+    uint32_t statistics_gathering_node_delegate_wrapper::get_maximum_transaction_size() const
+    {
+      ASSERT_TASK_NOT_PREEMPTED();
+      return _node_delegate->get_maximum_transaction_size();
+    }
+
+    void statistics_gathering_node_delegate_wrapper::set_transaction_release_callback(transaction_release_callback release)
+    {
+      _node_delegate->set_transaction_release_callback(std::move(release));
+    }
+
     uint32_t statistics_gathering_node_delegate_wrapper::estimate_last_known_fork_from_git_revision_timestamp(uint32_t unix_timestamp) const
     {
       INVOKE_AND_COLLECT_STATISTICS(estimate_last_known_fork_from_git_revision_timestamp, unix_timestamp);
@@ -9077,9 +10910,50 @@ namespace graphene { namespace net {
     return true;
   }
 
-  void unavailable_item_strikes::clear()
+  void unavailable_item_strikes::clear(fc::time_point now)
   {
     _strike_times.clear();
+    _last_cleared = now;
+  }
+
+  uint32_t long_synopses::record(fc::time_point now)
+  {
+    const fc::time_point forgotten_before = now - fc::seconds(GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_WINDOW_SEC);
+    while (!_times.empty() && _times.front() <= forgotten_before)
+      _times.pop_front();
+    _times.push_back(now);
+    return static_cast<uint32_t>(_times.size());
+  }
+
+  void unavailable_answers::record(const item_id& item, const node_id_t& peer, fc::time_point now)
+  {
+    expire(now);
+    if (_answers.size() >= GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS)
+      _answers.get<by_age>().pop_front();
+    _answers.get<by_age>().push_back(entry{item, answer{peer, now}});
+  }
+
+  std::vector<unavailable_answers::answer> unavailable_answers::take(const item_id& item, fc::time_point now)
+  {
+    expire(now);
+    std::vector<answer> taken;
+    auto& by_item_index = _answers.get<by_item>();
+    const auto range = by_item_index.equal_range(item);
+    if (range.first == range.second)
+      return taken;
+    for (auto iter = range.first; iter != range.second; ++iter)
+      taken.push_back(iter->given);
+    by_item_index.erase(range.first, range.second);
+    std::sort(taken.begin(), taken.end(), [](const answer& a, const answer& b) { return a.answered < b.answered; });
+    return taken;
+  }
+
+  void unavailable_answers::expire(fc::time_point now)
+  {
+    const fc::time_point forgotten_before = now - fc::seconds(GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC);
+    auto& by_age_index = _answers.get<by_age>();
+    while (!by_age_index.empty() && by_age_index.front().given.answered < forgotten_before)
+      by_age_index.pop_front();
   }
 
   uint32_t unavailable_item_strikes::count(fc::time_point now) const
@@ -9250,13 +11124,16 @@ namespace graphene { namespace net {
     _mean(GRAPHENE_NET_INITIAL_TRANSACTION_SIZE_ESTIMATE)
   {}
 
-  void transaction_size_estimate::record(size_t transaction_size)
+  void transaction_size_estimate::record(size_t transaction_size, size_t largest_transaction_size)
   {
+    transaction_size = std::min(transaction_size, largest_transaction_size);
     _recorded = true;
     if (transaction_size > _mean)
       _mean += (transaction_size - _mean + 3) / 4;
     else
       _mean -= (_mean - transaction_size) / 16;
+    // the initial estimate may be larger than the limit
+    _mean = std::min(_mean, largest_transaction_size);
   }
 
   size_t transaction_size_estimate::max_transactions_per_request() const
@@ -9288,7 +11165,14 @@ namespace graphene { namespace net {
     if (item.item_type == trx_message_type)
       ++_transactions;
     else
-      _block_requests.emplace(item, block_request{block_deadline, fc::time_point()});
+      _block_requests.emplace(item, block_request{block_deadline, fc::time_point(), _next_block_request_sequence++});
+  }
+
+  void requested_items::clear()
+  {
+    _items.clear();
+    _block_requests.clear();
+    _transactions = 0;
   }
 
   void requested_items::erase(const_iterator iter)
@@ -9313,13 +11197,25 @@ namespace graphene { namespace net {
         request.written = written;
   }
 
-  fc::time_point requested_items::block_request_sent(const item_id& item) const
+  std::optional<fc::time_point> requested_items::block_request_sent(const item_id& item) const
   {
     const auto iter = _block_requests.find(item);
     if (iter != _block_requests.end() && iter->second.written != fc::time_point())
       return iter->second.written;
-    const auto requested = _items.find(item);
-    return requested != _items.end() ? requested->second : fc::time_point();
+    return std::nullopt;
+  }
+
+  std::optional<item_id> requested_items::oldest_written_block_request() const
+  {
+    std::optional<item_id> oldest;
+    uint64_t oldest_sequence = 0;
+    for (const auto& [item, request] : _block_requests)
+      if (request.written != fc::time_point() && (!oldest || request.sequence < oldest_sequence))
+      {
+        oldest = item;
+        oldest_sequence = request.sequence;
+      }
+    return oldest;
   }
 
   std::optional<item_id> requested_items::timed_out(fc::time_point now, fc::microseconds timeout,
@@ -9441,15 +11337,64 @@ namespace graphene { namespace net {
       }
   }
 
+  void transaction_inventory::hold(const item_hash_t& item, fc::time_point_sec expiration, fc::time_point_sec now)
+  {
+    const record* item_record = find(item);
+    if (!item_record)
+      return;
+    const fc::time_point_sec until = std::min(expiration, now + GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC);
+    if (item_record->held_until == fc::time_point_sec() && until != fc::time_point_sec())
+      ++_held_count;
+    item_record->held_until = std::max(item_record->held_until, until);
+  }
+
+  void transaction_inventory::end_hold(const item_hash_t& item, fc::time_point_sec now)
+  {
+    if (const record* item_record = find(item))
+    {
+      cancel_hold(*item_record);
+      record_time(*item_record, now);
+    }
+  }
+
+  void transaction_inventory::cancel_hold(const item_hash_t& item)
+  {
+    if (const record* item_record = find(item))
+      cancel_hold(*item_record);
+  }
+
+  void transaction_inventory::cancel_hold(const record& item_record)
+  {
+    if (item_record.held_until != fc::time_point_sec())
+      --_held_count;
+    item_record.held_until = fc::time_point_sec();
+  }
+
+  void transaction_inventory::mark_peer_has(slot_type slot, const item_hash_t& item)
+  {
+    if (const record* item_record = find(item))
+      if (!item_record->advertised_to_us(slot))
+        set_bit(*item_record, slot, record::advertised_to_peer_kind);
+  }
+
   void transaction_inventory::expire(fc::time_point_sec oldest_to_keep)
   {
     auto& by_time = _records.get<by_last_recorded>();
     while (!by_time.empty() && by_time.front().last_recorded < oldest_to_keep)
     {
       const record& expiring = by_time.front();
+      if (expiring.held_until >= oldest_to_keep)
+      {
+        // a held record goes behind all others, stamped no later than the newest of them so the order stays sorted:
+        // it is looked at again once they have expired, or at the next second's pass when none is in the window
+        expiring.last_recorded = std::max(by_time.back().last_recorded, oldest_to_keep);
+        by_time.relocate(by_time.end(), by_time.begin());
+        continue;
+      }
       for (size_t word = 0; word < expiring.bits.size(); ++word)
         for (uint64_t remaining = expiring.bits[word]; remaining != 0; remaining &= remaining - 1)
           --_slots[64 * (word / record::kinds) + boost::core::countr_zero(remaining)].counts[word % record::kinds];
+      cancel_hold(expiring);
       by_time.pop_front();
     }
   }
@@ -9510,6 +11455,23 @@ namespace graphene { namespace net {
     _handoff.limit_wait_time += waited;
   }
 
+  void p2p_statistics::record_not_relayed()
+  {
+    ++_handoff.not_relayed;
+  }
+
+  void p2p_statistics::record_released(size_t transactions)
+  {
+    _handoff.released += transactions;
+  }
+
+  void p2p_statistics::record_gate(bool closed, fc::time_point now)
+  {
+    if (_gate_closed_since)
+      fetch.gated_time += now - *_gate_closed_since;
+    _gate_closed_since = closed ? std::optional<fc::time_point>(now) : std::nullopt;
+  }
+
   void p2p_statistics::record_completion(fc::microseconds latency)
   {
     ++_handoff.completions;
@@ -9538,6 +11500,12 @@ namespace graphene { namespace net {
                                                  std::vector<uint64_t> transactions_requested_per_peer)
   {
     const auto mean = [](uint64_t total, uint64_t count) { return count ? double(total) / double(count) : 0.0; };
+    // a gate still closed counts until now, and from now in the next period
+    if (_gate_closed_since)
+    {
+      fetch.gated_time += now - *_gate_closed_since;
+      _gate_closed_since = now;
+    }
 
     // with an even number of peers the median is the upper of the two middle counts
     std::vector<uint64_t>& per_peer = transactions_requested_per_peer;
@@ -9567,9 +11535,10 @@ namespace graphene { namespace net {
         ("items_queued", items_queued)
         ("scheduling_us", fetch.scheduling_time.count()))
       ("transaction_fetch_gate", fc::mutable_variant_object()
-        ("threshold_bytes", transaction_fetch_gate_threshold(pool.max_bytes))
+        ("threshold_bytes", pool.gate_threshold_bytes)
         ("pending_bytes", pool.pending_bytes)
         ("gated", is_transaction_fetching_gated(pool))
+        ("gated_us", fetch.gated_time.count())
         ("gated_wakes", fetch.transactions_gated)
         ("bounded_wakes", fetch.transactions_bounded))
       ("handoff", fc::mutable_variant_object()
@@ -9580,7 +11549,9 @@ namespace graphene { namespace net {
         ("mean_in_flight", mean(_handoff.in_flight_sum, _handoff.submissions))
         ("completion_latency", std::move(latency))
         ("limit_waits", _handoff.limit_waits)
-        ("limit_wait_us", _handoff.limit_wait_time.count()))
+        ("limit_wait_us", _handoff.limit_wait_time.count())
+        ("not_relayed", _handoff.not_relayed)
+        ("released", _handoff.released))
       ("send", fc::mutable_variant_object()
         ("writes", _sending.writes)
         ("messages_per_write", mean(_sending.messages, _sending.writes))
@@ -9593,12 +11564,14 @@ namespace graphene { namespace net {
       ("withholding", fc::mutable_variant_object()
         ("not_available_answers", withholding.not_available_answers)
         ("busy_answers", withholding.busy_answers)
-        ("late_block_copies", withholding.late_block_copies)
         ("strikes", withholding.strikes)
-        ("disconnects", withholding.disconnects));
+        ("disconnects", withholding.disconnects))
+      ("block_fetching", fc::mutable_variant_object()
+        ("late_block_copies", block_fetching.late_block_copies));
 
     fetch = fetch_scheduling();
     withholding = withholding_counts();
+    block_fetching = block_fetching_counts();
     _handoff = transaction_handoff();
     _sending = send_batching();
     _requests = request_sizing();
@@ -9606,16 +11579,9 @@ namespace graphene { namespace net {
     return report;
   }
 
-  uint64_t transaction_fetch_gate_threshold(uint64_t max_bytes)
-  {
-    // a max-mempool-size of 1 or 2 bytes still gates
-    return max_bytes == 0 ? 0 : std::max<uint64_t>(max_bytes / GRAPHENE_NET_TRANSACTION_FETCH_GATE_POOL_DIVISOR, 1);
-  }
-
   bool is_transaction_fetching_gated(const pending_transaction_pool_size& pool)
   {
-    const uint64_t threshold = transaction_fetch_gate_threshold(pool.max_bytes);
-    return threshold > 0 && pool.pending_bytes > threshold;
+    return pool.gate_threshold_bytes > 0 && pool.pending_bytes > pool.gate_threshold_bytes;
   }
 
   transaction_fetch_gate::transaction_fetch_gate(const pending_transaction_pool_size& pool, uint64_t bytes_on_their_way,
@@ -9623,13 +11589,18 @@ namespace graphene { namespace net {
     _closed(is_transaction_fetching_gated(pool)),
     _minimum(minimum_transactions)
   {
-    const uint64_t threshold = transaction_fetch_gate_threshold(pool.max_bytes);
+    const uint64_t threshold = pool.gate_threshold_bytes;
     if (threshold == 0)
+    {
       _headroom = std::numeric_limits<uint64_t>::max();
+      _peer_share = std::numeric_limits<uint64_t>::max();
+    }
     else
     {
       const uint64_t committed = pool.pending_bytes + bytes_on_their_way;
       _headroom = committed < threshold ? threshold - committed : 0;
+      _peer_share = std::max<uint64_t>(threshold / 100 * GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER +
+                                         threshold % 100 * GRAPHENE_NET_MAX_TRANSACTION_FETCH_HEADROOM_PERCENT_PER_PEER / 100, 1);
     }
   }
 
@@ -9652,10 +11623,9 @@ namespace graphene { namespace net {
 
   fc::time_point fetch_minimum_schedule::record_pass(const transaction_fetch_gate& gate, fc::time_point pass_start)
   {
-    const bool was_due = is_due(pass_start);
     if (gate.requested_minimum())
       _last_minimum = pass_start;
-    return (was_due ? pass_start : _last_minimum) + _interval;
+    return _last_minimum + _interval;
   }
 
   fetch_expiry_warning_limiter::fetch_expiry_warning_limiter(fc::microseconds interval) :
@@ -9688,33 +11658,66 @@ namespace graphene { namespace net {
 
   std::optional<size_t> choose_block_source(const std::vector<block_source_candidate>& candidates)
   {
-    std::optional<size_t> first_deprioritized_available;
-    std::optional<size_t> best_preferred_available;
-    int best_rank = -1;
-    bool preferred_source_exists = false;
-    for (size_t i = 0; i < candidates.size(); ++i)
-    {
-      if (!candidates[i].deprioritized)
-      {
-        const int rank = 2 * candidates[i].delivered + candidates[i].idle;
-        if (candidates[i].can_take_request && rank > best_rank)
-        {
-          best_preferred_available = i;
-          best_rank = rank;
-        }
-        preferred_source_exists = true;
-      }
-      else if (candidates[i].can_take_request && !first_deprioritized_available)
-        first_deprioritized_available = i;
-    }
-    if (preferred_source_exists)
-      return best_preferred_available;
-    return first_deprioritized_available;
+    detail::block_source_ranking ranking;
+    for (const block_source_candidate& candidate : candidates)
+      ranking.add(candidate);
+    const auto chosen = std::find_if(candidates.begin(), candidates.end(),
+                                     [&](const block_source_candidate& candidate) { return ranking.chooses(candidate); });
+    if (chosen == candidates.end())
+      return std::nullopt;
+    return size_t(chosen - candidates.begin());
   }
 
-  fc::microseconds block_request_deadline(uint32_t earlier_requests)
+  fc::microseconds block_request_deadline(uint32_t earlier_requests, fc::microseconds request_timeout)
   {
-    return fc::milliseconds(int64_t(GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS) << std::min<uint32_t>(earlier_requests, 16));
+    if (earlier_requests == 0)
+      return std::min(fc::milliseconds(GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS), request_timeout);
+    return std::min(fc::milliseconds(int64_t(GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS) << std::min<uint32_t>(earlier_requests - 1, 16)),
+                    request_timeout);
+  }
+
+  void block_delivery_average::record(fc::microseconds delivery_time, fc::time_point now, std::optional<fc::microseconds> neutral)
+  {
+    const std::optional<fc::microseconds> decayed = average(now, neutral);
+    _average = decayed ? *decayed + fc::microseconds((delivery_time - *decayed).count() / GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT)
+                       : delivery_time;
+    _updated = now;
+  }
+
+  std::optional<fc::microseconds> block_delivery_average::average(fc::time_point now, std::optional<fc::microseconds> neutral) const
+  {
+    if (_updated == fc::time_point())
+      return std::nullopt;
+    if (!neutral || now <= _updated)
+      return _average;
+    const double half_lives = double((now - _updated).count()) / double(fc::seconds(GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC).count());
+    return *neutral + fc::microseconds(int64_t(double((_average - *neutral).count()) * std::exp2(-half_lives)));
+  }
+
+  std::optional<fc::microseconds> block_delivery_average::recorded() const
+  {
+    if (_updated == fc::time_point())
+      return std::nullopt;
+    return _average;
+  }
+
+  std::optional<fc::microseconds> median_block_delivery_time(std::vector<fc::microseconds> averages)
+  {
+    if (averages.empty())
+      return std::nullopt;
+    const size_t middle = averages.size() / 2;
+    std::nth_element(averages.begin(), averages.begin() + middle, averages.end());
+    if (averages.size() % 2 != 0)
+      return averages[middle];
+    const fc::microseconds upper = averages[middle];
+    const fc::microseconds lower = *std::max_element(averages.begin(), averages.begin() + middle);
+    return fc::microseconds((lower.count() + upper.count()) / 2);
+  }
+
+  bool is_slow_block_source(fc::microseconds delivery_time, fc::microseconds fastest)
+  {
+    return delivery_time > fc::microseconds(fastest.count() * GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR) +
+                           fc::milliseconds(GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS);
   }
 
   bool accepts_inbound_hello_over_host_limit(const fc::ip::address& address, const std::vector<fc::ip::address>& accepted_addresses,
@@ -9795,36 +11798,135 @@ namespace graphene { namespace net {
     return false;
   }
 
-  fc::ip::address connection_host_of(const fc::ip::address& address)
+  fc::microseconds local_endpoint_in_use_holds::record(const fc::ip::endpoint& endpoint, fc::time_point now)
+  {
+    hold& entry = _holds[endpoint];
+    ++entry.failures;
+    const fc::microseconds delay = entry.failures <= GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRIES ?
+                                     fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_SHORT_RETRY_SEC) :
+                                     fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC);
+    entry.until = now + delay;
+    return delay;
+  }
+
+  void local_endpoint_in_use_holds::forget(const fc::ip::endpoint& endpoint)
+  {
+    _holds.erase(endpoint);
+  }
+
+  bool local_endpoint_in_use_holds::is_held(const fc::ip::endpoint& endpoint, fc::time_point now) const
+  {
+    const auto iter = _holds.find(endpoint);
+    return iter != _holds.end() && iter->second.until > now;
+  }
+
+  fc::time_point local_endpoint_in_use_holds::next_release(fc::time_point now) const
+  {
+    fc::time_point earliest = fc::time_point::maximum();
+    for (const auto& entry : _holds)
+      if (entry.second.until > now)
+        earliest = std::min(earliest, entry.second.until);
+    return earliest;
+  }
+
+  void local_endpoint_in_use_holds::expire(fc::time_point now)
+  {
+    for (auto iter = _holds.begin(); iter != _holds.end();)
+      iter = iter->second.until + fc::seconds(GRAPHENE_NET_LOCAL_ENDPOINT_IN_USE_RETRY_SEC) <= now ? _holds.erase(iter) : std::next(iter);
+  }
+
+  // connection_host_of() with an IPv6 prefix of @p ipv6_prefix_bytes
+  static fc::ip::address host_of(const fc::ip::address& address, size_t ipv6_prefix_bytes)
   {
     if (address.is_ipv4())
       return address;
     if (address.is_ipv4_mapped_ipv6())
       return address.to_ipv4_address();
-    if (address.is_loopback_address()) // ::1 is a host of its own; its /64 would be ::
+    if (address.is_loopback_address()) // ::1 is a host of its own; its prefix would be ::
       return address;
     const fc::array<uint8_t, 16>& bytes = address.get_ipv6().addr;
     if (bytes.data[0] == 0xFE && (bytes.data[1] & 0xC0) == 0x80) // link-local: every machine has fe80::/64
       return address;
     std::array<uint8_t, 16> prefix;
     std::copy(address.get_ipv6().addr.begin(), address.get_ipv6().addr.end(), prefix.begin());
-    std::fill(prefix.begin() + 8, prefix.end(), uint8_t(0));
+    std::fill(prefix.begin() + ipv6_prefix_bytes, prefix.end(), uint8_t(0));
     return fc::ip::address(fc::ip::ipv6_address(prefix));
   }
 
-  bool accepts_exchanged_address(const fc::ip::address& address, const fc::ip::address& relayed_from)
+  fc::ip::address connection_host_of(const fc::ip::address& address)
+  {
+    static_assert(GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH <= 128,
+                  "the IPv6 host prefix is whole bytes of an address");
+    return host_of(address, GRAPHENE_NET_IPV6_HOST_PREFIX_LENGTH / 8);
+  }
+
+  // 0.0.0.0/8 (dialing 0.0.0.0 reaches this machine, as loopback does), 100.64.0.0/10 (shared by a carrier's
+  // customers), 240.0.0.0/4 (reserved, the broadcast address included) and multicast
+  static bool is_never_exchanged_ipv4(uint32_t address)
+  {
+    return (address & 0xFF000000) == 0x00000000 ||
+           (address & 0xFFC00000) == 0x64400000 ||
+           (address & 0xF0000000) == 0xF0000000 ||
+           (address & 0xF0000000) == 0xE0000000;
+  }
+
+  static uint32_t ipv4_at(const fc::array<uint8_t, 16>& bytes, size_t offset)
+  {
+    return (uint32_t(bytes.data[offset]) << 24) | (uint32_t(bytes.data[offset + 1]) << 16) |
+           (uint32_t(bytes.data[offset + 2]) << 8) | uint32_t(bytes.data[offset + 3]);
+  }
+
+  // The IPv4 addresses an IPv6 address of a translation or tunnel prefix leads to
+  static std::vector<uint32_t> embedded_ipv4_addresses(const fc::array<uint8_t, 16>& bytes)
+  {
+    std::vector<uint32_t> embedded;
+    if (bytes.data[0] == 0x00 && bytes.data[1] == 0x64 && bytes.data[2] == 0xFF && bytes.data[3] == 0x9B &&
+        (std::all_of(bytes.data + 4, bytes.data + 12, [](uint8_t b) { return b == 0; }) || // 64:ff9b::/96
+         (bytes.data[4] == 0x00 && bytes.data[5] == 0x01)))                                // 64:ff9b:1::/48, as a /96
+      embedded.push_back(ipv4_at(bytes, 12));
+    if (bytes.data[0] == 0x20 && bytes.data[1] == 0x02) // 6to4
+      embedded.push_back(ipv4_at(bytes, 2));
+    if (bytes.data[0] == 0x20 && bytes.data[1] == 0x01 && bytes.data[2] == 0x00 && bytes.data[3] == 0x00) // Teredo
+    {
+      embedded.push_back(ipv4_at(bytes, 4));   // the server
+      embedded.push_back(~ipv4_at(bytes, 12)); // the client, its bits inverted
+    }
+    if ((bytes.data[8] & 0xFD) == 0x00 && bytes.data[9] == 0x00 && bytes.data[10] == 0x5E && bytes.data[11] == 0xFE) // ISATAP
+      embedded.push_back(ipv4_at(bytes, 12));
+    return embedded;
+  }
+
+  bool accepts_exchanged_address(const fc::ip::endpoint& endpoint, const fc::ip::address& relayed_from)
   {
     const auto unmapped = [](const fc::ip::address& a) { return a.is_ipv4_mapped_ipv6() ? a.to_ipv4_address() : a; };
-    const fc::ip::address exchanged = unmapped(address);
+    const fc::ip::address exchanged = unmapped(endpoint.get_address());
     const fc::ip::address from = unmapped(relayed_from);
-    // dialing the unspecified address reaches this machine, as loopback does
-    const fc::ip::address unspecified = exchanged.is_ipv4() ? fc::ip::address(uint32_t(0)) : fc::ip::address(fc::ip::ipv6_address());
-    if (exchanged.is_multicast_address() || exchanged == unspecified)
+    if (endpoint.port() == 0 || exchanged.is_multicast_address())
       return false;
+    if (exchanged.is_ipv4())
+    {
+      if (is_never_exchanged_ipv4(exchanged.get_ipv4().addr))
+        return false;
+    }
+    else
+    {
+      const fc::array<uint8_t, 16>& bytes = exchanged.get_ipv6().addr;
+      // ::, and ::a.b.c.d, a form that no longer reaches the IPv4 address in it; ::1 is loopback
+      if (!exchanged.is_loopback_address() && std::all_of(bytes.data, bytes.data + 12, [](uint8_t b) { return b == 0; }))
+        return false;
+      for (uint32_t embedded : embedded_ipv4_addresses(bytes))
+      {
+        const fc::ip::address embedded_address(embedded);
+        if (is_never_exchanged_ipv4(embedded) || embedded_address.is_loopback_address() || embedded_address.is_private_address())
+          return false;
+      }
+    }
+    // a peer dialed at the unspecified address is on this machine, as one dialed at loopback is
+    const bool from_unspecified = from == (from.is_ipv4() ? fc::ip::address(uint32_t(0)) : fc::ip::address(fc::ip::ipv6_address()));
     if (exchanged.is_loopback_address())
-      return from.is_loopback_address();
+      return from.is_loopback_address() || from_unspecified;
     if (exchanged.is_private_address())
-      return !from.is_public_address();
+      return from.is_private_address();
     return true;
   }
 
@@ -9837,6 +11939,18 @@ namespace graphene { namespace net {
     const size_t held_to_host = std::count_if(held_addresses.begin(), held_addresses.end(),
                                               [&host](const fc::ip::address& held) { return connection_host_of(held) == host; });
     return held_to_host >= maximum_connections_per_host;
+  }
+
+  bool exceeds_handshaking_connections_per_host(const fc::ip::address& address, const std::vector<fc::ip::address>& handshaking_addresses,
+                                                uint32_t maximum_handshaking_connections_per_host)
+  {
+    static_assert(GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH % 8 == 0 && GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH <= 128,
+                  "the IPv6 handshaking host prefix is whole bytes of an address");
+    const size_t prefix_bytes = GRAPHENE_NET_IPV6_HANDSHAKING_HOST_PREFIX_LENGTH / 8;
+    const fc::ip::address host = host_of(address, prefix_bytes);
+    const size_t handshaking_from_host = std::count_if(handshaking_addresses.begin(), handshaking_addresses.end(),
+                                                       [&](const fc::ip::address& held) { return host_of(held, prefix_bytes) == host; });
+    return handshaking_from_host >= maximum_handshaking_connections_per_host;
   }
 
   address_subnet address_subnet::from_string(const std::string& text)
@@ -9918,42 +12032,81 @@ namespace graphene { namespace net {
   }
 
   std::vector<fc::ip::endpoint> select_connection_candidates(const std::vector<connection_candidate>& candidates,
-                                                             const std::vector<fc::ip::address>& held_addresses,
+                                                             const std::vector<host_limited_connection>& held,
                                                              const connection_selection_limits& limits)
   {
-    std::vector<fc::ip::address> addresses(held_addresses);
+    std::vector<fc::ip::address> addresses;
+    connection_spread outbound;
+    std::map<fc::ip::address, uint32_t> outbound_per_group;
+    for (const host_limited_connection& connection : held)
+    {
+      addresses.push_back(connection.address);
+      if (!connection.outbound)
+        continue;
+      (connection_host_of(connection.address).is_ipv6() ? outbound.ipv6 : outbound.ipv4)++;
+      if (!connection.exempt && !connection.address.is_loopback_address())
+        ++outbound_per_group[connection_network_group_of(connection.address)];
+    }
     std::vector<fc::ip::endpoint> selected;
     std::vector<bool> taken(candidates.size(), false);
 
-    // picks up to `count` candidates of the family (IPv6 when `ipv6`) in database order
-    const auto take = [&](bool ipv6, uint32_t count)
+    const auto in_group_limit = [&](const connection_candidate& candidate) {
+      return limits.outbound_connections_per_group != 0 && !candidate.exempt_from_host_limit &&
+             !candidate.endpoint.get_address().is_loopback_address();
+    };
+    const auto available = [&](size_t i) {
+      return !taken[i] && (candidates[i].exempt_from_host_limit ||
+                           !exceeds_connections_per_host(candidates[i].endpoint.get_address(), addresses, limits.maximum_connections_per_host));
+    };
+    // picks up to `count` available candidates of the family (IPv6 when `ipv6`, either without it) in database
+    // order, of groups holding fewer than `group_cap` outbound connections
+    const auto take = [&](fc::optional<bool> ipv6, uint32_t& count, uint32_t group_cap)
     {
       for (size_t i = 0; i < candidates.size() && count > 0 && selected.size() < limits.free_slots; ++i)
       {
         const connection_candidate& candidate = candidates[i];
         const fc::ip::address host = connection_host_of(candidate.endpoint.get_address());
-        if (taken[i] || host.is_ipv6() != ipv6)
+        if ((ipv6 && host.is_ipv6() != *ipv6) || !available(i))
           continue;
-        if (!candidate.exempt_from_host_limit &&
-            exceeds_connections_per_host(host, addresses, limits.maximum_connections_per_host))
+        const fc::ip::address group = connection_network_group_of(candidate.endpoint.get_address());
+        if (in_group_limit(candidate) && outbound_per_group[group] >= group_cap)
           continue;
         taken[i] = true;
         addresses.push_back(host);
         selected.push_back(candidate.endpoint);
+        if (in_group_limit(candidate))
+          ++outbound_per_group[group];
         --count;
       }
     };
 
-    const connection_spread held = get_connection_spread(held_addresses);
     const uint32_t reserved = limits.desired_connections * std::min<uint32_t>(limits.reserved_address_family_percent, 50) / 100;
-    const uint32_t ipv6_shortfall = reserved > held.ipv6 ? reserved - held.ipv6 : 0;
-    const uint32_t ipv4_shortfall = reserved > held.ipv4 ? reserved - held.ipv4 : 0;
+    uint32_t ipv6_shortfall = reserved > outbound.ipv6 ? reserved - outbound.ipv6 : 0;
+    uint32_t ipv4_shortfall = reserved > outbound.ipv4 ? reserved - outbound.ipv4 : 0;
     // with fewer free slots than both shortfalls, the family further below its share goes first
     const bool ipv6_first = ipv6_shortfall >= ipv4_shortfall;
-    take(ipv6_first, ipv6_first ? ipv6_shortfall : ipv4_shortfall);
-    take(!ipv6_first, ipv6_first ? ipv4_shortfall : ipv6_shortfall);
-    take(true, limits.free_slots);
-    take(false, limits.free_slots);
+    uint32_t group_cap = limits.outbound_connections_per_group != 0 ? limits.outbound_connections_per_group
+                                                                    : std::numeric_limits<uint32_t>::max();
+    for (;;)
+    {
+      uint32_t unreserved = limits.free_slots;
+      take(ipv6_first, ipv6_first ? ipv6_shortfall : ipv4_shortfall, group_cap);
+      take(!ipv6_first, ipv6_first ? ipv4_shortfall : ipv6_shortfall, group_cap);
+      take(fc::optional<bool>(), unreserved, group_cap);
+      if (selected.size() >= limits.free_slots || group_cap == std::numeric_limits<uint32_t>::max())
+        break;
+      // every group with a candidate left holds the cap: the groups holding the fewest get one more each
+      fc::optional<uint32_t> fewest;
+      for (size_t i = 0; i < candidates.size(); ++i)
+        if (available(i) && in_group_limit(candidates[i]))
+        {
+          const uint32_t held_by_group = outbound_per_group[connection_network_group_of(candidates[i].endpoint.get_address())];
+          fewest = fewest ? std::min(*fewest, held_by_group) : held_by_group;
+        }
+      if (!fewest)
+        break;
+      group_cap = *fewest + 1;
+    }
 
     if (limits.relax_connections_per_host && limits.maximum_connections_per_host != 0 && selected.size() < limits.free_slots)
     {
@@ -10058,8 +12211,8 @@ namespace graphene { namespace net {
     return selected;
   }
 
-  std::vector<size_t> select_idle_peers_to_disconnect(const std::vector<idle_peer_candidate>& peers,
-                                                      const idle_peer_sweep& sweep)
+  std::vector<size_t> select_silent_peers_to_disconnect(const std::vector<silent_peer_candidate>& peers,
+                                                        const silent_peer_sweep& sweep)
   {
     std::vector<size_t> idle;
     if (sweep.window.count() <= 0)
@@ -10077,15 +12230,111 @@ namespace graphene { namespace net {
   }
 
   handshaking_connection_verdict judge_handshaking_connection(const handshaking_connection_state& connection, fc::time_point now,
-                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline)
+                                                             fc::microseconds inactivity_timeout, fc::microseconds deadline,
+                                                             fc::microseconds key_exchange_timeout)
   {
     if (connection.initiated < now - deadline)
       return handshaking_connection_verdict::past_deadline;
+    if (connection.awaiting_key && connection.initiated < now - key_exchange_timeout)
+      return handshaking_connection_verdict::no_key;
     const fc::time_point inactive_before = now - inactivity_timeout;
     if (connection.initiated < inactive_before && connection.last_message_received < inactive_before &&
         connection.last_message_sent < inactive_before)
       return handshaking_connection_verdict::inactive;
     return handshaking_connection_verdict::keep;
+  }
+
+  uint32_t get_maximum_connections_per_group(uint32_t maximum_connections)
+  {
+    return static_cast<uint32_t>((uint64_t(maximum_connections) * GRAPHENE_NET_MAXIMUM_GROUP_SHARE_PERCENT + 99) / 100);
+  }
+
+  uint32_t get_relaxed_connections_per_group(const std::vector<fc::ip::address>& addresses, uint32_t maximum_connections)
+  {
+    const uint32_t share = get_maximum_connections_per_group(maximum_connections);
+    if (share == 0)
+      return share;
+    const size_t groups_to_fill = (maximum_connections + share - 1) / share;
+    std::vector<fc::ip::address> groups;
+    for (const fc::ip::address& address : addresses)
+    {
+      const fc::ip::address group = connection_network_group_of(address);
+      if (std::find(groups.begin(), groups.end(), group) != groups.end())
+        continue;
+      groups.push_back(group);
+      if (groups.size() >= groups_to_fill)
+        return share;
+    }
+    const uint32_t spanned = std::max<uint32_t>(static_cast<uint32_t>(groups.size()), 1);
+    return std::max(share, (maximum_connections + spanned - 1) / spanned);
+  }
+
+  bool exceeds_connections_per_group(const fc::ip::address& address, const std::vector<fc::ip::address>& held_addresses,
+                                     uint32_t maximum_connections_per_group)
+  {
+    if (maximum_connections_per_group == 0)
+      return false;
+    const fc::ip::address group = connection_network_group_of(address);
+    const size_t held_in_group = std::count_if(held_addresses.begin(), held_addresses.end(),
+                                               [&group](const fc::ip::address& held) { return connection_network_group_of(held) == group; });
+    return held_in_group >= maximum_connections_per_group;
+  }
+
+  fc::ip::address connection_network_group_of(const fc::ip::address& address)
+  {
+    if (address.is_ipv4() || address.is_ipv4_mapped_ipv6())
+    {
+      const uint32_t ipv4 = address.is_ipv4() ? uint32_t(address) : uint32_t(address.to_ipv4_address());
+      return fc::ip::address(ipv4 & 0xFFFF0000u);
+    }
+    std::array<uint8_t, 16> prefix;
+    std::copy(address.get_ipv6().addr.begin(), address.get_ipv6().addr.end(), prefix.begin());
+    std::fill(prefix.begin() + 4, prefix.end(), uint8_t(0));
+    return fc::ip::address(fc::ip::ipv6_address(prefix));
+  }
+
+  fc::optional<size_t> select_handshaking_connection_to_close(const std::vector<handshaking_inbound_connection>& connections)
+  {
+    struct group_candidates
+    {
+      size_t count = 0;
+      size_t oldest = 0; ///< index in connections
+    };
+    std::map<fc::ip::address, group_candidates> groups;
+    for (size_t i = 0; i < connections.size(); ++i)
+    {
+      if (connections[i].hello_received)
+        continue;
+      group_candidates& group = groups[connection_network_group_of(connections[i].address)];
+      if (group.count == 0 || connections[i].initiated < connections[group.oldest].initiated)
+        group.oldest = i;
+      ++group.count;
+    }
+    fc::optional<size_t> selected;
+    size_t most = 0;
+    for (const auto& group : groups)
+    {
+      const size_t oldest = group.second.oldest;
+      if (group.second.count > most ||
+          (group.second.count == most && (connections[oldest].initiated < connections[*selected].initiated ||
+                                          (connections[oldest].initiated == connections[*selected].initiated && oldest < *selected))))
+      {
+        selected = oldest;
+        most = group.second.count;
+      }
+    }
+    return selected;
+  }
+
+  uint32_t record_accept_failure(accept_failure_log& log, fc::time_point now, fc::microseconds interval)
+  {
+    ++log.unlogged_failures;
+    if (log.last_logged != fc::time_point() && now - log.last_logged < interval)
+      return 0;
+    const uint32_t failures = log.unlogged_failures;
+    log.unlogged_failures = 0;
+    log.last_logged = now;
+    return failures;
   }
 
   namespace
@@ -10159,7 +12408,7 @@ namespace graphene { namespace net {
   {
     if (inhibited || (in_flight_cap != 0 && in_flight >= in_flight_cap))
       return 0;
-    return window_room;
+    return in_flight_cap == 0 ? window_room : std::min<size_t>(window_room, in_flight_cap - in_flight);
   }
 
   std::vector<std::pair<uint32_t, std::vector<item_hash_t>>> group_fetch_requests(const std::vector<item_id>& items,

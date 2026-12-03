@@ -86,3 +86,4 @@
       junit: "${API_GENERATION_DIR}/api_generation/results.xml"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST

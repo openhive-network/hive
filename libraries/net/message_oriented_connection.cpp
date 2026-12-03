@@ -33,8 +33,10 @@
 #include <graphene/net/config.hpp>
 #include <graphene/net/core_messages.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #ifdef DEFAULT_LOGGER
@@ -162,6 +164,23 @@ namespace graphene { namespace net {
       // other tasks get to run: a read whose bytes are already there may return without letting them run, so
       // the count goes on across reads until the loop yields
       const size_t messages_between_yields = 256;
+      // The loop yields by waiting for a task it posts: fc runs tasks and ready contexts in the order they became
+      // ready (it doesn't apply a task's priority), so every task ready when the loop yields runs before it goes on.
+      // fc::yield() switches to the most urgent ready context only and lowers that one's priority for good, so a task
+      // ready behind it can lose to the rescheduled loop for another run of messages.  The task asks for the lowest
+      // priority; a scheduler that applied it would run it only once no other task were ready, so the wait ends after
+      // GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS at the latest and the loop goes on in its turn
+      const auto let_ready_tasks_run = []() {
+        try
+        {
+          fc::async([](){}, "message_oriented_connection yield", fc::priority(std::numeric_limits<int>::min()))
+            .wait(fc::milliseconds(GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS));
+        }
+        catch (const fc::timeout_exception&)
+        {
+          // the other tasks had that long
+        }
+      };
       static_assert(GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE % 16 == 0 && GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0,
                     "reads must be whole AES blocks");
       static_assert(sizeof(message_header) <= 16, "a message header must fit in the first AES block");
@@ -226,8 +245,9 @@ namespace graphene { namespace net {
 
           const size_t size_with_padding = 16 * ((sizeof(message_header) + m.size + 15) / 16);
           // the bytes buffered past the header may already hold part of the message, or all of it
-          _message_in_progress = message_in_progress{m.msg_type, m.size, std::min<uint64_t>(buffer_end - buffer_begin, size_with_padding),
-                                                     size_with_padding, last_read_time, last_read_time};
+          const uint64_t bytes_with_header = std::min<uint64_t>(buffer_end - buffer_begin, size_with_padding);
+          _message_in_progress = message_in_progress{m.msg_type, bytes_with_header, bytes_with_header, size_with_padding,
+                                                     last_read_time, last_read_time};
           if (size_with_padding <= read_buffer_size)
           {
             buffer_at_least(size_with_padding);
@@ -277,7 +297,7 @@ namespace graphene { namespace net {
 
           if (!_closed_locally && ++messages_since_last_yield >= messages_between_yields)
           {
-            fc::yield();
+            let_ready_tasks_run();
             messages_since_last_yield = 0;
           }
           // a connection closed by the handler, or by another task while this one yielded, gets no more
@@ -370,21 +390,41 @@ namespace graphene { namespace net {
              elog("Trying to send a message larger than MAX_MESSAGE_SIZE. This probably won't work...");
           total_size_with_padding += 16 * ((sizeof(message_header) + messages_to_send[i].header.size + 15) / 16);
         }
-        std::unique_ptr<char[]> padded_messages(new char[total_size_with_padding]);
-
-        char* next_message = padded_messages.get();
+        // the batch is staged through a buffer of at most one connection buffer, the most stcp_socket encrypts and
+        // writes at a time anyway, rather than copied whole: a message as large as MAX_MESSAGE_SIZE being written to a
+        // peer that reads slowly holds no private copy of itself.  Every write but the last takes a full staging
+        // buffer, and the batch is whole AES blocks, so each write is too
+        static_assert(GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0, "stcp_socket writes whole AES blocks");
+        const size_t staging_size = std::min<size_t>(total_size_with_padding, GRAPHENE_NET_CONNECTION_BUFFER_SIZE);
+        std::unique_ptr<char[]> staging(new char[staging_size]);
+        size_t staged = 0;
+        const auto stage = [&](const char* bytes, size_t byte_count) {
+          while (byte_count > 0)
+          {
+            const size_t taken = std::min(byte_count, staging_size - staged);
+            memcpy(staging.get() + staged, bytes, taken);
+            staged += taken;
+            bytes += taken;
+            byte_count -= taken;
+            if (staged == staging_size)
+            {
+              _sock.write(staging.get(), staged);
+              staged = 0;
+            }
+          }
+        };
+        static const char padding[16] = {};
         for (size_t i = 0; i < message_count; ++i)
         {
           const message_to_write& message_to_send = messages_to_send[i];
           size_t size_of_message_and_header = sizeof(message_header) + message_to_send.header.size;
           size_t size_with_padding = 16 * ((size_of_message_and_header + 15) / 16);
-          memcpy(next_message, (char*)&message_to_send.header, sizeof(message_header));
-          memcpy(next_message + sizeof(message_header), message_to_send.payload, message_to_send.header.size );
-          memset(next_message + size_of_message_and_header, 0, size_with_padding - size_of_message_and_header);
-          next_message += size_with_padding;
+          stage((const char*)&message_to_send.header, sizeof(message_header));
+          stage(message_to_send.payload, message_to_send.header.size);
+          stage(padding, size_with_padding - size_of_message_and_header);
         }
-
-        _sock.write(padded_messages.get(), total_size_with_padding);
+        if (staged > 0)
+          _sock.write(staging.get(), staged);
         _sock.flush();
         _bytes_sent += total_size_with_padding;
         _last_message_sent_time = fc::time_point::now();

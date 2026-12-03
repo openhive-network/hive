@@ -76,8 +76,16 @@ public:
   void queue_transaction( const std::shared_ptr< transaction_flow_control >& trx_ctrl, const lock_type lock = lock_type::boost );
   void determine_encoding_and_accept_transaction( full_transaction_ptr& result, const hive::protocol::signed_transaction& trx,
     std::function< void( bool hf26_auth_fail )> on_full_trx = []( bool ){}, const lock_type lock = lock_type::boost );
-  void push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip = database::skip_nothing );
+  /// Returns whether the accepted transaction is worth relaying to peers (see transaction_flow_control::set_relay());
+  /// with @p hold_unrelayed one that is not is held, to be released later (hive::chain::database::relay_or_hold())
+  bool push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip = database::skip_nothing,
+                         bool hold_unrelayed = false );
   bool push_block( const block_flow_control& block_ctrl, uint32_t skip = database::skip_nothing );
+  /// see hive::chain::sync_block_writer::set_block_release_callback()
+  void set_block_release_callback( std::function< void( const std::shared_ptr< full_block_type >& ) > release );
+  /// Whether the block @p id is stored without its producer signature checked (hive::chain::fork_item::unchecked);
+  /// takes no lock of the state
+  bool is_unchecked_block( const block_id_type& id ) const;
   void push_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );
   // nonblocking version of push_generate_block_request used by queen_plugin
   void queue_generate_block_request( const std::shared_ptr< generate_block_flow_control >& generate_block_ctrl );
@@ -160,8 +168,10 @@ public:
 
   /// The bytes of transactions pending as of the end of the last write queue item; safe to call without a lock from any thread
   uint64_t get_published_pending_transactions_size() const;
-  /// max-mempool-size in bytes
-  uint64_t get_max_mempool_size() const;
+  /// hive::chain::database::get_relay_limit() as of the end of the last write queue item; safe to call without a lock from any thread
+  uint64_t get_published_relay_limit() const;
+  /// The maximum block size as of the end of the last write queue item; safe to call without a lock from any thread
+  uint32_t get_published_maximum_block_size() const;
 
 private:
   std::unique_ptr< detail::chain_plugin_impl, detail::chain_plugin_impl_deleter > my;

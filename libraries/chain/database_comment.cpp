@@ -85,14 +85,7 @@ const comment_object& database::get_comment_for_payout_time( const comment_objec
 
 const comment_cashout_object* database::find_comment_cashout( comment_id_type comment_id ) const
 {
-  const auto& idx = get_index< comment_cashout_index, by_id >();
-  comment_cashout_object::id_type ccid( comment_id );
-  auto found = idx.find( ccid );
-
-  if( found == idx.end() )
-    return nullptr;
-  else
-    return &( *found );
+  return find< comment_cashout_object >( comment_cashout_object::id_type( comment_id ) );
 }
 
 const comment_cashout_ex_object* database::find_comment_cashout_ex( comment_id_type comment_id ) const
@@ -100,12 +93,9 @@ const comment_cashout_ex_object* database::find_comment_cashout_ex( comment_id_t
   if( has_hardfork( HIVE_HARDFORK_0_19 ) )
     return nullptr;
 
-  const auto& idx = get_index< comment_cashout_ex_index, by_id >();
-  comment_cashout_ex_object::id_type ccid( comment_id );
-  auto found = idx.find( ccid );
-
-  FC_ASSERT( found != idx.end() && "by id" );
-  return &( *found );
+  const comment_cashout_ex_object* found = find< comment_cashout_ex_object >( comment_cashout_ex_object::id_type( comment_id ) );
+  FC_ASSERT( found != nullptr && "by id" );
+  return found;
 }
 
 const comment_object& database::get_comment( const comment_cashout_object& comment_cashout ) const

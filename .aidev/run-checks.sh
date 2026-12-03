@@ -2,7 +2,8 @@
 # The step functions are called indirectly, through `step`.
 # shellcheck disable=SC2317,SC2329
 # The checks AIDEV's verification slots run (.aidev/project.yaml), as one junit
-# report per suite: each named step is a test case, its log the failure body.
+# report per suite: each named step is a test case, its log the failure body
+# (ninja's FAILED: blocks first, then the log's tail; .aidev/junit_cases.py).
 #
 #   .aidev/run-checks.sh <suite> <step>[,<step>...]...
 #
@@ -37,6 +38,13 @@
 #                     the generator tests and build the wheel, in the image's generator
 #                     environment; skipped unless the diff changes the openapi
 #                     documentation or the generator, or when an input is missing
+#   - p2p-load        the p2p load harness's own tests (tests/python/functional/p2p_load)
+#                     that need no hived, in the image's test-tools environment;
+#                     skipped unless the diff changes the harness
+#   - p2p-relay       plugin_test's p2p_relay_tests (large transactions relayed across three
+#                     hived nodes in a line), disabled by default so plugin-tests leaves it
+#                     out; skipped unless the diff reaches p2p, the network code or the
+#                     transaction size limits (.aidev/p2p-relay-select.sh)
 #
 # The build's ninja runs as many jobs as the memory left to it allows, 2 GB each
 # (.aidev/build-jobs.sh); HIVE_BUILD_JOBS overrides that.
@@ -172,7 +180,7 @@ step() {
     echo "== $name" >&2
     "$@" > "$log" 2>&1 < /dev/null || rc=$?
     took=$((SECONDS - t0))
-    [ "$rc" -eq 0 ] || tail -40 "$log" >&2
+    [ "$rc" -eq 0 ] || python3 .aidev/junit_cases.py --cause "$log" >&2 || tail -40 "$log" >&2
     echo "== $name: exit $rc after ${took}s" >&2
     record "$cases" "$name" "$rc" "$took" "$log"
     printf '%s\t%s\t%s\n' "$name" "$took" "$rc" >> "$timings"
@@ -220,38 +228,6 @@ sccache_backend() {
 use_webdav() {  # ENDPOINT
     unset SCCACHE_REDIS
     export SCCACHE_WEBDAV_ENDPOINT="$1" SCCACHE_WEBDAV_KEY_PREFIX=hive
-}
-
-# Whether the WebDAV cache at http://HOST[:PORT][/PATH] answers, and answers
-# sccache's reads: sccache before 0.10 (images on ci-base-image before
-# pypa_2_28-pg18-6, such as an older environment.image seed) stats a key with
-# PROPFIND before reading it, and reads nothing (a miss, counted as a cache
-# error) unless a missing key is a 404 and a stored one a non-collection with
-# its getcontentlength. The stored key probed is the one sccache writes when its
-# server starts; a cache that has not stored it yet is taken on the 404 alone.
-webdav_answers() {
-    local rest="${1#http://}" hp path reply
-    hp="${rest%%/*}" path="${rest#"$hp"}"; path="${path%/}"
-    [[ "$hp" == *:* ]] || hp="$hp:80"
-    local at=("${hp%:*}" "${hp##*:}")
-    reply="$(http_reply GET "${at[@]}" "$path/healthz")"
-    [[ "$reply" == "HTTP/"*" 200 "* ]] || return 1
-    reply="$(http_reply PROPFIND "${at[@]}" "$path/hive/.sccache-probe-missing")"
-    if [[ "$reply" != "HTTP/"*" 404 "* ]]; then
-        echo "sccache: the WebDAV cache at $1 does not answer PROPFIND of a missing key with 404 (${reply%%$'\r'*}), so sccache could not read from it; not used"
-        return 1
-    fi
-    reply="$(http_reply PROPFIND "${at[@]}" "$path/hive/.sccache_check")"
-    [[ "$reply" == "HTTP/"*" 404 "* ]] && return 0
-    if [[ "$reply" == *getcontentlength* && "$reply" != *collection* ]]; then return 0; fi
-    echo "sccache: the WebDAV cache at $1 answers PROPFIND of a stored key without its size (${reply%%$'\r'*}), so sccache could not read from it; not used"
-    return 1
-}
-
-http_reply() {  # METHOD HOST PORT PATH: the response's status line, headers and body (4 kB at most), within 3 s
-    timeout 3 bash -c 'exec 3<>"/dev/tcp/$2/$3" &&
-        printf "%s %s HTTP/1.0\r\nHost: %s\r\nDepth: 0\r\n\r\n" "$1" "$4" "$2" >&3 &&
-        head -c 4096 <&3' _ "$@" 2>/dev/null
 }
 
 # The relay's upstream is known only when AIDEV hands the suite the address it
@@ -349,28 +325,55 @@ duplicate_assertion_ids() {  # GENERATED_ASSERT_ID_DIR SINCE_FILE
 }
 
 # The binaries the Dockerfile's build stage installs that an integration script
-# or the image's entrypoint runs, as the instance stage takes them, and any other
-# programs/util tools named: <report dir>/bin.
-hived_binaries() (  # TESTNET (ON|OFF) [UTIL...]
-    local utils=(shared_memory_file_util "${@:2}")
+# or the image's entrypoint runs, as the instance stage takes them: DEST.
+hived_binaries() {  # DEST TESTNET (ON|OFF)
+    build_programs "$1" "$2" hived cli_wallet shared_memory_file_util
+}
+
+# The programs named, hived and cli_wallet from their own directories and any
+# other from programs/util, into DEST, logging the build's wall time.
+build_programs() (  # DEST TESTNET (ON|OFF) PROGRAM...
+    local dest="$1" testnet="$2" p paths=() t0 rc=0
+    shift 2
+    for p in "$@"; do
+        case "$p" in
+            hived|cli_wallet) paths+=("programs/$p/$p") ;;
+            *) paths+=("programs/util/$p") ;;
+        esac
+    done
     sccache_backend
-    configure "$1" || return 1
+    configure "$testnet" || return 1
     sccache --zero-stats > /dev/null 2>&1 || true
-    build_ninja hived cli_wallet "${utils[@]}" || { sccache_hits; return 1; }
+    t0=$SECONDS
+    build_ninja "$@" || rc=$?
+    echo "build: $* in $((SECONDS - t0)) s (exit $rc)"
     sccache_hits
-    mkdir -p "$out/bin" && cp programs/hived/hived programs/cli_wallet/cli_wallet \
-        "${utils[@]/#/programs/util/}" "$out/bin/"
+    [ "$rc" -eq 0 ] || return "$rc"
+    mkdir -p "$dest" && cp "${paths[@]}" "$dest/"
 )
 
 # CI's python_pattern_testnet_tests over cli_wallet_tests, with its per-test and
 # overall timeouts. The tests run from a copy of what pytest reads of tests/python
 # (its pytest.ini and conftest.py), since test-tools writes each module's nodes and
-# wallets beside it, and importing it writes ./generated; the copy stays in the
-# report directory. The test-tools environment is the image's
-# (.aidev/runtime/Dockerfile), HIVE_TEST_TOOLS_VENV overriding it.
-wallet_patterns() (  # a subshell, as build's: it moves into the copy
-    local py="${HIVE_TEST_TOOLS_VENV:-/opt/test-tools-venv}/bin/python3" missing jobs
-    local dir=tests/python/api_tests/python_patterns_tests work="$out/wallet-patterns" tools="$PWD/tests/python/hive-local-tools"
+# wallets beside it, and importing it writes ./generated. The copy and the
+# binaries sit beside the report directory, not in it: every file in that is an
+# artefact, and the nodes leave hundreds (block_log parts, RocksDB files). Only
+# the failed tests' node logs are kept, bounded; the rest goes with the run. The
+# test-tools environment is the image's (.aidev/runtime/Dockerfile),
+# HIVE_TEST_TOOLS_VENV overriding it.
+wallet_patterns() {
+    local work="$out.work" rc=0
+    rm -rf "$work"
+    wallet_patterns_in "$work" || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq "$step_skipped" ] \
+        || keep_failed_node_logs "$out/wallet-patterns.xml" "$work" "$out/wallet-patterns-nodes"
+    rm -rf "$work"
+    return "$rc"
+}
+
+wallet_patterns_in() (  # WORK; a subshell, as build's: it moves into the copy
+    local work="$1" py="${HIVE_TEST_TOOLS_VENV:-/opt/test-tools-venv}/bin/python3" missing jobs
+    local dir=tests/python/api_tests/python_patterns_tests tools="$PWD/tests/python/hive-local-tools"
     export PYTHONDONTWRITEBYTECODE=1
     mkdir -p "$work" && cp -r --parents tests/python/__init__.py tests/python/conftest.py tests/python/pytest.ini \
         tests/python/api_tests/__init__.py "$dir" "$work/" || return 1
@@ -379,15 +382,53 @@ wallet_patterns() (  # a subshell, as build's: it moves into the copy
         echo "test_tools_unavailable: $py cannot import test-tools and its pytest plugins (.aidev/runtime/Dockerfile)"
         return "$step_skipped"
     fi
-    hived_binaries ON get_dev_key || return 1
+    build_programs "$work/bin" ON hived cli_wallet get_dev_key || return 1
     jobs="$test_slots"; [ -f "$jobs" ] && jobs="$(cat "$jobs")"
     cd "$work/$dir" || return 1
-    HIVED_PATH="$out/bin/hived" CLI_WALLET_PATH="$out/bin/cli_wallet" GET_DEV_KEY_PATH="$out/bin/get_dev_key" \
+    HIVED_PATH="$work/bin/hived" CLI_WALLET_PATH="$work/bin/cli_wallet" GET_DEV_KEY_PATH="$work/bin/get_dev_key" \
         TEST_TOOLS_NODE_DEFAULT_WAIT_FOR_LIVE_TIMEOUT=60 \
         PYTHONPATH="$tools:$tools/tests_api${PYTHONPATH:+:$PYTHONPATH}" \
         timeout 720 "$py" -m pytest --timeout=600 -n "$jobs" --junitxml="$out/wallet-patterns.xml" \
         -m "not testnet and not mainnet_5m and not live_mainnet" cli_wallet_tests
 )
+
+# The last 64 KiB of each *.log test-tools left for a test the junit report has
+# failed (its directory is named after the test, parameters and all), outside
+# the nodes' blockchain directories: at most 20 logs of 10 tests, under DEST.
+keep_failed_node_logs() {  # JUNIT WORK DEST
+    [ -f "$1" ] && [ -d "$2" ] || return 0
+    python3 - "$@" <<'PY' || echo "cannot keep the failed tests' node logs" >&2
+import os, sys
+import xml.etree.ElementTree as ET
+
+junit, work, dest = sys.argv[1:]
+failed = []
+for case in ET.parse(junit).iter("testcase"):
+    if case.find("failure") is not None or case.find("error") is not None:
+        name = case.get("name", "")
+        if name and name not in failed:
+            failed.append(name)
+failed = failed[:10]
+kept = 0
+for root, dirs, files in os.walk(work):
+    dirs[:] = sorted(d for d in dirs if d != "blockchain")
+    rel = os.path.relpath(root, work)
+    parts = rel.split(os.sep)
+    if not any(n in parts or n.split("[")[0] in parts for n in failed):
+        continue
+    for f in sorted(files):
+        if not f.endswith(".log") or kept >= 20:
+            continue
+        target = os.path.join(dest, rel, f)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(os.path.join(root, f), "rb") as src:
+            src.seek(max(0, os.fstat(src.fileno()).st_size - 65536))
+            data = src.read()
+        with open(target, "wb") as out:
+            out.write(data)
+        kept += 1
+PY
+}
 
 # CI's hiveio_api_package (scripts/ci-helpers/hiveio_api_package.sh) without the
 # network the suite lacks: generate the package, run the generator tests (CI's
@@ -432,14 +473,59 @@ hiveio_api() (  # a subshell, as build's: it exports the generator environment
     python3 -m pip wheel --no-build-isolation --no-deps --no-index -w "$out/hiveio-api-dist" "$gen/python_api_package"
 )
 
+# The p2p load harness's tests that need no hived (not `testnet`), when the diff
+# changes the harness. They run from a copy of the harness and what the test
+# runner reads of tests/python, as wallet-patterns' do (importing test-tools
+# writes ./generated), in the image's test-tools environment, HIVE_TEST_TOOLS_VENV
+# overriding it.
+p2p_load() (  # a subshell, as build's: it moves into the copy
+    local py="${HIVE_TEST_TOOLS_VENV:-/opt/test-tools-venv}/bin/python3" dir=tests/python/functional/p2p_load
+    local work="$out.p2p-load.work" base changed missing rc=0
+    if ! base="$(diff_base)"; then
+        echo "no_diff_base: none of AIDEV_BASE_REF, AIDEV_IMPLEMENT_BASE_SHA or a merge base with the integration branch resolves"
+        return "$step_skipped"
+    fi
+    changed="$({ git diff --name-only "${base#*=}" -- "$dir"; git ls-files --others --exclude-standard -- "$dir"; } | sort -u)"
+    if [ -z "$changed" ]; then
+        echo "not_selected: the diff from $base changes nothing under $dir/"
+        return "$step_skipped"
+    fi
+    echo "selected by: ${changed//$'\n'/ }"
+    if ! missing="$("$py" -c 'import test_tools, pytest' 2>&1)"; then
+        echo "$missing"
+        echo "test_tools_unavailable: $py cannot import test-tools and pytest (.aidev/runtime/Dockerfile)"
+        return "$step_skipped"
+    fi
+    export PYTHONDONTWRITEBYTECODE=1
+    rm -rf "$work"
+    mkdir -p "$work" && cp -r --parents tests/python/__init__.py tests/python/conftest.py tests/python/pytest.ini \
+        tests/python/functional/__init__.py "$dir" "$work/" || return 1
+    (cd "$work/tests/python" && timeout 300 "$py" -m pytest -p no:cacheprovider --junitxml="$out/p2p-load.xml" \
+        -m "not testnet" functional/p2p_load) || rc=$?
+    rm -rf "$work"
+    return "$rc"
+)
+
+# The selection's output opens the log; a skip's reason stays its last line.
+p2p_relay() {
+    .aidev/p2p-relay-select.sh || return $?
+    boost_test p2p-relay plugin_test --run_test=p2p_relay_tests
+}
+
 bin() {  # NAME: the built test binary
     find "$bld/tests" -name "$1" -type f -perm -u+x -print -quit 2>/dev/null
 }
 
+# Each in a HIVE_TEMPDIR of its own: without one every test binary keeps its
+# chain in /tmp/hive-tmp, and two run at the same time take each other's
+# RocksDB locks.
 boost_test() {  # NAME BINARY [--run_test=...]
-    local name="$1" exe; exe="$(bin "$2")"; shift 2
+    local name="$1" exe tmp rc=0; exe="$(bin "$2")"; shift 2
     [ -n "$exe" ] || { echo "no built $name binary under $bld/tests (did the build step run?)"; return 1; }
-    "$exe" "$@" --log_format=JUNIT --log_sink="$out/$name.xml" --log_level=error --report_level=short
+    tmp="$(mktemp -d -t "$name.XXXXXX")" || return 1
+    HIVE_TEMPDIR="$tmp" "$exe" "$@" --log_format=JUNIT --log_sink="$out/$name.xml" --log_level=error --report_level=short || rc=$?
+    rm -rf "$tmp"
+    return "$rc"
 }
 
 chain_tests() {
@@ -489,10 +575,12 @@ run() {  # STEP
         plugin-api) step plugin-api boost_test plugin-api plugin_test '--run_test=!witness_tests' ;;
         plugin-tests) step plugin-tests plugin_tests ;;
         integration) integration ;;
-        hived-testnet) step hived-testnet hived_binaries ON ;;
-        hived-mainnet) step hived-mainnet hived_binaries OFF ;;
+        hived-testnet) step hived-testnet hived_binaries "$out/bin" ON ;;
+        hived-mainnet) step hived-mainnet hived_binaries "$out/bin" OFF ;;
         wallet-patterns) step wallet-patterns wallet_patterns ;;
         hiveio-api) step hiveio-api hiveio_api ;;
+        p2p-load) step p2p-load p2p_load ;;
+        p2p-relay) step p2p-relay p2p_relay ;;
     esac
 }
 
@@ -546,7 +634,7 @@ for group in "$@"; do
     IFS=, read -ra group_steps <<< "$group"
     for s in "${group_steps[@]}"; do
         case "$s" in
-            build|chain-smoke|chain-tests|plugin-api|plugin-tests|integration|hived-testnet|hived-mainnet|wallet-patterns|hiveio-api) ;;
+            build|chain-smoke|chain-tests|plugin-api|plugin-tests|integration|hived-testnet|hived-mainnet|wallet-patterns|hiveio-api|p2p-load|p2p-relay) ;;
             *) echo "unknown step: $s" >&2; exit 2 ;;
         esac
     done

@@ -1,14 +1,13 @@
-// boost::hash_value for fc::ripemd160 (needed by hashed index of archived comments) is declared in namespace
-// boost, so it is only found when declared before boost hash headers, which database.hpp already pulls in
-// (hive_chain precompiled header hides that, but the file has to compile also without PCH)
-#include <fc/crypto/ripemd160.hpp>
-
 #include <hive/chain/database.hpp>
 #include <hive/chain/detail/state/comment_object_multiindex.hpp>
 
 #include <hive/chain/external_storage/memory_comment_archive.hpp>
 
 namespace hive { namespace chain {
+
+namespace {
+  const char* const ARCHIVE_NAME = "memory_comment_archive";
+}
 
 void memory_comment_archive::on_cashout( uint32_t _block_num, const comment_object& _comment, const comment_cashout_object& _comment_cashout )
 {
@@ -101,14 +100,21 @@ void memory_comment_archive::open()
 {
   // create or find stored LIB and archive set
   auto s = db.get_segment_manager();
-  archive = s->find_or_construct<archive_object_type>( "memory_comment_archive" )( allocator< archive_object_type >( s ) );
+  // the type name of archive_object_type does not spell out its container, so the container type is recorded with it
+  const bool layout_is_recorded = chainbase::verify_container_layout< archive_object_type, archived_comment_index >( *s, ARCHIVE_NAME );
+  archive = layout_is_recorded ? s->find<archive_object_type>( ARCHIVE_NAME ).first : nullptr;
+  if( archive == nullptr )
+  {
+    chainbase::record_container_layout< archive_object_type, archived_comment_index >( *s, ARCHIVE_NAME );
+    archive = s->construct<archive_object_type>( ARCHIVE_NAME )( allocator< archive_object_type >( s ) );
+  }
   FC_ASSERT( db.get_last_irreversible_block_num() == archive->last_irreversible_block_num, "Data range mismatch between database and comment archive" );
     // did you change comment-archive config option? if so, you need to replay
 }
 
 void memory_comment_archive::on_segment_remapped()
 {
-  archive = db.get_segment_manager()->find<archive_object_type>( "memory_comment_archive" ).first;
+  archive = db.get_segment_manager()->find<archive_object_type>( ARCHIVE_NAME ).first;
   FC_ASSERT( archive, "Comment archive is missing from the remapped storage" );
 }
 

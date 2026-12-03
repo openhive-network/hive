@@ -30,7 +30,7 @@ variables:
   BLOCK_LOG_SOURCE_DIR_5M: /blockchain/block_log_5m
 
   # sccache distributed compiler cache (Redis backend on builder-10)
-  SCCACHE_REDIS: "redis://192.168.50.109:6379"
+  SCCACHE_REDIS: "redis://sccache.syncad.com:6379"
   SCCACHE_CACHE_SIZE: "50G"
   BLOCK_LOG_SOURCE_DIR_MIRRORNET_5M: /blockchain/block_log_5m_mirrornet
 
@@ -49,6 +49,12 @@ variables:
 
   # Python 3.14 compatibility - allow PyO3-based packages to build
   PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+
+  # Set to "ON" by hand (Run pipeline) to build and test the shared-library variant (CMake's HIVE_BUILD_SHARED_LIBS)
+  # instead of the static one: the build jobs publish <commit>-shared images (built for the commit, never taken from
+  # the static images' cache, never re-tagged latest/stable/<tag>), and the test jobs run against them. Change
+  # detection, the static linking check and the multiarch (cross) builds stand down; nothing else changes.
+  HIVE_BUILD_SHARED_LIBS: "OFF"
 
   # Set to "true" to run poetry update and test with latest dependency versions
   TEST_WITH_LATEST_DEPENDENCIES: "false"
@@ -104,8 +110,11 @@ prepare_hived_image:
     HIVE_NETWORK_TYPE: mainnet
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for mainnet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -142,6 +151,7 @@ prepare_hived_data:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 cleanup_hived_cache_manual:
   extends: .cleanup_cache_manual_template
@@ -151,6 +161,7 @@ cleanup_hived_cache_manual:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 cleanup_cache_on_hived_builders:
   extends: .cleanup_cache_manual_template
@@ -159,6 +170,7 @@ cleanup_cache_on_hived_builders:
     CLEANUP_PATH_PATTERN: "$DATA_CACHE_HIVE_CLEANUP_PATTERN"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 cleanup_old_hived_cache:
   extends: .cleanup_old_cache_template
@@ -168,6 +180,7 @@ cleanup_old_hived_cache:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 
 testnet_node_build:
@@ -188,8 +201,11 @@ testnet_node_build:
       - "$BINARY_CACHE_PATH"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for testnet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -226,6 +242,7 @@ generate-wax-spec:
     API_TYPE: "jsonrpc"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 mirrornet_node_build:
   stage: build
@@ -242,8 +259,11 @@ mirrornet_node_build:
     HIVE_NETWORK_TYPE: mirrornet
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for mirrornet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -281,6 +301,9 @@ mirrornet_node_build:
     # IMAGE_PATH: "" for mainnet, "/mirrornet" for mirrornet (set per job)
     IMAGE_PATH: ""
   rules:
+    # The shared-library variant has no cross build (scripts/build.sh)
+    - if: '$HIVE_BUILD_SHARED_LIBS == "ON"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_COMMIT_BRANCH == "master"'
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -289,6 +312,7 @@ mirrornet_node_build:
     - when: never
   tags:
     - bigjob
+    - $RUNNER_TRUST
   script:
     - |
       set -euo pipefail
@@ -373,6 +397,7 @@ extended_block_log_creation:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 mirrornet_replay_test:
   extends:
@@ -453,6 +478,7 @@ mirrornet_replay_test:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 .unit_tests_base:
   extends:
@@ -472,6 +498,7 @@ mirrornet_replay_test:
     FF_NETWORK_PER_BUILD: "true"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 chain_test:
   extends: .unit_tests_base
@@ -547,12 +574,12 @@ plugin_test_api:
 # leaves it out; this job names it. It runs on develop, master and tags, and on branches whose
 # changes touch the p2p code or the suite; elsewhere it is manual. Each case is its own process,
 # one at a time: several cases wait for the node's timeouts against the wall clock. The cases are
-# split between two shards by their place in the list, every other case each.
+# split between eight shards by their place in the list, every eighth case each.
 plugin_test_p2p_protocol:
   extends: .unit_tests_base
   parallel:
     matrix:
-      - SHARD: [ "1", "2" ]
+      - SHARD: [ "1", "2", "3", "4", "5", "6", "7", "8" ]
   rules:
     - if: $FORCE_FULL_PIPELINE == "true"
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master"
@@ -582,11 +609,11 @@ plugin_test_p2p_protocol:
       ./hived-testnet-binaries/plugin_test --list_content 2>&1 | awk '
         /^[^ ]/ { suite = $1; sub(/[*:].*/, "", suite); next }
         suite == "p2p_protocol_tests" && /^    [^ ]/ { name = $1; sub(/[*:].*/, "", name); print "p2p_protocol_tests/" name }' |
-        awk -v shard="$SHARD" 'NR % 2 == shard % 2' > p2p_protocol_units.txt
+        awk -v shard="$SHARD" 'NR % 8 == shard % 8' > p2p_protocol_units.txt
       test -s p2p_protocol_units.txt
-    # The 62 cases take ~9 min as separate processes on an idle host, ~5.2 min for shard 1 and
-    # ~4.1 min for shard 2; 12m leaves room for a loaded runner and still lets a wedged case reach
-    # its own UNIT_TIMEOUT.
+    # About 222 cases took 10-12 min per shard as separate processes with four shards, so they run
+    # in eight; 12m leaves room for a loaded runner and still lets a wedged case reach its own
+    # UNIT_TIMEOUT.
     # -k: as in plugin_test_witness, SIGKILL 1m after a missed SIGTERM.
     - timeout -k 1m 12m ./run_chain_tests_parallel.sh ./hived-testnet-binaries/plugin_test 1 p2p_protocol_units.txt "$UNIT_TIMEOUT"
   artifacts:
@@ -607,6 +634,11 @@ static_linking_check:
     - .job-defaults
     - .skip_test_on_docs_only
   stage: test
+  rules:
+    # The shared-library variant links dynamically by design
+    - if: $HIVE_BUILD_SHARED_LIBS == "ON"
+      when: never
+    - !reference [.skip_test_on_docs_only, rules]
   needs:
     - job: prepare_hived_image
       artifacts: true
@@ -637,6 +669,7 @@ static_linking_check:
       $CI_PROJECT_DIR/scripts/check-static-linking.sh "${EXISTING_BINARIES[@]}"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .hived-service: &hived-service
   - name: $HIVED_IMAGE_NAME
@@ -712,6 +745,7 @@ static_linking_check:
     - cd $CI_PROJECT_DIR/tests/python/hive-local-tools
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # The ruff hooks are `language: system`: they run python-test-tools' ruff, so only
 # the static-analysis group (pre-commit) is installed next to it.
@@ -737,6 +771,7 @@ detect_changes:
   extends: .detect_changes
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Quick Test Setup - retrieves cached binaries from previous successful pipeline
 # Runs when QUICK_TEST=true (manual) or TESTS_ONLY=true (auto-detected)
@@ -839,6 +874,7 @@ quick_test_setup:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .beem_tests_base:
   stage: test
@@ -859,6 +895,7 @@ quick_test_setup:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 beem_testnet_tests:
   extends: .beem_tests_base
@@ -918,6 +955,7 @@ hived_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 cli_wallet_extended_tests:
   extends: .simple_pytest_job
@@ -936,6 +974,7 @@ cli_wallet_extended_tests:
     - !reference [.run-pytest, script]
   tags:
     - bigjob
+    - $RUNNER_TRUST
   artifacts:
     expire_in: 2 days
 
@@ -1048,6 +1087,7 @@ test_tools_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 rc_direct_delegations_tests:
   extends: .simple_pytest_job
@@ -1084,6 +1124,7 @@ message_format_testnet_tests:
                wallet_bridge_api_tests ]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 datagen_api_tests:
   stage: test
@@ -1109,6 +1150,7 @@ datagen_api_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 patterns_tests:
   stage: test
@@ -1150,6 +1192,7 @@ patterns_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 transaction_serialization_testnet_tests:
   stage: test
@@ -1165,6 +1208,7 @@ transaction_serialization_testnet_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 python_pattern_mainnet_tests:
   stage: test
@@ -1216,6 +1260,7 @@ python_pattern_mainnet_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 python_pattern_testnet_tests:
   stage: test
@@ -1229,6 +1274,7 @@ python_pattern_testnet_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .message_format_tests:
   stage: test
@@ -1256,6 +1302,7 @@ python_pattern_testnet_tests:
                wallet_bridge_api_tests ]
   tags:
     - bigjob
+    - $RUNNER_TRUST
 
 message_format_mainnet_5m_tests:
   extends:
@@ -1292,6 +1339,7 @@ message_format_mainnet_5m_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 message_format_live_mainnet_tests:
   extends: .message_format_tests
@@ -1325,6 +1373,7 @@ foundation_layer_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 witness_tests:
   stage: test
@@ -1351,6 +1400,7 @@ witness_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 hf28_tests:
   extends: .simple_pytest_job
@@ -1401,6 +1451,7 @@ several_node_restarts_tests:
       - $CI_PROJECT_DIR/data_generated_during_hive_replay/datadir/docker_entrypoint.log
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Compares the number of objects in every index, dumped every 100k blocks of the 5M replay made by prepare_hived_data
 # (hived --dump-memory-details), with the pattern
@@ -1425,6 +1476,7 @@ memory_details_mainnet_5m_tests:
     expire_in: 1 week
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Compares the number of measurements of every item (evaluators, automatic processing, plugin reactions to
 # notifications) collected during the 5M replay made by prepare_hived_data (hived --advanced-benchmark) with the pattern
@@ -1449,6 +1501,7 @@ advanced_benchmark_mainnet_5m_tests:
     expire_in: 1 week
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 artifacts_generation_tests:
   extends:
@@ -1467,6 +1520,7 @@ artifacts_generation_tests:
     - ./test_artifacts_generation.sh "$CI_PROJECT_DIR/$BINARY_CACHE_PATH/hived" "$CI_PROJECT_DIR/$BINARY_CACHE_PATH/block_log_util"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 block_log_util_split_and_merge_block_log_tests:
   extends:
@@ -1485,6 +1539,7 @@ block_log_util_split_and_merge_block_log_tests:
     - ./test_block_log_util_split_and_merge_block_log.sh "$BLOCK_LOG_UTIL_TESTNET_PATH"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 recovery_tests:
   extends: .simple_pytest_job
@@ -1527,6 +1582,7 @@ operation_tests:
                      witness_ops_tests ]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 comment_cashout_tests:
   stage: test
@@ -1550,6 +1606,7 @@ comment_cashout_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 test-wax-spec-package:
   extends: .node_based_job_base
@@ -1610,9 +1667,16 @@ test-wax-spec-package:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 Trigger-full-mirrornet-conversion:
   stage: deploy
+
+  # Global variables reach a child pipeline as pipeline variables, which outrank the protected
+  # instance variable RUNNER_TRUST=trusted: ccc's global RUNNER_TRUST="untrusted" default would
+  # send the child's protected jobs to untrusted runners. The child defines its own variables.
+  inherit:
+    variables: false
 
   variables:
     MIRRORNET_IMAGE: "$HIVED_IMAGE_NAME"
@@ -1666,6 +1730,7 @@ deploy-wax-spec-dev-package:
       artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 deploy-wax-spec-production-public-npm:
   extends: .registry_npmjs_org_deploy_package_template
@@ -1696,6 +1761,7 @@ deploy-wax-spec-production-public-npm:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 authority_tests:
   extends: .simple_pytest_job
@@ -1728,6 +1794,7 @@ deploy_hiveio_api_to_pypi:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 generate_testing_block_logs:
   stage: build
@@ -1784,6 +1851,7 @@ generate_testing_block_logs:
       - $TESTING_BLOCK_LOGS_DIR/checksums/
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 build_combined_testing_block_logs_image:
   stage: build
@@ -1817,6 +1885,7 @@ build_combined_testing_block_logs_image:
       dotenv: testing_block_log_latest_version.env
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 universal_block_log_tests:
   stage: test
@@ -1839,6 +1908,7 @@ universal_block_log_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # The colony_tests nodes load the builder they run on enough to starve the cases of
 # plugin_test_witness and plugin_test_p2p_protocol that time block production and peer timeouts
@@ -1876,6 +1946,18 @@ colony_tests_after_real_time_unit_tests:
           artifacts: false
         - job: "plugin_test_p2p_protocol: [2]"
           artifacts: false
+        - job: "plugin_test_p2p_protocol: [3]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [4]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [5]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [6]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [7]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [8]"
+          artifacts: false
       when: always
     - if: $DOCS_ONLY == "true"
       when: never
@@ -1888,6 +1970,7 @@ colony_tests_after_real_time_unit_tests:
     - echo "The plugin_test_witness shards, and plugin_test_p2p_protocol where it runs on its own, have ended"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .colony_tests:
   stage: test
@@ -1914,6 +1997,7 @@ colony_tests_after_real_time_unit_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 colony_tests:
   extends: .colony_tests
@@ -1946,6 +2030,7 @@ colony_tests:
     - when: always
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 colony_tests_after_parallel_cases:
   extends: .colony_tests_gate
@@ -2071,6 +2156,7 @@ build_openapi_spec_image:
       fi
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 exchange_node_block_log_pruning_test:
   extends: .docker_image_builder_job
@@ -2095,6 +2181,7 @@ exchange_node_block_log_pruning_test:
   - when: on_success
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # The docker entrypoint's snapshot bootstrap, its refusals (exit code 78) and
 # shared_memory_file_util, run against the testnet image.
@@ -2124,3 +2211,4 @@ snapshot_bootstrap_tests:
     expire_in: 1 week
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST

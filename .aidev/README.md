@@ -25,6 +25,16 @@ parallelism from a file GNU parallel re-reads as each unit ends), and the log sa
 `== <step>: now N test processes`. On INT or TERM (the slot wall) the script stops
 every step still running and the test processes under it.
 
+A failing step's junit case carries its cause first (`.aidev/junit_cases.py`,
+tested by `.aidev/tests/junit_cases_test.sh`): each of ninja's `FAILED:` lines with
+the failed command's output (the compiler error) and the command itself, shortened,
+then the last 80 lines of the step's log; the first `FAILED:` line is also appended
+to the failure message. A step with no `FAILED:` line (a test step) carries the tail
+alone, as before, and the test binary's own junit report names its failing cases.
+The cause comes first so that a reader keeping only the start of the text (AIDEV
+stores the start of a failure's text) still sees it; the step's output on failure
+is the same text.
+
 | Step | What |
 |---|---|
 | `build` | configure and build the testnet `chain_test` and `plugin_test` with CI's cmake arguments, and `operations_description.json` (`<build>/bin`, as CI's `testnet_node_build` exports it) |
@@ -33,21 +43,26 @@ every step still running and the test processes under it.
 | `plugin-api` | `plugin_test` without `witness_tests` (CI's `plugin_test_api`) |
 | `plugin-tests` | all of `plugin_test` (CI's `plugin_test_api` + `plugin_test_witness` + `plugin_test_p2p_protocol`) in parallel: the suites other than `witness_tests` and `p2p_protocol_tests` as one process, each case of those two as its own |
 | `integration` | off unless `HIVE_AIDEV_INTEGRATION=1`; the `tests/integration` scripts the diff selects, each against a hived image built from the checkout (below) |
-| `hived-testnet`, `hived-mainnet` | `hived`, `cli_wallet` and `shared_memory_file_util` with CI's arguments, into `<report dir>/bin` (what `integration` builds an image from) |
-| `wallet-patterns` | the cli_wallet Python pattern tests (CI's `python_pattern_testnet_tests`) against the testnet `hived`, `cli_wallet` and `get_dev_key` it builds as `hived-testnet` does (below) |
+| `hived-testnet`, `hived-mainnet` | `hived`, `cli_wallet` and `shared_memory_file_util` with CI's arguments, into `<report dir>/bin` (what `integration` builds an image from; its `hived-*` suites' directories are not declared artefacts) |
+| `wallet-patterns` | the cli_wallet Python pattern tests (CI's `python_pattern_testnet_tests`) against the testnet `hived`, `cli_wallet` and `get_dev_key` it builds with `hived-testnet`'s arguments (below) |
 | `hiveio-api` | when the diff changes the openapi documentation or the generator: generate the hiveio_api package, run the generator tests and build the wheel (CI's `hiveio_api_package`, offline; below) |
+| `p2p-load` | when the diff changes the p2p load harness (`tests/python/functional/p2p_load`): its tests that need no hived (`-m "not testnet"`), in the image's test-tools environment |
+| `p2p-relay` | when the diff reaches p2p, the network code or the transaction size limits: `plugin_test --run_test=p2p_relay_tests`, large transactions relayed across three hived nodes (below) |
 
 | Slot | Steps |
 |---|---|
-| quick | build, chain-smoke, plugin-api |
-| full | suite `default`: build, then chain-tests, plugin-tests and hiveio-api at the same time; suite `integration`: integration (off; below); suite `wallet_patterns`: wallet-patterns, when the diff reaches the wallet (below) |
-| baseline | build, then chain-tests, plugin-tests and hiveio-api at the same time |
+| quick | p2p-load, build, chain-smoke, plugin-api |
+| full | suite `default`: build, then chain-tests, plugin-tests, hiveio-api and p2p-relay at the same time; suite `integration`: integration (off; below); suite `wallet_patterns`: wallet-patterns, when the diff reaches the wallet (below) |
+| baseline | build, then chain-tests, plugin-tests, hiveio-api and p2p-relay at the same time |
 | canary | build, chain-smoke, plugin-api |
+
+In `quick`, `canary` and `coverage`, `chain-smoke` and `plugin-api` run at the same
+time after `build` (`build chain-smoke,plugin-api`).
 
 Each suite of `full` and `baseline` declares `memory:`, what AIDEV reserves on the
 host for one run until it has measured the suite's own runs (the suite's container
 is capped a headroom above it, 1.25× by default): `full`'s `default` and `baseline`
-40g, `full`'s `integration` 12g (52g together), `full`'s `wallet_patterns` 16g (after
+28g, `full`'s `integration` 12g (40g together), `full`'s `wallet_patterns` 16g (after
 `default`, never beside it). `quick`, `canary` and `coverage` declare 24g, 12
 build jobs: priced from their own runs instead, they were capped near what a build
 at one job peaks at (~2 GB, 2.5 GB with the headroom), which left the next build
@@ -56,7 +71,12 @@ for `full` and `baseline`: over 14 `run_full_tests` runs
 (2026-10-13/14, before the integration suite was on), the pull host's free memory
 fell by 6-14 GB on steem-11 (32 threads) and up to 35 GB on steem-3 and steem-5
 (48 threads), host-wide samples ~30 s apart. The peak is the build, `ninja -j nproc`
-uncapped, so it grows with the host's threads. `integration` was not measured: it
+uncapped, so it grows with the host's threads. Since the build's jobs follow its
+memory, `default` peaked at 22-23.6 GB (hive-simple workflows 1199-1227,
+2026-11-23/24), so it and `baseline` declare 28g and plan 2560 MB a build job
+(`HIVE_BUILD_JOB_MEMORY_MB`): under a 35 GiB cap (1.25x) that is 13 jobs, and a cold
+build (no compiler cache hits) peaked at 23 GiB in ~580 s, where 2048 MB a job
+would be 17 jobs peaking at 29 GiB in ~490 s (steem-3, 2026-11-25). `integration` was not measured: it
 is estimated as one hived build at a time (`hived-testnet`, `hived-mainnet`, mostly
 compiler-cache hits, then the hived link) and then the scripts' nodes (a 5.1M-block
 mainnet sync, testnet nodes at 128M `shared-file-size`). Its builds and nodes are
@@ -67,7 +87,8 @@ and this figure stays its price.
 when run without the suites before it (it passes in the full `!witness_tests` order, as in CI).
 `witness_tests` and `p2p_protocol_tests` cases are: each gets its own data directory
 (`HIVE_TEMPDIR`) and its p2p node listens on no fixed port. `p2p_protocol_tests` is disabled
-by default, so `!witness_tests` (and `plugin-api`) leaves it out.
+by default, so `!witness_tests` (and `plugin-api`) leaves it out; so is `p2p_relay_tests`, which
+only `p2p-relay` runs.
 
 ## Wallet pattern tests
 
@@ -87,12 +108,19 @@ worker per `HIVE_TEST_JOBS`, junit in
   shapes the wallet prints) or the patterns; else it prints the paths that selected
   it. `.aidev/tests/wallet_patterns_select_test.sh` tests it in a scratch repository.
 - **Its own build.** A suite's container keeps nothing of another's, so the step
-  builds `hived`, `cli_wallet` and `get_dev_key` (the `hived-testnet` targets and
-  the key tool, with CI's testnet cmake arguments and the same `/home/hived` paths)
-  and finds `default`'s objects in the compiler cache (380 of 429 compiles hit on
-  steem-5: ~4 min, then ~1 min of tests). It needs the stack's relay for that
-  cache, so it runs after `default` rather than `concurrent`ly; its 900 s timeout
-  and `default`'s 1500 s share `run_full_tests`' 2400 s.
+  builds `hived`, `cli_wallet` and `get_dev_key` (with CI's testnet cmake arguments
+  and the same `/home/hived` paths). 795 of their 801 compiles are `default`'s,
+  which `default`'s build has just put in the compiler cache however cold it found
+  it; the other 6 (the wallet library and the three programs' mains) take 65 s
+  cold at 6 jobs, the container peaking at 7.4 GB. With 797 of 801 hits the build
+  took 180 s and the step 251 s with its ~1 min of tests (steem-3, 2026-12-01);
+  fully warm, ~150 s (2026-11-25). The log's `build:`
+  lines give the job count and the build's wall time. It builds no
+  `shared_memory_file_util` (`hived-testnet` does): `default` never compiles it,
+  so after a header change it compiled alone for 602 s at 11.9 GB and timed the
+  suite out (#1269). It needs the stack's relay for that cache, so it runs after
+  `default` rather than `concurrent`ly; its 900 s timeout and `default`'s 1500 s
+  share `run_full_tests`' 2400 s.
 - **The test-tools environment is the image's.** The suite has no network, so
   `.aidev/runtime/Dockerfile` installs, into `/opt/test-tools-venv`, the main group
   of `tests/python/hive-local-tools/poetry.lock` (test-tools, wax, beekeepy,
@@ -106,8 +134,14 @@ worker per `HIVE_TEST_JOBS`, junit in
 - **Out of the checkout.** test-tools writes each module's nodes and wallets in a
   `generated_during_*` directory beside it, so the step copies the tests (with
   `tests/python`'s `pytest.ini` and `conftest.py`) to
-  `test-results/full-wallet-patterns/wallet-patterns/` and runs them there; the
-  nodes' logs stay in that copy.
+  `test-results/full-wallet-patterns.work/`, beside the declared report directory
+  rather than in it, builds the binaries into it and runs the tests there. Every
+  file in the report directory is an artefact, and the nodes leave hundreds
+  (block_log parts, RocksDB files), so the copy goes when the step ends; when
+  tests fail, the last 64 KiB of the failed tests' node logs (at most 20 logs of
+  10 tests, none from `blockchain/`) are kept in
+  `test-results/full-wallet-patterns/wallet-patterns-nodes/`, beside the junit
+  report and the step's log.
 
 To run it by hand, in the checks' image as in "The compiler cache" below:
 `.aidev/run-checks.sh full-wallet-patterns wallet-patterns`.
@@ -152,6 +186,32 @@ and plugin-tests, sharing their test processes:
 To run it by hand, in the checks' image as in "The compiler cache" below, after a
 `build`: `.aidev/run-checks.sh full hiveio-api`.
 
+## The large-transaction relay test
+
+`plugin_test`'s `p2p_relay_tests/large_transactions_relayed_across_three_nodes` runs three
+hived nodes in one process, in a line A - B - C on loopback (peer advertising off, so C
+reaches A only through B), on a chain whose only witness, producing on C, votes blocks of
+`HIVE_MAX_BLOCK_SIZE`. It submits to A three transfers needing 4720 signatures each (the
+authority of `rc_tests`' `rc_multisig_recover_account`, over 300 kB a transaction, signed
+once) and a comment over the 1 MiB send queue limit, and checks that B and C each applied
+every one of them as a transaction from its peer (C before any block held it), that A
+received them back in blocks, and that no node logged a send queue overflow or lost a peer. It is
+what would have caught the oversized-reply disconnect of #1225 between real nodes.
+
+- **Change-scoped.** `full`'s `default` suite (and `baseline`) runs it in its `p2p-relay`
+  step, beside chain-tests and plugin-tests, from the build those already use, when
+  `.aidev/p2p-relay-select.sh` selects it: the diff (the same base as `hiveio-api`)
+  changes `libraries/net/`, `libraries/plugins/p2p/` or the test, or changes a size
+  limit (`HIVE_MAX_BLOCK_SIZE`, `HIVE_MAX_TRANSACTION_SIZE`, `HIVE_MIN_BLOCK_SIZE_LIMIT`
+  in `config.hpp`, the transaction size check in `database.cpp`). Otherwise the step is
+  skipped as `not_selected` in under a second. `.aidev/tests/p2p_relay_select_test.sh`
+  tests the selection in a scratch repository.
+- **Disabled by default** in `plugin_test`, so `plugin-tests`, `plugin-api` and CI's
+  plugin test jobs leave it out.
+
+To run it by hand, in the checks' image as in "The compiler cache" below, after a
+`build`: `.aidev/run-checks.sh full p2p-relay`.
+
 ## Integration scripts
 
 The docker-based scripts in `tests/integration/` run in GitLab CI, and in the
@@ -192,7 +252,8 @@ which run as root, get a copy of its tracked files at that path: a root-owned
 `autom4te.cache` there would fail `default`'s build.
 
 Each build's ninja runs `min(nproc, usable memory / HIVE_BUILD_JOB_MEMORY_MB)`
-jobs (at least 1; 2048 MB per job by default), the usable memory being the
+jobs (at least 1; 2048 MB per job by default, 2560 MB in `full`'s `default` and
+`baseline`), the usable memory being the
 container's cgroup limit less its usage, else the host's `MemAvailable`, and
 `-l nproc`; the step's log says `build: N jobs (...)`. `HIVE_BUILD_JOBS`
 overrides the count (`.aidev/build-jobs.sh`, tested by
@@ -293,7 +354,9 @@ so the run tries it and measures it, bounded by its deadline.
 For each network a selected script needs (testnet for the snapshot bootstrap,
 mainnet for the exchange node), the step builds the binaries in the checks'
 image with CI's paths and cmake arguments on the host's network, where sccache
-uses CI's Redis if it answers and a local cache otherwise; then the
+uses the site's WebDAV cache (`AIDEV_SCCACHE_WEBDAV_ENDPOINT`, passed through)
+if it answers, else CI's Redis if that does, else a local cache; the plan's
+compiler cache is warm when either answers. Then the
 `Dockerfile`'s `instance` stage around them (its `build` stage replaced through
 `--build-context`). Its base is the registry's `minimal-runtime:${CI_IMAGE_TAG}`,
 unless the diff changes a line above the `build` stage or a file the runtime
@@ -406,7 +469,7 @@ docker run -d --rm --name hive-sccache --network hive-checks --network-alias scc
     alpine/socat:1.8.0.3 TCP-LISTEN:6379,fork,reuseaddr TCP:192.168.50.109:6379
 docker run --rm --network hive-checks --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
     "$(grep -o 'registry[^"]*aidev-tests@sha256:[0-9a-f]*' .aidev/project.yaml)" \
-    .aidev/run-checks.sh quick build chain-smoke plugin-api
+    .aidev/run-checks.sh quick build chain-smoke,plugin-api
 ```
 
 ## The test runtime image (`runtime/`)

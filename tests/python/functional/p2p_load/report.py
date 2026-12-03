@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import statistics
 from collections import defaultdict
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from python.functional.p2p_load import analysis
@@ -26,6 +27,7 @@ def summarize(
     """
     meta = run.meta
     threshold = full_txs if full_txs is not None else meta["tpb"] * 9 // 10
+    trouble = analysis.peer_trouble(run)
     return {
         "run": run.name,
         "label": meta.get("label", ""),
@@ -34,7 +36,13 @@ def summarize(
             key: meta.get(key)
             for key in ("topology", "tpb", "colonies", "relays", "netem_ms", "late_observer_blocks", "mix", "binaries")
         }
-        | {"colony_mixes": meta.get("colony_mixes", {}), "colony_late_blocks": meta.get("colony_late_blocks", {})},
+        | {
+            "colony_mixes": meta.get("colony_mixes", {}),
+            "colony_late_blocks": meta.get("colony_late_blocks", {}),
+            "hived_options": meta.get("hived_options", []),
+            "oversized_txs": meta.get("oversized_txs", 0),
+            "oversized_tx_bytes": meta.get("oversized_tx_bytes"),
+        },
         "p2p_parameters": {
             "given": meta["p2p_parameters"]["given"],
             "unsupported": meta["p2p_parameters"]["unsupported"],
@@ -55,6 +63,8 @@ def summarize(
         "p2p_counters": analysis.p2p_counters(run),
         "fast_confirms": analysis.fast_confirms(run),
         "irreversibility_lag": analysis.irreversibility_lag(run),
+        "peer_trouble": trouble,
+        "oversized": analysis.oversized_transactions(run, trouble),
         "late_observer": meta.get("late_observer"),
         "timings": meta.get("timings"),
         "replay": meta.get("replay"),
@@ -109,6 +119,7 @@ def _format_counters(role: str, counters: dict[str, Any] | None) -> list[str]:
             f"{requests['byte_cap_bound']:.0f} ({_fmt(requests['byte_cap_bound_pct'], 1)}%)"
         ),
         *_format_withholding(counters.get("withholding"), indent),
+        *_format_block_fetching(counters.get("block_fetching"), indent),
     ]
 
 
@@ -118,10 +129,16 @@ def _format_withholding(withholding: dict[str, float] | None, indent: str) -> li
     return [
         (
             f"{indent}withholding {withholding['not_available_answers']:.0f} not available, "
-            f"{withholding['busy_answers']:.0f} busy, {withholding['late_block_copies']:.0f} late block copies, "
+            f"{withholding['busy_answers']:.0f} busy, "
             f"{withholding['strikes']:.0f} strikes, {withholding['disconnects']:.0f} disconnects for strikes"
         )
     ]
+
+
+def _format_block_fetching(block_fetching: dict[str, float] | None, indent: str) -> list[str]:
+    if block_fetching is None:
+        return []
+    return [f"{indent}block fetching {block_fetching['late_block_copies']:.0f} late block copies"]
 
 
 def _format_all_counters(summary: dict[str, Any]) -> list[str]:
@@ -146,6 +163,48 @@ def _format_fast_confirms(summary: dict[str, Any]) -> list[str]:
     lines.extend(
         f"   head-LIB {role:10} median {lag['median']:g} max {lag['max']} over {lag['blocks']} blocks"
         for role, lag in summary["irreversibility_lag"].items()
+    )
+    return lines
+
+
+def _trouble_text(counts: dict[str, int] | None) -> str:
+    if counts is None:
+        return "- (no loaded window in its logs)"
+    return (
+        f"{counts['disconnects']} disconnects, {counts['request_timeouts']} request timeouts, "
+        f"{counts['items_expired']} expired fetches, {counts['send_queue_exceeded']} send queue overflows"
+    )
+
+
+def _format_peer_trouble(summary: dict[str, Any]) -> list[str]:
+    troubled = {role: counts for role, counts in summary["peer_trouble"].items() if counts and any(counts.values())}
+    if not troubled:
+        return ["   peer trouble: none over the loaded window"]
+    return [f"   peer trouble {role:10} {_trouble_text(counts)}" for role, counts in troubled.items()]
+
+
+def _format_oversized(oversized: dict[str, Any] | None) -> list[str]:
+    if oversized is None:
+        return []
+    lines = [
+        (
+            f"   oversized txs: {oversized['included']}/{len(oversized['transactions'])} included, from "
+            f"{' -> '.join(oversized['path'])} (maximum_block_size {oversized['maximum_block_size']})"
+        )
+    ]
+    for tx in oversized["transactions"]:
+        if tx["error"] is not None:
+            outcome = f"NOT BROADCAST: {tx['error']}"
+        elif tx["block"] is None:
+            outcome = "NOT INCLUDED by the run's end"
+        else:
+            outcome = f"in block {tx['block']}, {tx['included_after_s']:.1f} s after its broadcast"
+        lines.append(
+            f"   oversized tx {tx['index']} {_fmt(tx['bytes'])} B {tx['id'] or '-'} "
+            f"broadcast at block {_fmt(tx['broadcast_block'])}: {outcome}"
+        )
+    lines.extend(
+        f"   oversized path {role:10} {_trouble_text(counts)}" for role, counts in oversized["path_trouble"].items()
     )
     return lines
 
@@ -246,7 +305,8 @@ def format_summary(summary: dict[str, Any], min_thread_pct: float = 2.0) -> str:
             f", left out (unknown to the binary) {summary['p2p_parameters']['unsupported']}"
             if summary["p2p_parameters"]["unsupported"]
             else ""
-        ),
+        )
+        + "".join(f"\n   hived option {role}: {key} = {value}" for role, key, value in setup["hived_options"]),
         (
             f"   blocks {rates['blocks']} loaded: included {rates['included_tx_s']:.0f} tx/s, "
             f"received {rates['received_tx_s']:.0f} tx/s, median {rates['txs_per_block_median']:.0f} tx/block"
@@ -300,6 +360,8 @@ def format_summary(summary: dict[str, Any], min_thread_pct: float = 2.0) -> str:
         lines.append("   relay: no sampled transaction timestamps in the logs")
     lines.extend(_format_all_counters(summary))
     lines.extend(_format_fast_confirms(summary))
+    lines.extend(_format_peer_trouble(summary))
+    lines.extend(_format_oversized(summary["oversized"]))
     if summary["late_observer"]:
         lines.append(f"   late observer: {summary['late_observer']}")
     lines.extend(_format_timings(summary))
@@ -362,8 +424,22 @@ def _comparison_rows(summaries: list[dict[str, Any]]) -> dict[str, Callable[[dic
         (fc["median_ms"] for fc in s["fast_confirms"].values() if fc["median_ms"] is not None), default=None
     )
     rows["largest head-LIB"] = lambda s: max((lag["max"] for lag in s["irreversibility_lag"].values()), default=None)
+    for kind in ("disconnects", "request_timeouts", "send_queue_exceeded"):
+        rows[f"peer {kind.replace('_', ' ')} (all nodes)"] = partial(_total_trouble, kind=kind)
+    if any(s["oversized"] for s in summaries):
+        rows["oversized txs included"] = lambda s: (s["oversized"] or {}).get("included")
+        rows["slowest oversized tx inclusion s"] = _slowest_oversized
     rows["driver wall s"] = lambda s: (s["timings"] or {}).get("total_s")
     return rows
+
+
+def _total_trouble(summary: dict[str, Any], kind: str) -> int:
+    return sum(counts[kind] for counts in summary["peer_trouble"].values() if counts)
+
+
+def _slowest_oversized(summary: dict[str, Any]) -> float | None:
+    after = [tx["included_after_s"] for tx in (summary["oversized"] or {}).get("transactions", [])]
+    return max((s for s in after if s is not None), default=None)
 
 
 def _busy(summary: dict[str, Any]) -> bool:

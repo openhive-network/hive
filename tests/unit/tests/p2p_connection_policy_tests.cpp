@@ -4,6 +4,7 @@
 
 #include <vector>
 
+using graphene::net::accept_failure_log;
 using graphene::net::active_connection_limits;
 using graphene::net::active_connection_state;
 using graphene::net::active_connection_verdict;
@@ -18,6 +19,7 @@ using graphene::net::judge_active_connection;
 using graphene::net::judge_handshaking_connection;
 using graphene::net::next_fetch_pass;
 using graphene::net::pending_transaction_pool_size;
+using graphene::net::record_accept_failure;
 using graphene::net::transaction_fetch_gate;
 using graphene::net::transaction_fetch_window;
 
@@ -69,10 +71,10 @@ item_id transaction( uint8_t n )
   return item_id( graphene::net::trx_message_type, hash );
 }
 
-/// pool sizes against a max-mempool-size of 300 bytes, whose gate threshold is 100
-const pending_transaction_pool_size pool_below_threshold{ 0, 300 };
-const pending_transaction_pool_size pool_at_threshold{ 100, 300 };
-const pending_transaction_pool_size pool_over_threshold{ 200, 300 };
+/// pool sizes against a gate threshold of 100 bytes
+const pending_transaction_pool_size pool_below_threshold{ 0, 100 };
+const pending_transaction_pool_size pool_at_threshold{ 100, 100 };
+const pending_transaction_pool_size pool_over_threshold{ 200, 100 };
 
 } // namespace
 
@@ -156,14 +158,46 @@ BOOST_AUTO_TEST_CASE( handshaking_connection_verdicts )
 {
   const fc::microseconds inactivity = fc::seconds( 5 );
   const fc::microseconds deadline = fc::seconds( 15 );
-  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 16 ), seconds_ago( 0 ), seconds_ago( 0 ) }, now, inactivity, deadline ) ==
+  const fc::microseconds key_exchange = fc::seconds( 1 );
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 16 ), seconds_ago( 0 ), seconds_ago( 0 ) }, now, inactivity, deadline, key_exchange ) ==
                handshaking_connection_verdict::past_deadline );
-  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 10 ), seconds_ago( 6 ), seconds_ago( 6 ) }, now, inactivity, deadline ) ==
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 10 ), seconds_ago( 6 ), seconds_ago( 6 ) }, now, inactivity, deadline, key_exchange ) ==
                handshaking_connection_verdict::inactive );
-  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 10 ), seconds_ago( 6 ), seconds_ago( 1 ) }, now, inactivity, deadline ) ==
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 10 ), seconds_ago( 6 ), seconds_ago( 1 ) }, now, inactivity, deadline, key_exchange ) ==
                handshaking_connection_verdict::keep );
-  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 4 ), seconds_ago( 4 ), seconds_ago( 4 ) }, now, inactivity, deadline ) ==
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 4 ), seconds_ago( 4 ), seconds_ago( 4 ) }, now, inactivity, deadline, key_exchange ) ==
                handshaking_connection_verdict::keep );
+}
+
+/// An inbound connection still in its key exchange is closed once the key exchange timeout passes, well before the
+/// inactivity timeout, whatever we sent it; the deadline still comes first
+BOOST_AUTO_TEST_CASE( handshaking_connection_without_key )
+{
+  const fc::microseconds inactivity = fc::seconds( 5 );
+  const fc::microseconds deadline = fc::seconds( 15 );
+  const fc::microseconds key_exchange = fc::seconds( 1 );
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 2 ), seconds_ago( 2 ), seconds_ago( 0 ), true }, now, inactivity, deadline, key_exchange ) ==
+               handshaking_connection_verdict::no_key );
+  BOOST_CHECK( judge_handshaking_connection( { now - fc::milliseconds( 500 ), seconds_ago( 0 ), seconds_ago( 0 ), true }, now, inactivity, deadline, key_exchange ) ==
+               handshaking_connection_verdict::keep );
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 2 ), seconds_ago( 2 ), seconds_ago( 0 ), false }, now, inactivity, deadline, key_exchange ) ==
+               handshaking_connection_verdict::keep );
+  BOOST_CHECK( judge_handshaking_connection( { seconds_ago( 16 ), seconds_ago( 16 ), seconds_ago( 16 ), true }, now, inactivity, deadline, key_exchange ) ==
+               handshaking_connection_verdict::past_deadline );
+}
+
+/// The first failed accept is logged, then at most one an interval, with the failures since the last one logged
+BOOST_AUTO_TEST_CASE( accept_failures_logged_at_most_once_an_interval )
+{
+  const fc::microseconds interval = fc::seconds( 60 );
+  accept_failure_log log;
+  BOOST_CHECK_EQUAL( record_accept_failure( log, now, interval ), 1u );
+  for( int i = 1; i <= 599; ++i )
+    BOOST_CHECK_EQUAL( record_accept_failure( log, now + fc::milliseconds( 100 * i ), interval ), 0u );
+  BOOST_CHECK_EQUAL( record_accept_failure( log, now + fc::seconds( 60 ), interval ), 600u );
+  BOOST_CHECK_EQUAL( record_accept_failure( log, now + fc::seconds( 61 ), interval ), 0u );
+  // a failure long after the last one logged is logged at once
+  BOOST_CHECK_EQUAL( record_accept_failure( log, now + fc::seconds( 3600 ), interval ), 2u );
 }
 
 /// The breaker override is due only once the head is known and has not advanced for more than 60 s
@@ -175,10 +209,13 @@ BOOST_AUTO_TEST_CASE( breaker_stall_override_due_after_a_minute_of_no_progress )
   BOOST_CHECK( !breaker_stall_override_due( 100, fc::time_point(), now ) );
 }
 
-/// A peer's window is closed while its fetching is inhibited or the transactions in flight are at the cap
+/// A peer's window is closed while its fetching is inhibited or the transactions in flight are at the cap, and below
+/// the cap holds no more than the room left under it
 BOOST_AUTO_TEST_CASE( transaction_fetch_window_closed_by_inhibition_and_in_flight_cap )
 {
-  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9999, 10000, 400 ), 400u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9999, 10000, 400 ), 1u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9000, 10000, 400 ), 400u );
+  BOOST_CHECK_EQUAL( transaction_fetch_window( false, 9700, 10000, 400 ), 300u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( false, 10000, 10000, 400 ), 0u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( false, 20000, 10000, 400 ), 0u );
   BOOST_CHECK_EQUAL( transaction_fetch_window( true, 0, 10000, 400 ), 0u );

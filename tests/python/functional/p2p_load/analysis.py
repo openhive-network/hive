@@ -362,7 +362,7 @@ def _loaded_period(run: Run, role: str) -> tuple[float, float] | None:
     return (logged[nums[0]], logged[nums[-1]]) if len(nums) >= 2 else None
 
 
-_WITHHOLDING_COUNTS = ("not_available_answers", "busy_answers", "late_block_copies", "strikes", "disconnects")
+_WITHHOLDING_COUNTS = ("not_available_answers", "busy_answers", "strikes", "disconnects")
 
 
 def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
@@ -383,8 +383,9 @@ def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
     }
     completions = total("handoff", "completions")
     requests = total("transaction_requests", "requests")
-    # binaries that predate the group log none
+    # binaries that predate a group log none
     withholding_reports = [r for r in reports if "withholding" in r]
+    block_fetching_reports = [r for r in reports if "block_fetching" in r]
     return {
         "reports": len(reports),
         "seconds": secs,
@@ -422,6 +423,11 @@ def _counter_totals(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "withholding": (
             {key: sum(float(r["withholding"][key]) for r in withholding_reports) for key in _WITHHOLDING_COUNTS}
             if withholding_reports
+            else None
+        ),
+        "block_fetching": (
+            {"late_block_copies": sum(float(r["block_fetching"]["late_block_copies"]) for r in block_fetching_reports)}
+            if block_fetching_reports
             else None
         ),
     }
@@ -500,3 +506,55 @@ def irreversibility_lag(run: Run) -> dict[str, dict[str, Any]]:
         if lags:
             out[role] = {"blocks": len(lags), "median": statistics.median(lags), "max": max(lags)}
     return out
+
+
+def peer_trouble(run: Run) -> dict[str, dict[str, int] | None]:
+    """
+    Per node, its peer trouble over the loaded window (see node_logs.peer_trouble): lost peers, request timeouts,
+    expired fetches and send queue overflows. None for a node whose logs do not locate the window on its clock.
+    """
+    out: dict[str, dict[str, int] | None] = {}
+    for role in run.roles:
+        period = _loaded_period(run, role)
+        if period is None:
+            out[role] = None
+            continue
+        counts = dict.fromkeys(node_logs.PEER_TROUBLE, 0)
+        for logged, kind, count in node_logs.peer_trouble(run.node_dir(role)):
+            if logged is not None and period[0] <= logged <= period[1]:
+                counts[kind] += count
+        out[role] = counts
+    return out
+
+
+def oversized_transactions(run: Run, trouble: dict[str, dict[str, int] | None]) -> dict[str, Any] | None:
+    """
+    The oversized transactions of the run, each with the block it reached (None: none) and the seconds from its
+    broadcast to that block's time, both on the chain's (faked) clock; with the nodes between their colony and the
+    witness and each one's peer trouble (`trouble`, from peer_trouble). None when the run sent none.
+    """
+    sent = run.meta.get("oversized")
+    if not sent:
+        return None
+    transactions = [
+        {
+            "index": tx["index"],
+            "id": tx.get("id"),
+            "bytes": tx.get("bytes"),
+            "broadcast_block": tx.get("broadcast_block"),
+            "block": tx.get("block"),
+            "included_after_s": (
+                tx["block_time"] - tx["broadcast_chain_time"] if tx.get("block") is not None else None
+            ),
+            "error": tx.get("error"),
+        }
+        for tx in sent["transactions"]
+    ]
+    return {
+        "colony": sent["colony"],
+        "path": sent["path"],
+        "maximum_block_size": sent["maximum_block_size"],
+        "transactions": transactions,
+        "included": sum(1 for tx in transactions if tx["block"] is not None),
+        "path_trouble": {role: trouble.get(role) for role in sent["path"]},
+    }

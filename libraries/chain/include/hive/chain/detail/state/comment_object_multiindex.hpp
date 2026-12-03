@@ -4,11 +4,10 @@
 namespace hive { namespace chain {
 
   struct by_comment_voter {};
+  /// No ordered by_id index: a vote is created and erased often, and lookups by id and snapshots go through the id table
   typedef multi_index_container<
     comment_vote_object,
     indexed_by<
-      ordered_unique< tag< by_id >,
-        const_mem_fun< comment_vote_object, comment_vote_object::id_type, &comment_vote_object::get_id > >,
       ordered_unique< tag< by_comment_voter >,
         composite_key< comment_vote_object,
           const_mem_fun< comment_vote_object, comment_id_type, &comment_vote_object::get_comment>,
@@ -31,7 +30,7 @@ namespace hive { namespace chain {
       /// CONSENSUS INDICES - used by evaluators
       ordered_unique< tag< by_id >,
         const_mem_fun< comment_object, comment_object::id_type, &comment_object::get_id > >,
-      /// used by consensus to find posts referenced in ops; only searched, never iterated, so its order never matters
+      /// used by consensus to find posts referenced in ops; its bucket order is seeded per node, so it must only be searched, never iterated
       hashed_unique< tag< by_permlink >,
         const_mem_fun< comment_object, const comment_object::author_and_permlink_hash_type&, &comment_object::get_author_and_permlink_hash >,
         author_and_permlink_hash_hasher >

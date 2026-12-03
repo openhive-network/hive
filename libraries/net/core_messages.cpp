@@ -29,8 +29,11 @@
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/blockchain_worker_thread_pool.hpp>
 
+#include <hive/siphash/siphash.hpp>
+
 #include <fc/crypto/rand.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 
@@ -38,68 +41,169 @@ namespace graphene { namespace net {
 
   namespace {
 
-    struct siphash_key
+    /// SipHash-1-3 under a key drawn once per process
+    uint64_t siphash13(const void* data, size_t length)
     {
-      uint64_t k0;
-      uint64_t k1;
-    };
-
-    const siphash_key& process_siphash_key()
-    {
-      static const siphash_key key = []() {
-        siphash_key random_key;
+      static const hive::siphash::key key = []() {
+        hive::siphash::key random_key;
         fc::rand_bytes(reinterpret_cast<char*>(&random_key), sizeof(random_key));
         return random_key;
       }();
-      return key;
+      return hive::siphash::siphash13(key, data, length);
     }
 
-    inline uint64_t rotate_left(uint64_t x, int bits)
+    /// Reads a message payload as fc::raw packed it, checking each length against the bytes left before using it
+    class payload_reader
     {
-      return (x << bits) | (x >> (64 - bits));
-    }
+    public:
+      explicit payload_reader(const std::vector<char>& payload) : _next(payload.data()), _left(payload.size()) {}
 
-    /// SipHash-1-3 of @p data under the process key; words are read in host byte order, which only the process sees
-    uint64_t siphash13(const unsigned char* data, size_t length)
-    {
-      const siphash_key& key = process_siphash_key();
-      uint64_t v0 = 0x736f6d6570736575ULL ^ key.k0;
-      uint64_t v1 = 0x646f72616e646f6dULL ^ key.k1;
-      uint64_t v2 = 0x6c7967656e657261ULL ^ key.k0;
-      uint64_t v3 = 0x7465646279746573ULL ^ key.k1;
-      const auto sip_round = [&]() {
-        v0 += v1; v1 = rotate_left(v1, 13); v1 ^= v0; v0 = rotate_left(v0, 32);
-        v2 += v3; v3 = rotate_left(v3, 16); v3 ^= v2;
-        v0 += v3; v3 = rotate_left(v3, 21); v3 ^= v0;
-        v2 += v1; v1 = rotate_left(v1, 17); v1 ^= v2; v2 = rotate_left(v2, 32);
-      };
-      const size_t whole_words_end = length & ~size_t(7);
-      for (size_t i = 0; i < whole_words_end; i += 8)
+      size_t left() const { return _left; }
+
+      bool skip(size_t count)
       {
-        uint64_t word;
-        std::memcpy(&word, data + i, sizeof(word));
-        v3 ^= word;
-        sip_round();
-        v0 ^= word;
+        if (count > _left)
+          return false;
+        _next += count;
+        _left -= count;
+        return true;
       }
-      uint64_t last_word = uint64_t(length) << 56;
-      for (size_t i = whole_words_end; i < length; ++i)
-        last_word |= uint64_t(data[i]) << (8 * (i - whole_words_end));
-      v3 ^= last_word;
-      sip_round();
-      v0 ^= last_word;
-      v2 ^= 0xff;
-      sip_round();
-      sip_round();
-      sip_round();
-      return v0 ^ v1 ^ v2 ^ v3;
+
+      bool read_byte(uint8_t& byte)
+      {
+        if (!_left)
+          return false;
+        byte = static_cast<uint8_t>(*_next);
+        return skip(1);
+      }
+
+      /// an fc::unsigned_int, decoded exactly as fc::raw::unpack() does, so the value is the one fc would use
+      bool read_unsigned_int(uint32_t& value)
+      {
+        uint32_t result = 0, shift = 0, bytes_read = 0;
+        uint8_t byte = 0;
+        do
+        {
+          if (!read_byte(byte))
+            return false;
+          result |= uint32_t(byte & 0x7f) << shift;
+          shift += 7;
+          ++bytes_read;
+        } while ((byte & 0x80) && bytes_read < 5);
+        value = result;
+        return true;
+      }
+
+      /// a string's length; true if the string's bytes follow, which are left unread
+      bool read_string_length(uint32_t& length)
+      {
+        return read_unsigned_int(length) && length <= _left;
+      }
+
+      bool skip_string()
+      {
+        uint32_t length = 0;
+        return read_string_length(length) && skip(length);
+      }
+
+      const char* next() const { return _next; }
+
+    private:
+      const char* _next;
+      size_t _left;
+    };
+
+    /// skips a scalar value of a packed fc::variant; false for anything else, or one that doesn't fit what is left
+    bool skip_scalar_variant(payload_reader& reader)
+    {
+      uint8_t type = 0;
+      if (!reader.read_byte(type))
+        return false;
+      switch (type)
+      {
+      case fc::variant::null_type:
+        return true;
+      case fc::variant::int64_type:
+      case fc::variant::uint64_type:
+      case fc::variant::double_type:
+        return reader.skip(8);
+      case fc::variant::bool_type:
+        return reader.skip(1);
+      case fc::variant::string_type:
+        return reader.skip_string();
+      default:
+        return false;
+      }
     }
 
   } // namespace
 
+  const char* find_hello_payload_problem(const std::vector<char>& payload, bool legacy)
+  {
+    if (payload.size() > GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE)
+      return "hello message too large";
+    payload_reader reader(payload);
+    if (!reader.skip_string())
+      return "malformed user_agent in hello message";
+
+    // core_protocol_version, then inbound_address: a legacy one is an IPv4 address, a new one a family byte and
+    // the address
+    if (!reader.skip(sizeof(uint32_t)))
+      return "truncated hello message";
+    size_t address_size = sizeof(uint32_t);
+    if (!legacy)
+    {
+      uint8_t family = 0;
+      if (!reader.read_byte(family))
+        return "truncated hello message";
+      if (family != 0x04 && family != 0x06)
+        return "invalid inbound address in hello message";
+      address_size = family == 0x04 ? sizeof(fc::ip::ipv4_address::addr) : sizeof(fc::ip::ipv6_address::addr);
+    }
+    // inbound_port, outbound_port, node_public_key, signed_shared_secret
+    if (!reader.skip(address_size + 2 * sizeof(uint16_t) + sizeof(node_id_t) + sizeof(fc::ecc::compact_signature)))
+      return "truncated hello message";
+
+    uint32_t entries = 0;
+    if (!reader.read_unsigned_int(entries))
+      return "truncated hello message";
+    if (entries > GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES)
+      return "too many user_data entries in hello message";
+    for (uint32_t i = 0; i < entries; ++i)
+    {
+      if (!reader.skip_string())
+        return "malformed user_data key in hello message";
+      if (!skip_scalar_variant(reader))
+        return "user_data value in hello message is not a scalar or is malformed";
+    }
+    return nullptr;
+  }
+
+  bool leading_count_fits(const std::vector<char>& payload, size_t minimum_element_size)
+  {
+    payload_reader reader(payload);
+    uint32_t count = 0;
+    return reader.read_unsigned_int(count) && uint64_t(count) * minimum_element_size <= reader.left();
+  }
+
+  fc::optional<closing_connection_message> read_closing_connection_message(const std::vector<char>& payload)
+  {
+    payload_reader reader(payload);
+    uint32_t reason_length = 0;
+    if (!reader.read_string_length(reason_length))
+      return fc::optional<closing_connection_message>();
+    const char* reason = reader.next();
+    reader.skip(reason_length);
+    uint8_t closing_due_to_error = 0;
+    if (!reader.read_byte(closing_due_to_error))
+      return fc::optional<closing_connection_message>();
+    return closing_connection_message(std::string(reason, std::min<size_t>(reason_length, GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH)),
+                                      closing_due_to_error != 0);
+  }
+
   size_t p2p_item_hash::operator()(const item_hash_t& hash) const
   {
-    return siphash13(reinterpret_cast<const unsigned char*>(hash._hash), sizeof(hash._hash));
+    return siphash13(hash._hash, sizeof(hash._hash));
   }
 
   size_t p2p_item_hash::operator()(const item_id& item) const
@@ -108,6 +212,30 @@ namespace graphene { namespace net {
     std::memcpy(buffer, &item.item_type, sizeof(item.item_type));
     std::memcpy(buffer + sizeof(item.item_type), item.item_hash._hash, sizeof(item.item_hash._hash));
     return siphash13(buffer, sizeof(buffer));
+  }
+
+  size_t p2p_endpoint_hash::operator()(const fc::ip::endpoint& endpoint) const
+  {
+    unsigned char buffer[1 + 16 + sizeof(uint16_t)] = {};
+    const fc::ip::address& address = endpoint.get_address();
+    size_t length = 1;
+    if (address.is_ipv4())
+    {
+      const uint32_t ipv4 = address.get_ipv4().addr;
+      buffer[0] = 4;
+      std::memcpy(buffer + length, &ipv4, sizeof(ipv4));
+      length += sizeof(ipv4);
+    }
+    else
+    {
+      buffer[0] = 6;
+      std::memcpy(buffer + length, address.get_ipv6().addr.data, 16);
+      length += 16;
+    }
+    const uint16_t port = endpoint.port();
+    std::memcpy(buffer + length, &port, sizeof(port));
+    length += sizeof(port);
+    return siphash13(buffer, length);
   }
 
   const core_message_type_enum trx_message::type                             = core_message_type_enum::trx_message_type;
@@ -251,15 +379,15 @@ namespace graphene { namespace net {
     memcpy(data.data(), serialized_tranaction.begin, size);
   }
 
-  trx_message message::as_trx_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const
+  trx_message message::as_trx_message() const
   {
     try {
       FC_ASSERT(msg_type == trx_message::type);
 
+      // not given to the worker threads here: node_impl::process_trx_message() does it once it checked the
+      // transaction was asked for and has a shape the node takes
       std::shared_ptr<hive::chain::full_transaction_type> full_transaction = hive::chain::full_transaction_type::create_from_serialized_transaction(data.data(), data.size(), 
                                                                                                                                                     true /* cache this transaction */);
-      thread_pool.enqueue_work(full_transaction, hive::chain::blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_p2p);
-
       return trx_message(full_transaction);
     } FC_RETHROW_EXCEPTIONS(warn, "error unpacking network message as a trx_message");
   }

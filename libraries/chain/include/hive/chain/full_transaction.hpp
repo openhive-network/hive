@@ -107,6 +107,7 @@ struct full_transaction_type
 
     static std::atomic<uint32_t> number_of_instances_created;
     static std::atomic<uint32_t> number_of_instances_destroyed;
+    static std::atomic<uint64_t> number_of_signatures_recovered;
     
     /// Helper method encapsulating full_transaction object creation.
     static full_transaction_ptr build_transaction_object(const signed_transaction& transaction, hive::protocol::pack_type serialization_type);
@@ -166,7 +167,49 @@ struct full_transaction_type
     static full_transaction_ptr create_from_signed_transaction(const signed_transaction& transaction,
                                                                hive::protocol::pack_type serialization_type, bool use_transaction_cache);
     static full_transaction_ptr create_from_serialized_transaction(const char* raw_data, size_t size, bool use_transaction_cache);
+
+    /// how many signatures compute_signature_keys() recovered a key from (or tried to), in every transaction so far
+    static uint64_t get_number_of_signatures_recovered() { return number_of_signatures_recovered.load(std::memory_order_relaxed); }
 };
+
+/**
+ * The most packed bytes this node takes in a transaction holding a witness_block_approve_operation (a fast-confirm);
+ * the witness plugin's own, with one signature, is about 110.  Node-local, not consensus: such a transaction never
+ * enters a block, so no other node has to agree on it.
+ */
+constexpr size_t max_fast_confirm_transaction_size = 1024;
+
+/// Whether @p transaction holds a witness_block_approve_operation
+bool holds_block_approval(const signed_transaction& transaction);
+
+/**
+ * Whether @p full_transaction, if it holds a witness_block_approve_operation, has the only shape this node takes for
+ * one: that operation alone, exactly one signature and at most max_fast_confirm_transaction_size packed bytes.  Reads
+ * only the decoded transaction and its size, so it recovers no key; any other transaction passes
+ */
+bool has_acceptable_fast_confirm_shape(const full_transaction_type& full_transaction);
+
+/// Throws fc::assert_exception, naming only the counts and the size, unless has_acceptable_fast_confirm_shape()
+void require_acceptable_fast_confirm_shape(const full_transaction_type& full_transaction);
+
+/**
+ * The most signatures this node takes in @p full_transaction while it is not in a block: as many as the authority check
+ * can match keys for.  It checks the authorities the operations require (posting, active, owner and other) and at most
+ * HIVE_MAX_SIG_CHECK_ACCOUNTS account authorities nested in them, HIVE_MAX_SIG_CHECK_DEPTH levels deep at most; each
+ * fails once HIVE_MAX_AUTHORITY_MEMBERSHIP members did not satisfy it, so it matches at most that many keys; a required
+ * witness matches its one signing key.  So (required authorities + HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP
+ * + required witnesses, 126 * 40 = 5040 for a transaction signed for one account: no multisig the check accepts needs
+ * more.  Counts the required authorities, computing them from the operations if not done yet, and recovers no key.
+ * Node-local, not consensus: a transaction in a block is judged by the authority check alone
+ */
+size_t max_pending_transaction_signatures(const full_transaction_type& full_transaction);
+
+/// Whether @p full_transaction carries no more signatures than max_pending_transaction_signatures(); counts its required
+/// authorities only if it carries more than HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP
+bool has_acceptable_pending_signature_count(const full_transaction_type& full_transaction);
+
+/// Throws fc::assert_exception, naming only the counts, unless has_acceptable_pending_signature_count()
+void require_acceptable_pending_signature_count(const full_transaction_type& full_transaction);
 
 class full_transaction_cache
 {

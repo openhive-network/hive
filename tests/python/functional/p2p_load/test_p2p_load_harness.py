@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,7 @@ import test_tools as tt
 from python.functional.p2p_load import __main__ as cli
 from python.functional.p2p_load import (
     harness,
+    hived_options,
     node_logs,
     p2p_loggers,
     p2p_parameters,
@@ -28,7 +32,7 @@ from python.functional.p2p_load import (
 )
 from python.functional.p2p_load.analysis import STABLE_IDLE_BLOCKS, Run
 from python.functional.p2p_load.harness import TEMPLATE_ROOT
-from python.functional.p2p_load.host_lock import HarnessBusyError, HostLock
+from python.functional.p2p_load.host_lock import CONTAINER_PREFIX, HarnessBusyError, HostLock
 from python.functional.p2p_load.spec import RunSpec
 
 # `hived --help` as boost prints it: the default JSON is wrapped, without spaces, over indented lines
@@ -43,14 +47,19 @@ _HELP_WITHOUT_DELAYS = """  --p2p-parameters arg
           endpoint_is_busy":true,"peer_inactivity_timeout":5} )
 """
 
-_HELP_WITH_IDLE_PEER_SENTENCE = """  --p2p-parameters arg
-          P2P network parameters. idle_peer_disconnect_timeout is the seconds
-          an active peer may deliver no block while this node is behind and
-          another peer delivers blocks, before it is replaced and kept out for
-          as long; 0 disables replacing idle peers, the default (180 enables
-          it). (Default: {"listen_endpoint":"0.0.0.0:0","accept_incoming_connec
-          tions":true,"wait_if_endpoint_is_busy":true,"peer_inactivity_timeout"
-          :5} )
+_HELP_WITH_PEER_EXPANSION_STEPS = """  --p2p-parameters arg
+          P2P network parameters. peer_expansion_timeout, N seconds, adds
+          peers when none delivers blocks: 1. It starts when this node's head
+          is more than 60 s old and no peer has delivered a block for N s. 2.
+          It keeps every current peer and dials up to 4 extra peers, preferring
+          new hosts; they get N s to deliver a block. 3. If a new peer
+          delivers, it is kept and old peers that delivered nothing are closed
+          down to the desired connection count; if none delivers, the extra
+          peers are closed and the originals kept. 4. The next trial starts no
+          sooner than N s after the previous one ended. 0 disables it.
+          (Default: {"listen_endpoint":"0.0.0.0:0","accept_incoming_connection
+          s":true,"wait_if_endpoint_is_busy":true,"peer_inactivity_timeout":5,"
+          peer_expansion_timeout":90} )
   --pacemaker-source arg
 """
 
@@ -73,16 +82,17 @@ def test_only_given_parameters_known_to_the_binary_are_applied() -> None:
 
 
 def test_the_default_is_read_whatever_sentences_precede_it() -> None:
-    before_idle_peer_sentence = p2p_parameters.defaults_from_help(_HELP_WITHOUT_DELAYS)
-    with_idle_peer_sentence = p2p_parameters.defaults_from_help(_HELP_WITH_IDLE_PEER_SENTENCE)
+    without_sentences = p2p_parameters.defaults_from_help(_HELP_WITHOUT_DELAYS)
+    with_peer_expansion_steps = p2p_parameters.defaults_from_help(_HELP_WITH_PEER_EXPANSION_STEPS)
 
-    assert with_idle_peer_sentence == before_idle_peer_sentence
-    assert with_idle_peer_sentence == {
+    assert with_peer_expansion_steps == {
         "listen_endpoint": "0.0.0.0:0",
         "accept_incoming_connections": True,
         "wait_if_endpoint_is_busy": True,
         "peer_inactivity_timeout": 5,
+        "peer_expansion_timeout": 90,
     }
+    assert with_peer_expansion_steps == {**without_sentences, "peer_expansion_timeout": 90}
 
 
 def test_help_without_p2p_parameters_is_refused() -> None:
@@ -168,12 +178,150 @@ _ENDPOINTS = {"witness": "10.0.0.1:2001", "colony0": "10.0.0.2:2002"}
             },
             "late observer",
         ),
+        ({"hived_options": [["relay1", "max-mempool-size", "1G"]]}, "neither a role of this run"),
+        ({"hived_options": [["relays", "max-mempool-size", "1G"]]}, "this run has none"),
+        ({"hived_options": [["all", "Max_Mempool", "1G"]]}, "not an option name"),
+        ({"hived_options": [["all", "p2p-parameters", "{}"]]}, "use --p2p-parameter"),
+        ({"hived_options": [["all", "max-mempool-size", "1G\nplugin = debug_node"]]}, "one non-empty line"),
+        ({"hived_options": [["all", "log-logger", "debug"]]}, "not JSON"),
+        ({"hived_options": [["all", "log-logger", '{"level": "debug"}']]}, "logger object with a name"),
+        ({"hived_options": [["colonies", "max-mempool-size", "1G"], ["colonies", "max-mempool-size", "2G"]]}, "both"),
+        ({"oversized_txs": -1}, "must not be negative"),
+        ({"oversized_txs": 1, "blocks": 30, "oversized_tx_bytes": 1024 * 1024}, "more than 1048576 and at most"),
+        ({"oversized_txs": 1, "blocks": 30, "oversized_tx_bytes": 2 * 1024 * 1024}, "at most 2096896 bytes"),
+        ({"oversized_txs": 3, "blocks": 20}, "3 oversized transactions need 21 loaded blocks"),
+        (
+            {
+                "oversized_txs": 1,
+                "blocks": 30,
+                "remote_host": "steem-2",
+                "remote_roles": ["colony0"],
+                "endpoints": _ENDPOINTS,
+            },
+            "colony on the local host",
+        ),
     ],
 )
 def test_spec_validation(changes: dict[str, Any], error: str) -> None:
     spec = _spec(**changes)
     with pytest.raises(ValueError, match=error):
         spec.validate()
+
+
+def test_the_most_specific_hived_option_wins_on_each_node() -> None:
+    p2p_debug, p2p_all = '{"name":"p2p","level":"debug"}', '{"name":"p2p","level":"all"}'
+    spec = _spec(
+        topology="chain",
+        colonies=2,
+        relays=1,
+        hived_options=[
+            ["colony1", "max-mempool-size", "2G"],
+            ["all", "max-mempool-size", "1G"],
+            ["colonies", "max-mempool-size", "0"],
+            ["all", "log-logger", p2p_debug],
+            ["relay1", "log-logger", p2p_all],
+            ["all", "log-logger", '{"name":"sync","level":"debug"}'],
+        ],
+    )
+    spec.validate()
+
+    assert spec.hived_options_of("witness") == [
+        ("max-mempool-size", "1G"),
+        ("log-logger", p2p_debug),
+        ("log-logger", '{"name":"sync","level":"debug"}'),
+    ]
+    assert spec.hived_options_of("colony0")[0] == ("max-mempool-size", "0")
+    assert spec.hived_options_of("colony1")[0] == ("max-mempool-size", "2G")
+    assert ("log-logger", p2p_all) in spec.hived_options_of("relay1")
+    assert ("log-logger", p2p_debug) not in spec.hived_options_of("relay1")
+
+
+# what hived writes as its default config.ini: commented options, some with defaults, and their descriptions
+_DEFAULT_CONFIG = f"""# Appender definition JSON. Obeys the format {{"appender", "stream", "file"}} ...
+# log-appender = {{"appender":"stderr","stream":"std_error"}} {{"appender":"p2p","file":"logs/p2p/p2p.log"}}
+
+# log-console-appender = {" "}
+# Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions ...
+# max-mempool-size = 100M
+
+# Pending transactions size (e.g. 300M) above which the node requests only 20 transactions per 100 ms ...
+# p2p-transaction-fetch-gate-threshold = {" "}
+"""
+
+
+def test_hived_options_are_known_from_the_default_config_hived_writes(tmp_path: Path) -> None:
+    known = hived_options.options_from_default_config(_DEFAULT_CONFIG)
+
+    assert known == {"log-appender", "log-console-appender", "max-mempool-size", "p2p-transaction-fetch-gate-threshold"}
+    hived = tmp_path / "hived"
+    hived_options.check_known(hived, [("max-mempool-size", "1G")], known)
+    with pytest.raises(hived_options.HivedOptionsError, match="has no config option max-mempol-size"):
+        hived_options.check_known(hived, [("max-mempol-size", "1G")], known)
+
+
+@dataclass(slots=True)  # as test-tools' config: no attribute but its fields
+class _NodeConfig:
+    log_logger: str | None = None
+    shared_file_size: str | None = None
+    plugin: list[str] = field(default_factory=list)
+
+
+def test_hived_options_go_into_the_config_and_a_logger_level_replaces_the_harness_one(tmp_path: Path) -> None:
+    config = _NodeConfig(
+        log_logger=p2p_loggers.with_loggers(p2p_loggers.with_debug_default(None), ["p2p_stats"]),
+        plugin=["witness"],
+    )
+    options = [
+        ("log-logger", '{"name":"p2p_stats","level":"debug","appender":"p2p"}'),
+        ("log-logger", '{"name":"p2p","level":"debug","appender":"p2p"}'),
+        ("max-mempool-size", "1G"),
+        ("shared-file-size", "8G"),
+        ("plugin", "account_by_key"),
+        ("p2p-transaction-fetch-gate-threshold", "0"),
+    ]
+
+    hived_options.apply(config, options)
+
+    assert config.shared_file_size == "8G"
+    assert config.plugin == ["witness", "account_by_key"]
+    logger_line, *extra = (config.log_logger or "").split("\n")
+    assert p2p_loggers.logger_entries(logger_line) == [
+        {"name": "default", "appender": "stderr", "level": "debug"},
+        {"name": "p2p_stats", "level": "debug", "appender": "p2p"},
+        {"name": "p2p", "level": "debug", "appender": "p2p"},
+    ]
+    assert extra == ["max-mempool-size = 1G", "p2p-transaction-fetch-gate-threshold = 0"]
+    config_ini = tmp_path / "config.ini"
+    config_ini.write_text(f"log-logger = {config.log_logger}\nplugin = witness\nplugin = account_by_key\n")
+    with pytest.raises(hived_options.HivedOptionsError, match="no shared-file-size = 8G"):
+        hived_options.verify_config(config_ini, options)
+    config_ini.write_text(f"{config_ini.read_text()}shared-file-size = 8G\n")
+    hived_options.verify_config(config_ini, options)
+    p2p_loggers.verify_config(config_ini, ["p2p_stats"])
+
+
+@pytest.mark.testnet
+def test_a_node_runs_with_its_hived_options_in_its_config() -> None:
+    hived = tt.paths_to_executables.get_path_of("hived")
+    known = hived_options.config_options(hived)
+    options = [
+        ("max-mempool-size", "1G"),
+        ("p2p-transaction-fetch-gate-threshold", "0"),
+        ("log-logger", '{"name":"p2p","level":"debug","appender":"p2p"}'),
+    ]
+    hived_options.check_known(hived, options, known)
+    with pytest.raises(hived_options.HivedOptionsError):
+        hived_options.check_known(hived, [("replay-blockchain", "1")], known)  # a command line option only
+    node = tt.InitNode()
+    node.config.log_logger = p2p_loggers.with_debug_default(node.config.log_logger)
+
+    hived_options.apply(node.config, options)
+    node.run()
+
+    hived_options.verify_config(node.config_file_path, options)
+    node.wait_number_of_blocks(1)
+    p2p_log = "".join(path.read_text() for path in (node.directory / "logs" / "p2p").glob("p2p*.log*"))
+    assert "p2p_network_connect_loop" in p2p_log  # a p2p debug line
 
 
 _T0 = 1_763_445_600  # 2025-11-18T06:00:00 UTC: when block 100 is logged; every block 3 s later
@@ -240,9 +388,11 @@ def _p2p_statistics(logged_at: int, requested: int, examined: int, completions: 
         "withholding": {
             "not_available_answers": 4,
             "busy_answers": 3,
-            "late_block_copies": 2,
             "strikes": 1,
             "disconnects": 0,
+        },
+        "block_fetching": {
+            "late_block_copies": 2,
         },
     }
     prefix = f"{_log_time(logged_at, 3)} node.cpp:2190                  statistics_report_loop ] "
@@ -366,12 +516,13 @@ def test_report_of_a_finished_run(tmp_path: Path, relay_format: str) -> None:
     assert witness["withholding"] == {
         "not_available_answers": 8,
         "busy_answers": 6,
-        "late_block_copies": 4,
         "strikes": 2,
         "disconnects": 0,
     }
+    assert witness["block_fetching"] == {"late_block_copies": 4}
     assert "p2p stats witness" in report.format_summary(summary)
     assert "2 strikes, 0 disconnects for strikes" in report.format_summary(summary)
+    assert "block fetching 4 late block copies" in report.format_summary(summary)
 
 
 def test_a_report_names_the_colonies_with_their_own_mix_or_start(tmp_path: Path) -> None:
@@ -383,6 +534,15 @@ def test_a_report_names_the_colonies_with_their_own_mix_or_start(tmp_path: Path)
     header = report.format_summary(report.summarize(Run.load(run_dir))).splitlines()[0]
 
     assert header.endswith("mix=default colony1.mix=large colony1.late=15")
+
+
+def test_a_report_names_the_hived_options_of_the_run(tmp_path: Path) -> None:
+    run_dir = _make_run(tmp_path / "run")
+    _edit_meta(run_dir, hived_options=[["witness", "max-mempool-size", "1G"]])
+
+    text = report.format_summary(report.summarize(Run.load(run_dir)))
+
+    assert "\n   hived option witness: max-mempool-size = 1G\n" in text
 
 
 def test_an_empty_block_stats_line_is_skipped(tmp_path: Path) -> None:
@@ -408,6 +568,140 @@ def test_relay_samples_of_the_p2p_relay_sample_logger_match_across_nodes(tmp_pat
     assert summary["relay"]["witness"]["n"] == 25
     assert summary["relay_coverage"] == {"nodes": 3, "sampled": 25, "on_every_node": 25}
     assert "25 on every one of them" in report.format_summary(summary)
+
+
+def _p2p_line(seconds: float, text: str) -> str:
+    return f"{_log_time(seconds, 3)} node.cpp:4919 on_connection_closed ] {text}\n"
+
+
+def _with_oversized_txs(run_dir: Path) -> Path:
+    """
+    `_make_run`'s run with three oversized transactions from colony0 (one in block 118 4.5 s after its broadcast, one
+    in no block, one the node refused) and peer trouble on the witness, inside the loaded window (logged at 33-120 s)
+    and outside it.
+    """
+    p2p_log = run_dir / "generated" / "WitnessNode0" / "logs" / "p2p" / "p2p.log"
+    timeout = "Disconnecting peer 10.0.0.2:2002 because they didn't respond to my request for item 00ab"
+    p2p_log.write_text(
+        p2p_log.read_text()
+        + "".join(
+            itertools.starmap(
+                _p2p_line,
+                (
+                    (10, "New peer is connected (10.0.0.2:2002), now 1 active peers on 1 hosts (1 IPv4, 0 IPv6)"),
+                    (12, "New peer is connected (10.0.0.3:2003), now 2 active peers on 1 hosts (1 IPv4, 0 IPv6)"),
+                    (
+                        20,
+                        "send queue exceeded maximum size of 1048576 bytes (current size 2000000 bytes, 0 of them ...)",
+                    ),
+                    (
+                        50,
+                        "send queue exceeded maximum size of 1048576 bytes (current size 1500000 bytes, 0 of them ...)",
+                    ),
+                    (60.0, timeout),  # hived logs it to the p2p logger and to the sync logger
+                    (60.2, timeout),
+                    (70, "Removed 4 items from the list to fetch due to expiration time."),
+                    (75, "Removed 2 items from the list to fetch due to expiration time."),
+                    (80, "Peer connection closing (10.0.0.2:2002), now 1 active peers on 1 hosts (1 IPv4, 0 IPv6)"),
+                    (80.1, "Remote peer 10.0.0.2:2002 closed their connection to us"),
+                    (85, "Peer connection closing (10.0.0.9:41000), now 1 active peers on 1 hosts (1 IPv4, 0 IPv6)"),
+                    (85.1, "Remote peer 10.0.0.9:41000 closed their connection to us"),
+                    (130, "Remote peer 10.0.0.3:2003 closed their connection to us"),  # the run's end closing it
+                ),
+            )
+        )
+    )
+    broadcast = {"account": "initminer", "broadcast_s": 0.05}
+    _edit_meta(
+        run_dir,
+        oversized_txs=3,
+        oversized_tx_bytes=1_400_000,
+        oversized={
+            "colony": "colony0",
+            "path": ["colony0", "relay1", "witness"],
+            "maximum_block_size": 2097152,
+            "transactions": [
+                {
+                    **broadcast,
+                    "index": 0,
+                    "id": "aa" * 20,
+                    "bytes": 1_400_000,
+                    "broadcast_block": 115,
+                    "broadcast_chain_time": 1000.0,
+                    "error": None,
+                    "block": 118,
+                    "block_time": 1004.5,
+                },
+                {
+                    **broadcast,
+                    "index": 1,
+                    "id": "bb" * 20,
+                    "bytes": 1_400_000,
+                    "broadcast_block": 118,
+                    "broadcast_chain_time": 1009.0,
+                    "error": None,
+                    "block": None,
+                },
+                {
+                    **broadcast,
+                    "index": 2,
+                    "id": "cc" * 20,
+                    "bytes": 1_400_000,
+                    "broadcast_block": 121,
+                    "broadcast_chain_time": 1018.0,
+                    "error": "network_broadcast_api.broadcast_transaction on http://127.0.0.1:8090 failed: not enough RC",
+                    "block": None,
+                },
+            ],
+        },
+    )
+    return run_dir
+
+
+def test_a_report_gives_each_oversized_transactions_block_and_the_peer_trouble_on_its_way(tmp_path: Path) -> None:
+    summary = report.summarize(Run.load(_with_oversized_txs(_make_run(tmp_path / "run"))))
+
+    oversized = summary["oversized"]
+    assert [(tx["index"], tx["block"], tx["included_after_s"]) for tx in oversized["transactions"]] == [
+        (0, 118, pytest.approx(4.5)),
+        (1, None, None),
+        (2, None, None),
+    ]
+    assert oversized["included"] == 1
+    assert oversized["transactions"][2]["error"].endswith("not enough RC")
+    witness = {"disconnects": 1, "request_timeouts": 1, "items_expired": 6, "send_queue_exceeded": 1}
+    assert summary["peer_trouble"]["witness"] == witness
+    assert summary["peer_trouble"]["observer"] == dict.fromkeys(witness, 0)
+    assert summary["peer_trouble"]["relay1"] is None  # no Block stats to place the loaded window on its clock
+    assert oversized["path_trouble"] == {"colony0": None, "relay1": None, "witness": witness}
+
+    text = report.format_summary(summary)
+    assert "   oversized txs: 1/3 included, from colony0 -> relay1 -> witness (maximum_block_size 2097152)" in text
+    assert f"oversized tx 0 1400000 B {'aa' * 20} broadcast at block 115: in block 118, 4.5 s after" in text
+    assert f"oversized tx 1 1400000 B {'bb' * 20} broadcast at block 118: NOT INCLUDED by the run's end" in text
+    assert (
+        "broadcast at block 121: NOT BROADCAST: network_broadcast_api.broadcast_transaction on http://127.0.0.1:8090 failed"
+        in text
+    )
+    expected = "1 disconnects, 1 request timeouts, 6 expired fetches, 1 send queue overflows"
+    assert f"   oversized path witness    {expected}" in text
+    assert f"   peer trouble witness    {expected}" in text
+    assert "peer trouble observer" not in text
+
+    rows = {line[:40].strip(): line[40:].split() for line in report.format_comparison([summary]).splitlines()}
+    assert rows["oversized txs included"] == ["1.0", "(1)"]
+    assert rows["slowest oversized tx inclusion s"] == ["4.5", "(4)"]
+    assert rows["peer send queue exceeded (all nodes)"] == ["1.0", "(1)"]
+
+
+def test_a_run_without_oversized_transactions_or_peer_trouble_says_so(tmp_path: Path) -> None:
+    summary = report.summarize(Run.load(_make_run(tmp_path / "run")))
+
+    assert summary["oversized"] is None
+    text = report.format_summary(summary)
+    assert "   peer trouble: none over the loaded window" in text
+    assert "oversized" not in text
+    assert not any(row.startswith("oversized") for row in report.format_comparison([summary]).splitlines())
 
 
 def _fast_confirm_line(seconds: float, witness: str, num: int) -> str:
@@ -873,6 +1167,111 @@ def test_runs_reuse_replay_templates_unless_asked_for_a_fresh_replay(
     assert specs[0].colony_start_delay == 12
 
 
+def test_a_preset_sets_the_flood_load_and_a_labelled_hived_option_only_its_builds_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    block_log = _fixture(tmp_path / "block_log")
+    hived = tmp_path / "hived"
+    hived.write_text("#!/bin/sh\n")
+    hived.chmod(0o755)
+    specs: list[RunSpec] = []
+
+    def execute_run(spec: RunSpec, *_: object) -> int:
+        specs.append(spec)
+        return 1
+
+    monkeypatch.setattr(cli, "execute_run", execute_run)
+    monkeypatch.setattr(cli, "find_tools", lambda *_: {})
+    monkeypatch.setattr(cli, "HostLock", contextlib.nullcontext)
+    common = ["--block-log", str(block_log), "--out-root", str(tmp_path / "runs"), "--image", "test-image"]
+    builds = ["--build", f"gate={hived}", "--build", f"nogate={hived}", "--reps", "1"]
+
+    cli.main([
+        *("ab", "flood", *common, *builds, "--preset", "flood-ch24", "--blocks", "20"),
+        *("--hived-option", "gate:all=p2p-transaction-fetch-gate-threshold=63M"),
+        *("--hived-option", 'relay1=log-logger={"name":"p2p","level":"debug","appender":"p2p"}'),
+    ])
+
+    assert [(s.label, s.topology, s.relays, s.colonies, s.tpb, s.blocks) for s in specs] == [
+        ("gate", "chain", 1, 24, 360000, 20),
+        ("nogate", "chain", 1, 24, 360000, 20),
+    ]
+    p2p_debug = ["relay1", "log-logger", '{"name":"p2p","level":"debug","appender":"p2p"}']
+    assert specs[0].hived_options == [["all", "p2p-transaction-fetch-gate-threshold", "63M"], p2p_debug]
+    assert specs[1].hived_options == [p2p_debug]
+
+    exit_code = cli.main([
+        *("run", "r", *common, "--hived", str(hived), "--tpb", "10", "--hived-option", "b:all=max-mempool-size=1G")
+    ])
+    assert exit_code == 1
+    assert "--hived-option for b: no build has that label" in capsys.readouterr().err
+    assert cli.main(["run", "r", *common, "--hived", str(hived)]) == 1
+    assert "--tpb or a --preset is required" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], (0, 1_400_000)),
+        (["--oversized-txs", "3"], (3, 1_400_000)),
+        (["--oversized-txs", "2@2000000"], (2, 2_000_000)),
+    ],
+)
+def test_oversized_transactions_are_a_count_and_a_size_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: tuple[int, int]
+) -> None:
+    block_log = _fixture(tmp_path / "block_log")
+    hived = tmp_path / "hived"
+    hived.write_text("#!/bin/sh\n")
+    hived.chmod(0o755)
+    specs: list[RunSpec] = []
+
+    def execute_run(spec: RunSpec, *_: object) -> int:
+        specs.append(spec)
+        return 1
+
+    monkeypatch.setattr(cli, "execute_run", execute_run)
+    monkeypatch.setattr(cli, "find_tools", lambda *_: {})
+    monkeypatch.setattr(cli, "HostLock", contextlib.nullcontext)
+
+    cli.main([
+        *("run", "r", "--block-log", str(block_log), "--out-root", str(tmp_path / "runs"), "--preset", "flood-c48"),
+        *("--hived", str(hived), "--image", "test-image", *flags),
+    ])
+
+    assert [(spec.oversized_txs, spec.oversized_tx_bytes) for spec in specs] == [expected]
+    assert specs[0].oversized_tx_blocks() == [5 + 3 * i for i in range(expected[0])]
+    assert not expected[0] or specs[0].oversized_tx_colony() == "colony0"
+
+
+@pytest.mark.parametrize("value", ["3@1.5M", "many"])
+def test_an_oversized_transaction_option_out_of_shape_is_refused(
+    capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["run", "r", "--block-log", "/b", "--hived", "/h", "--tpb", "10", "--oversized-txs", value])
+
+    assert f"expected N[@SIZE] (SIZE in bytes), got {value!r}" in capsys.readouterr().err
+
+
+def test_an_oversized_transaction_a_send_queue_holds_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hived = tmp_path / "hived"
+    hived.write_text("#!/bin/sh\n")
+    hived.chmod(0o755)
+    monkeypatch.setattr(cli, "find_tools", lambda *_: {})
+    monkeypatch.setattr(cli, "HostLock", contextlib.nullcontext)
+
+    exit_code = cli.main([
+        *("run", "r", "--block-log", str(_fixture(tmp_path / "block_log")), "--out-root", str(tmp_path / "runs")),
+        *("--hived", str(hived), "--image", "test-image", "--tpb", "10", "--oversized-txs", "1@1048576"),
+    ])
+
+    assert exit_code == 1
+    assert "an oversized transaction takes more than 1048576 and at most 2096896 bytes" in capsys.readouterr().err
+
+
 def _spec(**changes: Any) -> RunSpec:
     fields: dict[str, Any] = {
         "name": "r",
@@ -921,6 +1320,24 @@ def test_a_chain_takes_every_colony_into_its_first_hop() -> None:
         ("observer", "witness"),
     ]
     assert direct.max_connections["witness"] == 4
+
+
+def test_a_transaction_crosses_the_fewest_seed_links_from_its_colony_to_the_witness() -> None:
+    assert topology.wire(_spec(topology="chain", relays=2)).path("colony0", "witness") == [
+        "colony0",
+        "relay1",
+        "relay2",
+        "witness",
+    ]
+    assert topology.wire(_spec(topology="strict", colonies=3)).path("colony2", "witness") == ["colony2", "witness"]
+    assert topology.wire(_spec(topology="diamond", relays=2)).path("colony0", "observer") == [
+        "colony0",
+        "witness",
+        "relay1",
+        "observer",
+    ]
+    with pytest.raises(ValueError, match="no seed links lead from colony0 to relay9"):
+        topology.wire(_spec(topology="mesh")).path("colony0", "relay9")
 
 
 def test_a_diamond_reaches_the_observer_through_every_relay() -> None:
@@ -1030,6 +1447,8 @@ Root distance: 41.022ms (max: 5s)
         ("sh: chronyc: not found\n" + _TIMESYNC_STATUS, "timesyncd", 0.000094),
         ("506 Cannot talk to daemon\nSystem has not been booted with systemd\n", None, None),
     ],
+    # test-tools names a directory after each test and its parameters: the status texts would make it too long
+    ids=["chrony-slow", "chrony-fast", "timesyncd", "none"],
 )
 def test_ntp_status_tells_how_far_the_clock_is_from_ntp_time(
     text: str, source: str | None, ahead: float | None
@@ -1139,7 +1558,7 @@ def test_a_two_host_run_reports_relay_latency_on_one_clock(tmp_path: Path) -> No
 # Stand-ins for the driver container, one per host: each writes its nodes' logs, says it is ready, waits for the
 # start signal and (the remote one) for the local part's end, then writes its out.json.
 _FAKE_DRIVER = """
-import json, os, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 out_dir, tmp_dir, part, roles = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4:]
 if os.environ.get("P2P_LOAD_TEST_FAILING_PART") == part:
@@ -1151,6 +1570,15 @@ for role in roles:
 while not (out_dir / f"{part}.go").is_file():
     time.sleep(0.02)
 start = json.loads((out_dir / f"{part}.go").read_text())["t0"]
+after_go = os.environ.get(f"P2P_LOAD_TEST_{part.upper()}_AFTER_GO")
+if after_go == "fail":
+    sys.exit(3)
+if after_go in {"hang", "orphan"}:  # stuck, as a driver starting its nodes was: it misses the end of the run
+    (tmp_dir / "driver.pid").write_text(str(os.getpid()))
+    if after_go == "orphan":  # and the part that started it is gone
+        os.kill(os.getppid(), signal.SIGKILL)
+    while True:
+        time.sleep(1)
 while part == "remote" and not (out_dir / "remote.stop").is_file():
     time.sleep(0.02)
 out = {
@@ -1184,15 +1612,39 @@ def _fake_end_driver(spec: RunSpec, driver: subprocess.Popen[bytes]) -> None:
         driver.wait()
 
 
-# the remote host's `p2p-load part`, with the fake driver and its own tmpfs root
-_REMOTE_PART = """
+def _fake_driver_pids(tmp_root: Path) -> dict[str, int]:
+    """The fake drivers stuck in a run, by run name, which stand for the run's containers."""
+    return {path.parent.name: int(path.read_text()) for path in tmp_root.glob("*/driver.pid")}
+
+
+def _fake_running_containers(tmp_root: Path) -> list[str]:
+    alive = [name for name, pid in _fake_driver_pids(tmp_root).items() if _is_running(pid)]
+    return [CONTAINER_PREFIX + name for name in alive]
+
+
+def _fake_remove_container(tmp_root: Path, container: str) -> None:
+    os.kill(_fake_driver_pids(tmp_root)[container.removeprefix(CONTAINER_PREFIX)], signal.SIGKILL)
+
+
+def _is_running(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    # a killed orphan stays a zombie until whoever adopted it reaps it
+    return stat.is_file() and stat.read_text().rpartition(")")[2].split()[0] not in {"Z", "X"}
+
+
+# the remote host's `p2p-load` (part, clean-part), with the fake driver and its own tmpfs root
+_REMOTE_COMMAND = """
 import sys
+from functools import partial
 from pathlib import Path
 from python.functional.p2p_load import __main__ as cli, harness
-from python.functional.p2p_load.test_p2p_load_harness import _fake_end_driver, _fake_start_driver
+from python.functional.p2p_load import test_p2p_load_harness as t
 harness.TMPFS_ROOT = Path(sys.argv[1])
-harness._start_driver, harness._end_driver = _fake_start_driver, _fake_end_driver
-sys.exit(cli.main(["part"]))
+harness._start_driver, harness._end_driver = t._fake_start_driver, t._fake_end_driver
+harness.running_container_names = partial(t._fake_running_containers, harness.TMPFS_ROOT)
+harness._remove_container = partial(t._fake_remove_container, harness.TMPFS_ROOT)
+harness._STOPPED_PART_GRACE_S, harness._LEFTOVER_TMPFS_WAIT_S = 1, 0.2
+sys.exit(cli.main(sys.argv[2:]))
 """
 
 
@@ -1209,8 +1661,12 @@ class _OtherHost(remote.RemoteHost):
     def start_part(self, request: dict[str, Any], log: Path) -> remote.RemotePart:
         out_dir = self._root / "runs" / request["spec"]["name"]
         request = {**request, "spec": {**request["spec"], "out_dir": str(out_dir)}}
-        command = [sys.executable, "-c", _REMOTE_PART, str(self._root / "shm")]
+        command = [sys.executable, "-c", _REMOTE_COMMAND, str(self._root / "shm"), "part"]
         return remote.RemotePart(command, request, log)
+
+    def clean_part(self, name: str) -> list[str]:
+        command = [sys.executable, "-c", _REMOTE_COMMAND, str(self._root / "shm"), "clean-part", name]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()
 
     def fetch(self, remote_dir: Path, local_dir: Path) -> None:
         shutil.copytree(self._root / "runs" / remote_dir.name, local_dir)
@@ -1277,3 +1733,59 @@ def test_a_remote_part_failing_before_the_start_fails_the_run(
     assert not (run_dir / "local.go").exists()  # neither host's nodes were started
     assert not (run_dir / "out.json").exists()
     assert "end split-1 exit=3" in (tmp_path / "runs" / "series.log").read_text()
+
+
+def test_a_local_part_failing_ends_a_hung_remote_part_and_releases_its_tmpfs(
+    tmp_path: Path,
+    two_hosts: tuple[RunSpec, _OtherHost],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec, other_host = two_hosts
+    monkeypatch.setenv("P2P_LOAD_TEST_REMOTE_AFTER_GO", "hang")
+    monkeypatch.setenv("P2P_LOAD_TEST_LOCAL_AFTER_GO", "fail")
+
+    exit_code = harness.execute_run(spec, tmp_path / "runs", "image", {}, remote=other_host)
+
+    assert exit_code == 3
+    assert "the local part failed (exit 3); ending the remote part" in capsys.readouterr().err
+    assert not (Path(spec.out_dir) / "remote" / "remote.stop").exists()  # it was not told to end on its own
+    assert not any((tmp_path / "shm").iterdir())
+    assert not any((tmp_path / "steem-2" / "shm").iterdir())
+    assert _fake_running_containers(tmp_path / "steem-2" / "shm") == []
+    assert "end split-1 part=remote" in (tmp_path / "steem-2" / "runs" / "series.log").read_text()
+
+
+def test_what_a_remote_part_that_died_left_behind_is_removed_and_reported(
+    tmp_path: Path,
+    two_hosts: tuple[RunSpec, _OtherHost],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec, other_host = two_hosts
+    monkeypatch.setenv("P2P_LOAD_TEST_REMOTE_AFTER_GO", "orphan")
+    remote_shm = tmp_path / "steem-2" / "shm"
+
+    exit_code = harness.execute_run(spec, tmp_path / "runs", "image", {}, remote=other_host)
+
+    assert exit_code == -signal.SIGKILL
+    left = f"left container {CONTAINER_PREFIX}split-1, tmpfs {remote_shm / 'split-1'}; removed"
+    assert left in capsys.readouterr().err
+    assert left in (tmp_path / "runs" / "series.log").read_text()
+    assert not any(remote_shm.iterdir())
+    assert not any((tmp_path / "shm").iterdir())
+    assert _fake_running_containers(remote_shm) == []
+
+
+def test_a_remote_driver_that_misses_the_end_is_ended_after_a_while(
+    tmp_path: Path, two_hosts: tuple[RunSpec, _OtherHost], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, other_host = two_hosts
+    monkeypatch.setenv("P2P_LOAD_TEST_REMOTE_AFTER_GO", "hang")
+
+    exit_code = harness.execute_run(spec, tmp_path / "runs", "image", {}, remote=other_host)
+
+    assert exit_code != 0
+    assert (Path(spec.out_dir) / "remote" / "remote.stop").is_file()
+    assert not any((tmp_path / "steem-2" / "shm").iterdir())
+    assert _fake_running_containers(tmp_path / "steem-2" / "shm") == []
