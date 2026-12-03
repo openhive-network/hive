@@ -55,7 +55,7 @@ A layout record left without its container, as an open interrupted between stori
 Builds before this check did not write layout records, so the first start of an upgraded hived refuses every existing `shared_memory.bin`. The state has to be rebuilt once, by either:
 
 - `--force-replay`, which rebuilds the state from the block log, or
-- `--load-snapshot=<name>` (state_snapshot plugin), which replaces it with a snapshot taken by the new build.
+- `--load-snapshot=<name>` (state_snapshot plugin), which replaces it with a snapshot. A snapshot dumped by 1.28.9-rc2 loads too, so the old build can dump one with `--dump-snapshot=<name> --exit-before-sync` just before the upgrade.
 
 State created by the new build (by the replay or the snapshot load) opens normally on later starts.
 

@@ -66,6 +66,9 @@ struct hello_options
   fc::optional< hive::protocol::chain_id_type > chain_id;
   /// user_data.node_id; the public key of the peer's key when empty
   fc::optional< graphene::net::node_id_t > node_id;
+  /// the key whose public key the hello carries and which signs it; one generated for the peer when empty. Test peers
+  /// that stand for connections of one node share it, as they share its node id
+  fc::optional< fc::ecc::private_key > key;
   /// signs the shared secret instead of the peer's key, which makes the signature invalid
   fc::optional< fc::ecc::private_key > signing_key;
   /// user_data.last_known_block_number; the head of the served chain when empty and blocks are served
@@ -78,8 +81,15 @@ struct hello_options
   /// user_data.understands_item_busy (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY); left out when false, as by a node that
   /// is told item_not_available instead
   bool understands_item_busy = false;
+  /// user_data.keeps_transactions_by_time (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME); left out when false, as by a
+  /// node whose transaction cache expires by block count
+  bool keeps_transactions_by_time = false;
+  /// further user_data entries, added after (and replacing) those above
+  fc::mutable_variant_object extra_user_data;
   /// 0 says the peer doesn't listen; when it listens (test_peer::listen()) its listening port is used instead
   uint16_t inbound_port = 0;
+  /// the address the peer says it listens at; the local address of the connection when empty
+  fc::optional< fc::ip::address > inbound_address;
   /// the local port of the connection when empty
   fc::optional< uint16_t > outbound_port;
   /// current: hello (5018) only, legacy: legacy_hello (5006) only, like a peer that predates IPv6 support, both: both
@@ -145,7 +155,8 @@ public:
 
   /// The hello the peer will send; change it before connect() or listen()
   hello_options& hello() { return _hello; }
-  graphene::net::node_id_t node_id() const { return _hello.node_id ? *_hello.node_id : graphene::net::node_id_t( _key.get_public_key().serialize() ); }
+  const fc::ecc::private_key& key() const { return _hello.key ? *_hello.key : _key; }
+  graphene::net::node_id_t node_id() const { return _hello.node_id ? *_hello.node_id : graphene::net::node_id_t( key().get_public_key().serialize() ); }
 
   /**
    * Connects to the node (an inbound connection for the node) and, after the key exchange, starts the handshake.
@@ -391,6 +402,12 @@ public:
     } ).wait();
   }
 
+  /// Answers a request for the transaction with message hash @p hash with a trx_message carrying @p payload, whatever it decodes to
+  void provide_raw( const graphene::net::item_hash_t& hash, const std::vector< char >& payload )
+  {
+    _thread.async( [&]() { _deliverable_raw[ hash ] = payload; } ).wait();
+  }
+
   /// Advertises transactions with message hashes @p hashes
   void advertise( const std::vector< graphene::net::item_hash_t >& hashes ) { advertise( graphene::net::trx_message_type, hashes ); }
 
@@ -589,9 +606,9 @@ private:
     fc::sha256::encoder shared_secret_encoder;
     const fc::sha512 shared_secret = _connection->get_shared_secret();
     shared_secret_encoder.write( shared_secret.data(), sizeof( shared_secret ) );
-    const node_id_t public_key = _key.get_public_key().serialize();
+    const node_id_t public_key = key().get_public_key().serialize();
     const fc::ecc::compact_signature signature =
-      ( _hello.signing_key ? *_hello.signing_key : _key ).sign_compact( shared_secret_encoder.result() );
+      ( _hello.signing_key ? *_hello.signing_key : key() ).sign_compact( shared_secret_encoder.result() );
 
     fc::mutable_variant_object user_data;
     user_data[ "node_id" ] = node_id();
@@ -607,14 +624,19 @@ private:
       user_data[ GRAPHENE_NET_HELLO_DEFERS_TRANSACTION_REPLIES ] = true;
     if( _hello.understands_item_busy )
       user_data[ GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY ] = true;
+    if( _hello.keeps_transactions_by_time )
+      user_data[ GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME ] = true;
+    for( const fc::variant_object::entry& extra : _hello.extra_user_data )
+      user_data[ extra.key() ] = extra.value();
 
     const fc::ip::endpoint local_endpoint = *_connection->get_local_endpoint();
     const uint16_t outbound_port = _hello.outbound_port ? *_hello.outbound_port : local_endpoint.port();
+    const fc::ip::address inbound_address = _hello.inbound_address ? *_hello.inbound_address : local_endpoint.get_address();
     if( _hello.hello_form != hello_options::form::legacy )
-      send_now( hello_message( _hello.user_agent, _hello.core_protocol_version, local_endpoint.get_address(), _hello.inbound_port,
+      send_now( hello_message( _hello.user_agent, _hello.core_protocol_version, inbound_address, _hello.inbound_port,
                                outbound_port, public_key, signature, user_data ) );
     if( _hello.hello_form != hello_options::form::current )
-      send_now( legacy_hello_message( _hello.user_agent, _hello.core_protocol_version, fc::ip::legacy_address( local_endpoint.get_address() ),
+      send_now( legacy_hello_message( _hello.user_agent, _hello.core_protocol_version, fc::ip::legacy_address( inbound_address ),
                                       _hello.inbound_port, outbound_port, public_key, signature, user_data ) );
   }
 
@@ -669,7 +691,15 @@ private:
       if( request.item_type == trx_message_type )
       {
         auto deliverable = _deliverable.find( hash );
-        if( deliverable != _deliverable.end() )
+        auto raw = _deliverable_raw.find( hash );
+        if( raw != _deliverable_raw.end() )
+        {
+          delivery = message();
+          delivery->msg_type = trx_message_type;
+          delivery->data = raw->second;
+          delivery->size = static_cast< uint32_t >( raw->second.size() );
+        }
+        else if( deliverable != _deliverable.end() )
           delivery = message( trx_message( deliverable->second ) );
       }
       else if( request.item_type == block_message_type )
@@ -732,6 +762,7 @@ private:
   bool _close_when_asked = true;
   hive::protocol::block_id_type _told_head;
   std::map< graphene::net::item_hash_t, hive::chain::full_transaction_ptr > _deliverable;
+  std::map< graphene::net::item_hash_t, std::vector< char > > _deliverable_raw;
   std::vector< std::shared_ptr< hive::chain::full_block_type > > _chain;
   std::map< hive::protocol::block_id_type, size_t > _chain_index;
   std::map< graphene::net::item_hash_t, std::shared_ptr< hive::chain::full_block_type > > _deliverable_blocks;
@@ -838,11 +869,16 @@ public:
     } ).wait();
   }
 
-  /// Connects and does the key exchange, after which writes are encrypted
-  void connect_secure( const fc::ip::endpoint& node_endpoint )
+  /**
+   * Connects and does the key exchange, after which writes are encrypted. Another loopback @p local_address
+   * (127.0.0.2, ...) stands in for another host.
+   */
+  void connect_secure( const fc::ip::endpoint& node_endpoint, const std::string& local_address = "" )
   {
     _thread.async( [&]()
     {
+      if( !local_address.empty() )
+        _socket.bind( fc::ip::endpoint( fc::ip::address( local_address ), 0 ) );
       _socket.connect_to( node_endpoint );
       start_reading( true );
     } ).wait();

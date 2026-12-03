@@ -51,6 +51,10 @@ public:
 
   void broadcast_block(const std::shared_ptr<hive::chain::full_block_type>& full_block);
   void broadcast_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
+  /// As broadcast_block() and broadcast_transaction(), but without waiting for the p2p thread, for the chain's writer
+  /// thread: the items are broadcast in the order they were handed over this way, and dropped once p2p is shutting down
+  void broadcast_block_without_waiting(const std::shared_ptr<hive::chain::full_block_type>& full_block);
+  void broadcast_transaction_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction);
   void set_block_production( bool producing_blocks );
   fc::variant_object get_info();
   /// the parameters the p2p node runs with, after p2p-parameters and the p2p options are applied

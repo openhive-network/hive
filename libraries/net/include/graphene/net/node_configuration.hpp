@@ -39,8 +39,8 @@ struct node_configuration
     * whether maximum_connections_per_host gives way, host_limit_relax_delay after start, to connections we dial while
     * other hosts can't fill desired_number_of_connections, and to peers that dial us while we hold fewer than that, up
     * to their host's share of it and half of it at most; false keeps it a hard limit.  Defaults to true, except that
-    * advanced node parameters that set maximum_connections_per_host and not this make it false, so a limit the
-    * operator chose stays hard unless the operator relaxes it.  A value saved in node_config.json is not used
+    * advanced node parameters or a node_config.json that set maximum_connections_per_host and not this make it false,
+    * so a limit the operator chose stays hard unless the operator relaxes it
     */
    bool relax_per_host_limit = true;
    /**
@@ -63,7 +63,7 @@ struct node_configuration
    uint32_t peer_inactivity_timeout = GRAPHENE_NET_PEER_HANDSHAKE_INACTIVITY_TIMEOUT;
    /**
     * peer expansion, N seconds (default 90; 0 = never):
-    * 1. When it starts: our head is behind (older than GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) and no peer has
+    * 1. When it starts: our head is behind (older than GRAPHENE_NET_HEAD_BEHIND_SEC) and no peer has
     *    delivered us a block that we push for N s.
     * 2. The trial: every current peer is kept, and the node dials up to GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS
     *    extra peers, preferring new hosts.  They get N s to deliver a block.
@@ -80,6 +80,12 @@ struct node_configuration
     * before it is disconnected, if a candidate can take its slot; it may not take a slot again for as long.  0 = never
     */
    uint32_t silent_peer_disconnect_timeout = GRAPHENE_NET_DEFAULT_SILENT_PEER_DISCONNECT_TIMEOUT_SEC;
+   /**
+    * seconds an outbound connection is held, and its record's time verified grows old, before the record is verified
+    * again and its failed dials cleared (checked every GRAPHENE_NET_FETCH_UPDATED_PEER_LISTS_INTERVAL_MINUTES, or this
+    * often when shorter); from 1 to half of GRAPHENE_NET_PEERDB_VERIFIED_LIFETIME_SEC
+    */
+   uint32_t verified_peer_refresh_interval = GRAPHENE_NET_PEERDB_VERIFIED_REFRESH_INTERVAL_SEC;
 
    bool peer_advertising_disabled = false;
 
@@ -113,6 +119,7 @@ FC_REFLECT(graphene::net::node_configuration,
    (peer_inactivity_timeout)
    (peer_expansion_timeout)
    (silent_peer_disconnect_timeout)
+   (verified_peer_refresh_interval)
    (peer_advertising_disabled)
    (maximum_number_of_blocks_to_handle_at_one_time)
    (maximum_number_of_sync_blocks_to_prefetch)

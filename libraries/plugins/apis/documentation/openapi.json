@@ -14664,6 +14664,9 @@
                                     "node_public_key": "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
                                     "node_id": "03f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f00",
                                     "firewalled": "unknown",
+                                    "handshaking_connection_count": 1,
+                                    "closing_connection_count": 0,
+                                    "terminating_connection_count": 0,
                                     "connection_count": 12
                                 }
                             }
@@ -18042,6 +18045,21 @@
                         ],
                         "description": "Whether this node is believed to be behind a firewall."
                     },
+                    "handshaking_connection_count": {
+                        "type": "integer",
+                        "x-hive-type": "Uint32t",
+                        "description": "Number of connections still in the handshake."
+                    },
+                    "closing_connection_count": {
+                        "type": "integer",
+                        "x-hive-type": "Uint32t",
+                        "description": "Number of connections asked to close that have not closed yet."
+                    },
+                    "terminating_connection_count": {
+                        "type": "integer",
+                        "x-hive-type": "Uint32t",
+                        "description": "Number of connections closed forcibly whose closing has not finished yet."
+                    },
                     "connection_count": {
                         "type": "integer",
                         "x-hive-type": "Uint32t",
@@ -18054,6 +18072,9 @@
                     "node_public_key",
                     "node_id",
                     "firewalled",
+                    "handshaking_connection_count",
+                    "closing_connection_count",
+                    "terminating_connection_count",
                     "connection_count"
                 ]
             },

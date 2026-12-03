@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <graphene/net/config.hpp>
 #include <graphene/net/core_messages.hpp>
 #include <graphene/net/node.hpp>
 
@@ -159,6 +160,123 @@ BOOST_AUTO_TEST_CASE( kept_record_expires_a_window_after_it_was_kept )
   inventory.expire( start + 4 );
   BOOST_CHECK_EQUAL( inventory.size(), 0u );
   BOOST_CHECK_EQUAL( inventory.advertised_to_us_count( advertiser ), 0u );
+}
+
+/// A held record outlives the window until its hold ends, then lives a window from then, so the transaction is still
+/// not advertised back to its advertisers; one whose hold never ends goes a window after the hold's limit.
+BOOST_AUTO_TEST_CASE( held_record_expires_only_after_its_hold )
+{
+  // the window is 60 seconds: expire( now - 60 )
+  transaction_inventory inventory;
+  const auto advertiser = inventory.acquire_slot();
+  const auto other = inventory.acquire_slot();
+  for( uint32_t n : { 1, 2, 3 } )
+  {
+    inventory.record_advertised_to_us( advertiser, transaction( n ), start );
+    inventory.mark_received( transaction( n ) );
+  }
+  inventory.hold( transaction( 1 ), start + 3600, start );
+  inventory.hold( transaction( 2 ), start + 70, start );
+  inventory.hold( transaction( 4 ), start + 3600, start ); // creates none
+  BOOST_CHECK( inventory.find( transaction( 4 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.held_count(), 2u );
+
+  inventory.expire( start + 5 );
+  BOOST_CHECK( inventory.find( transaction( 3 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.size(), 2u );
+  inventory.expire( start + 6 );
+  inventory.expire( start + 70 );
+  BOOST_CHECK_EQUAL( inventory.size(), 2u );
+
+  inventory.expire( start + 71 );
+  BOOST_CHECK( inventory.find( transaction( 2 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( advertiser ), 1u );
+  BOOST_CHECK_EQUAL( inventory.held_count(), 1u );
+
+  // released long after its advertisement: the advertiser is still known to have it
+  inventory.end_hold( transaction( 1 ), start + 500 );
+  BOOST_CHECK_EQUAL( inventory.held_count(), 0u );
+  inventory.expire( start + 440 );
+  BOOST_CHECK( !advertise( inventory, advertiser, transaction( 1 ), start + 500 ) );
+  BOOST_CHECK( advertise( inventory, other, transaction( 1 ), start + 500 ) );
+
+  // and the record goes a window after it was released
+  inventory.expire( start + 500 );
+  BOOST_CHECK_EQUAL( inventory.size(), 1u );
+  inventory.expire( start + 501 );
+  BOOST_CHECK_EQUAL( inventory.size(), 0u );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( advertiser ), 0u );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( other ), 0u );
+}
+
+/// A hold lasts GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC at most, however much later the transaction expires, so records
+/// held for transactions the client never releases nor reports dropped go a window after that.
+BOOST_AUTO_TEST_CASE( hold_bounded_before_the_expiration )
+{
+  transaction_inventory inventory;
+  const auto advertiser = inventory.acquire_slot();
+  inventory.record_advertised_to_us( advertiser, transaction( 1 ), start );
+  inventory.mark_received( transaction( 1 ) );
+  inventory.hold( transaction( 1 ), start + 3600, start );
+
+  const fc::time_point_sec bound = start + GRAPHENE_NET_MAX_TRANSACTION_HOLD_SEC;
+  BOOST_REQUIRE( bound < start + 3600 );
+  inventory.expire( bound );
+  BOOST_CHECK_EQUAL( inventory.size(), 1u );
+  inventory.expire( bound + 1 );
+  BOOST_CHECK_EQUAL( inventory.size(), 0u );
+  BOOST_CHECK_EQUAL( inventory.held_count(), 0u );
+}
+
+/// A hold the client ends without releasing the transaction keeps the record no longer: it goes a window after a peer
+/// was last recorded in it, as if never held, and the held records are only the ones still held.
+BOOST_AUTO_TEST_CASE( cancelled_hold_keeps_the_record_no_longer )
+{
+  transaction_inventory inventory;
+  const auto advertiser = inventory.acquire_slot();
+  for( uint32_t n = 1; n <= 10; ++n )
+  {
+    inventory.record_advertised_to_us( advertiser, transaction( n ), start );
+    inventory.mark_received( transaction( n ) );
+    inventory.hold( transaction( n ), start + 3600, start );
+  }
+  BOOST_CHECK_EQUAL( inventory.held_count(), 10u );
+  for( uint32_t n = 1; n <= 8; ++n )
+    inventory.cancel_hold( transaction( n ) );
+  inventory.cancel_hold( transaction( 1 ) ); // no longer held
+  inventory.cancel_hold( transaction( 11 ) ); // no record
+  BOOST_CHECK_EQUAL( inventory.held_count(), 2u );
+
+  inventory.expire( start + 1 );
+  BOOST_CHECK_EQUAL( inventory.size(), 2u );
+  BOOST_CHECK( inventory.find( transaction( 9 ) ) != nullptr );
+  BOOST_CHECK( inventory.find( transaction( 10 ) ) != nullptr );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( advertiser ), 2u );
+}
+
+/// A peer that advertises a transaction we already have is marked as having it, in an existing record only: it is
+/// not advertised to them, and it doesn't count against their limit of advertisements to us.
+BOOST_AUTO_TEST_CASE( peer_marked_as_having_a_transaction_we_have )
+{
+  transaction_inventory inventory;
+  const auto source = inventory.acquire_slot();
+  const auto late = inventory.acquire_slot();
+  const auto other = inventory.acquire_slot();
+  inventory.record_advertised_to_us( source, transaction( 1 ), start );
+  inventory.mark_received( transaction( 1 ) );
+  inventory.hold( transaction( 1 ), start + 3600, start );
+
+  inventory.mark_peer_has( late, transaction( 1 ) );
+  inventory.mark_peer_has( late, transaction( 1 ) );
+  inventory.mark_peer_has( late, transaction( 2 ) ); // creates none
+  BOOST_CHECK( inventory.find( transaction( 2 ) ) == nullptr );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_us_count( late ), 0u );
+  BOOST_CHECK_EQUAL( inventory.advertised_to_peer_count( late ), 1u );
+
+  inventory.end_hold( transaction( 1 ), start + 300 );
+  BOOST_CHECK( !advertise( inventory, source, transaction( 1 ), start + 300 ) );
+  BOOST_CHECK( !advertise( inventory, late, transaction( 1 ), start + 300 ) );
+  BOOST_CHECK( advertise( inventory, other, transaction( 1 ), start + 300 ) );
 }
 
 /// A released slot is cleared from every record, so the next peer given the slot knows nothing.

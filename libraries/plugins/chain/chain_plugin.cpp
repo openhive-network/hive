@@ -48,6 +48,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <queue>
+#include <map>
+#include <optional>
+#include <string>
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -78,6 +81,10 @@ typedef fc::static_variant<
 struct write_context
 {
   write_request_ptr             req_ptr;
+  // set for a fast-confirm of the shape the node takes: the sender it counts against, in its own lane or, past the
+  // sender's room there, in the ordinary queue
+  std::optional< std::string >  fast_confirm_sender;
+  bool                          fast_confirm_in_lane = false;
 };
 
 namespace detail {
@@ -243,14 +250,27 @@ class chain_plugin_impl
 
     std::shared_ptr< std::thread >   write_processor_thread;
 
-    // `priority_write_queue`, `write_queue` and `running` are guarded by the queue_mutex
+    // the queues, `queued_fast_confirms`, `overflowed_fast_confirms` and `running` are guarded by the queue_mutex
     std::mutex                       queue_mutex;
     std::condition_variable          queue_condition_variable;
 
     typedef std::shared_ptr<write_context> t_write_context_ptr;
     typedef std::queue<t_write_context_ptr> t_write_queue;
+    // the writer serves blocks first, then fast-confirms, then the other transactions, each queue in order
     t_write_queue                    priority_write_queue;
+    t_write_queue                    fast_confirm_write_queue;
     t_write_queue                    write_queue;
+    // how many fast-confirms each sender has in fast_confirm_write_queue
+    std::map< std::string, uint32_t > queued_fast_confirms;
+    // how many fast-confirms each sender has in write_queue, past its room in the lane.  While it has any, its later ones
+    // follow them there rather than taking the lane again as it drains: a sender's approvals are applied in the order they
+    // came, as one applied ahead of older ones makes their blocks irreversible, and those are then ignored
+    std::map< std::string, uint32_t > overflowed_fast_confirms;
+    // A sender's fast-confirms past this many take write_queue, so that the lane holds a bounded number per sender and
+    // one sender's do not delay another's.  A peer relays one approval per witness and block, and the lane is served
+    // before any other transaction, so its approvals drain as fast as they come; this admits two blocks' worth from
+    // every witness at once
+    static constexpr uint32_t max_queued_fast_confirms_per_sender = 2 * HIVE_MAX_WITNESSES;
 
     void add_to_any_queue( t_write_queue& any_queue, const t_write_context_ptr& ctx )
     {
@@ -265,9 +285,66 @@ class chain_plugin_impl
       add_to_any_queue( priority_write_queue, ctx );
     }
 
-    void add_to_write_queue( const t_write_context_ptr& ctx )
+    /// queues @p ctx, a request for @p tx_ctrl, in fast_confirm_write_queue if it is a fast-confirm of the shape the
+    /// node takes, its sender has room there and none of its sender's fast-confirms waits in write_queue, in write_queue
+    /// otherwise
+    void add_to_transaction_write_queue( const t_write_context_ptr& ctx, const transaction_flow_control& tx_ctrl )
     {
-      add_to_any_queue( write_queue, ctx );
+      const std::shared_ptr< full_transaction_type >& full_transaction = tx_ctrl.get_full_transaction();
+      const bool fast_confirm = db.is_fast_confirm_transaction( full_transaction ) &&
+                                hive::chain::has_acceptable_fast_confirm_shape( *full_transaction );
+      std::lock_guard<std::mutex> lock( queue_mutex );
+      if( fast_confirm )
+      {
+        const std::string& sender = tx_ctrl.get_sender();
+        ctx->fast_confirm_sender = sender;
+        const auto queued = queued_fast_confirms.find( sender );
+        ctx->fast_confirm_in_lane = overflowed_fast_confirms.find( sender ) == overflowed_fast_confirms.end() &&
+                                    ( queued == queued_fast_confirms.end() || queued->second < max_queued_fast_confirms_per_sender );
+        if( ctx->fast_confirm_in_lane )
+        {
+          ++queued_fast_confirms[ sender ];
+          fast_confirm_write_queue.push( ctx );
+        }
+        else
+        {
+          ++overflowed_fast_confirms[ sender ];
+          write_queue.push( ctx );
+        }
+      }
+      else
+        write_queue.push( ctx );
+      queue_condition_variable.notify_one();
+    }
+
+    /// requires queue_mutex held
+    bool write_queues_empty() const
+    {
+      return priority_write_queue.empty() && fast_confirm_write_queue.empty() && write_queue.empty();
+    }
+
+    /// requires queue_mutex held
+    size_t write_queues_size() const
+    {
+      return priority_write_queue.size() + fast_confirm_write_queue.size() + write_queue.size();
+    }
+
+    /// takes the request the writer serves next; requires queue_mutex held and a queue not empty
+    t_write_context_ptr pop_write_request()
+    {
+      t_write_queue& queue = !priority_write_queue.empty() ? priority_write_queue
+                           : !fast_confirm_write_queue.empty() ? fast_confirm_write_queue
+                           : write_queue;
+      t_write_context_ptr cxt = queue.front();
+      queue.pop();
+      if( cxt->fast_confirm_sender )
+      {
+        std::map< std::string, uint32_t >& counts = cxt->fast_confirm_in_lane ? queued_fast_confirms : overflowed_fast_confirms;
+        auto queued = counts.find( *cxt->fast_confirm_sender );
+        if( --queued->second == 0 )
+          counts.erase( queued );
+      }
+      return cxt;
     }
 
     bool                             running = true;
@@ -417,7 +494,17 @@ struct chain_plugin_impl::write_request_visitor
       STATSD_START_TIMER( "chain", "write_time", "push_transaction", 1.0f, cp.theApp)
       fc::time_point time_before_pushing_transaction = fc::time_point::now();
       ++count_tx_pushed;
-      tx_ctrl->set_relay( cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() ) );
+      const bool relay = cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() );
+      tx_ctrl->set_relay( relay );
+      // a fast-confirm is relayed exactly when it was recorded.  One submitted through the API that was ignored is
+      // still checked as a recorded one is, so a bad signature is reported as such (accept_transaction() refuses it
+      // in any case); a peer's isn't, whatever its sender, a key recovery being what ignoring it saves
+      if( !relay && cp.db.is_fast_confirm_transaction( tx_ctrl->get_full_transaction() ) )
+      {
+        tx_ctrl->set_ignored();
+        if( tx_ctrl->was_submitted_by_api() )
+          cp.db.validate_ignored_fast_confirm( tx_ctrl->get_full_transaction() );
+      }
       cp.cumulative_time_processing_transactions += fc::time_point::now() - time_before_pushing_transaction;
       STATSD_STOP_TIMER( "chain", "write_time", "push_transaction" )
 
@@ -606,11 +693,11 @@ void chain_plugin_impl::start_write_processing()
 
           //divide `max_time_to_wait` into smaller fragments (~500ms) in order to check faster `is_running` status
           int64_t chunk_time = max_time_to_wait.count() / time_fragments;
-          while (is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out)
+          while (is_running() && write_queues_empty() && !wait_timed_out)
           {
             size_t cnt = 0;
             size_t wait_timed_out_cnt = 0;
-            while( cnt < time_fragments && is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out )
+            while( cnt < time_fragments && is_running() && write_queues_empty() && !wait_timed_out )
             {
               if( queue_condition_variable.wait_for(lock, std::chrono::microseconds(chunk_time)) == std::cv_status::timeout )
               {
@@ -626,22 +713,13 @@ void chain_plugin_impl::start_write_processing()
           {
             std::lock_guard<std::mutex> _guard(finish.mtx);
             finish.status = true;
-            if( priority_write_queue.empty() && write_queue.empty() )
+            if( write_queues_empty() )
               break;
           }
           if (wait_timed_out) // we timed out, restart the while loop to print a "No P2P data" message
             continue;
-          // otherwise, we woke because the priority_write_queue or write_queue is non-empty
-          if( not priority_write_queue.empty() )
-          {
-            cxt = priority_write_queue.front();
-            priority_write_queue.pop();
-          }
-          else
-          {
-            cxt = write_queue.front();
-            write_queue.pop();
-          }
+          // otherwise, we woke because a write queue is non-empty
+          cxt = pop_write_request();
         }
 
         cumulative_time_waiting_for_work += fc::time_point::now() - wait_start_time;
@@ -707,7 +785,7 @@ void chain_plugin_impl::start_write_processing()
                   "held lock for ${write_lock_held_duration}us, ${i} items left in queue",
                   (write_lock_hold_time)
                   ("write_lock_held_duration", write_lock_held_duration.count())
-                  ("i", priority_write_queue.size() + write_queue.size()));
+                  ("i", write_queues_size()));
 
                 if ( is_running() ) {
                   break;
@@ -730,7 +808,7 @@ void chain_plugin_impl::start_write_processing()
 
             {
               std::unique_lock<std::mutex> lock(queue_mutex);
-              if (!running || (priority_write_queue.empty() && write_queue.empty()))
+              if (!running || write_queues_empty())
               {
                 fc::microseconds write_queue_processed_duration = fc::time_point::now() - write_lock_acquired_time;
                 //if (write_queue_processed_duration > fc::milliseconds(500))
@@ -739,20 +817,11 @@ void chain_plugin_impl::start_write_processing()
                           ("per_item", write_queue_processed_duration.count() / write_queue_items_processed));
                 break;
               }
-              if( not priority_write_queue.empty() )
-              {
-                cxt = priority_write_queue.front();
-                priority_write_queue.pop();
-              }
-              else
-              {
-                cxt = write_queue.front();
-                write_queue.pop();
-              }
+              cxt = pop_write_request();
             }
 
             last_popped_item_time = fc::time_point::now();
-          } // while items in priority_write_queue or write_queue and time limit not exceeded for live sync
+          } // while items in a write queue and time limit not exceeded for live sync
           head_block_time = db.head_block_time();
         }); // with_write_lock
 
@@ -1157,6 +1226,9 @@ void chain_plugin_impl::open()
 
 bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip, bool hold_unrelayed )
 {
+  // outside the rethrow below, which captures the whole transaction
+  hive::chain::require_acceptable_fast_confirm_shape( *full_transaction );
+  hive::chain::require_acceptable_pending_signature_count( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {
@@ -1169,6 +1241,7 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
     }
 
     auto sf = [&]( std::shared_ptr<full_block_type> new_head_block, uint32_t old_last_irreversible )-> std::optional< uint32_t > {
+      bool switched = false;
       try
       {
         hive::chain::detail::without_pending_transactions( db, existing_block_flow_control( new_head_block ),
@@ -1179,7 +1252,7 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
               uint32_t new_head_block_num = new_head_block->get_block_num();
 
               uint32_t skip = db.get_node_skip_flags();
-              default_block_writer->switch_forks( 
+              switched = default_block_writer->switch_forks(
                 new_head_block_id,
                 new_head_block_num,
                 skip,
@@ -1191,7 +1264,8 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
                 [&] ( const block_id_type end_block ) -> uint32_t
                   { return db.pop_block_extended( end_block ); }
                 );
-              theApp.notify_fork(new_head_block_num, new_head_block_id.str());
+              if( switched )
+                theApp.notify_fork(new_head_block_num, new_head_block_id.str());
 
               // when we switch forks, irreversibility will be re-evaluated at the end of every block pushed
               // on the new fork, so we don't need to mark the block as irreversible here
@@ -1204,6 +1278,9 @@ bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
       {
         return std::optional< uint32_t >( old_last_irreversible );
       }
+      // a refused switch left the node on its chain, where the candidate irreversible block isn't
+      if( !switched )
+        return std::optional< uint32_t >( old_last_irreversible );
       return std::optional< uint32_t >();
     }; // end sf lambda
 
@@ -1276,15 +1353,32 @@ bool chain_plugin_impl::push_block( const block_flow_control& block_ctrl, uint32
     db.set_revision( db.head_block_num() );
   }
 
-  bool result;
+  bool result = false;
   hive::chain::detail::with_skip_flags( db, skip, [&]()
   {
+    // a block that changes nothing in the state needs no pending transactions taken out and applied again
+    bool handled = false;
+    try
+    {
+      handled = default_block_writer->push_block_without_state_change( full_block, block_ctrl, db.head_block_num(),
+                                                                       db.head_block_id(), db.get_node_skip_flags() );
+    }
+    catch( unlinkable_block_exception& er )
+    {
+      FC_RETHROW_EXCEPTION( er, warn, "", FC_FORMAT_ARG_PARAMS( (new_block_header) ) );
+    }
+    FC_CAPTURE_AND_RETHROW( (block_num)(block_id) )
+    if( handled )
+      return;
+
     hive::chain::detail::without_pending_transactions( db, block_ctrl, [&]()
     {
       try
       {
         result = _push_block( block_ctrl );
-        db.notify_finish_push_block( full_block );
+        // nothing was applied: no witness is to confirm it
+        if( !block_ctrl.refused() && !block_ctrl.kept_unchecked() )
+          db.notify_finish_push_block( full_block );
         block_ctrl.on_end_of_apply_block();
       }
       catch( unlinkable_block_exception& er )
@@ -1794,13 +1888,12 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("rc-stats-report-type", bpo::value<string>()->default_value( "REGULAR" ), "Level of detail of daily RC stat reports: NONE, MINIMAL, REGULAR, FULL. Default REGULAR." )
       ("rc-stats-report-output", bpo::value<string>()->default_value( "ILOG" ), "Where to put daily RC stat reports: DLOG, ILOG, NOTIFY, LOG_NOTIFY, JSONL. Default ILOG. JSONL puts output to rc_stats.jsonl" )
       ("block-log-split", bpo::value<int>()->default_value( 9999 ), "Whether the block log should be single file (-1), not used at all & keeping only head block in memory (0), or split into files each containing 1M blocks & keeping N full million latest blocks (N). Default 9999." )
-      ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool. "
-       "Unless p2p-transaction-fetch-gate-threshold sets one, the p2p fetch gate closes at most at this size (see that option), and 0 disables it.")
+      ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
       ("rc-flood-relay-percent", bpo::value<uint16_t>()->default_value( 75 ), "Percentage of the RC flood level (rc-flood-level + 1 full blocks of pending) beyond which the pending this node relayed "
        "keeps a transaction received from a p2p peer in pending without relaying it to other peers yet, unless it is a privileged witness transaction. Such held transactions are relayed, "
-       "oldest first, as blocks bring the relayed pending back under that level, unless they leave pending first. 1-65535. Default 75; from 100 up a transaction not relayed has paid the "
-       "flood surcharge. The default p2p-transaction-fetch-gate-threshold follows it.")
+       "oldest first, each time a block makes pending reapply, while the relayed pending is within that level, unless they leave pending first. 1-65535. Default 75; from 100 up a "
+       "transaction not relayed has paid the flood surcharge.")
       ("rc-flood-surcharge", bpo::value<uint16_t>()->default_value( HIVE_100_PERCENT ), "Multiplication factor for temporary extra RC cost charged for each block above flood level before transaction is allowed to enter and remain in pending. 0-10000. Default 10000 (100%).")
 #ifdef USE_ALTERNATE_CHAIN_ID
       ("comment-archive", bpo::value<string>()->default_value("ROCKSDB"), "Type of comment archive to use: NONE means comments won't be archived, MEMORY keeps archived comments in memory, ROCKSDB stores them in RocksDB. Default: ROCKSDB")
@@ -2367,6 +2460,7 @@ bool chain_plugin::accept_block( const std::shared_ptr< p2p_block_flow_control >
 void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, const lock_type lock /* = lock_type::boost */  )
 {
   auto tx_ctrl = std::make_shared<transaction_flow_control>( full_transaction );
+  tx_ctrl->set_submitted_by_api();
   auto cxt = std::make_shared< write_context >();
   cxt->req_ptr = tx_ctrl;
   static std::atomic_int call_count = 0;
@@ -2382,7 +2476,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     std::shared_ptr<boost::promise<void>> accept_transaction_promise = std::make_shared<boost::promise<void>>();
     boost::unique_future<void> accept_transaction_future(accept_transaction_promise->get_future());
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2394,7 +2488,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     fc::promise<void>::ptr accept_transaction_promise = fc::promise<void>::create("accept_transaction");
     fc::future<void> accept_transaction_future(accept_transaction_promise);
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2402,6 +2496,15 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
   }
 
   tx_ctrl->rethrow_if_exception();
+  // a caller that broadcasts what it submitted would otherwise spread an approval that changes nothing; a peer's is
+  // dropped quietly instead (p2p_plugin)
+  if( tx_ctrl->was_ignored() )
+  {
+    const auto& approval = full_transaction->get_transaction().operations.front().get< hive::protocol::witness_block_approve_operation >();
+    FC_THROW_EXCEPTION( fc::assert_exception, "Fast-confirm from witness ${witness} for block #${block_num} was not recorded: the witness is not "
+                        "on the schedule, the block is already irreversible, or an approval at least as new is recorded for the witness",
+                        ("witness", approval.witness)("block_num", hive::protocol::block_header::num_from_id( approval.block_id )) );
+  }
 }
 
 void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_control>& trx_ctrl, const lock_type lock /* = lock_type::boost */ )
@@ -2413,23 +2516,30 @@ void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_con
   {
     std::shared_ptr<boost::promise<void>> queue_transaction_promise = std::make_shared<boost::promise<void>>();
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
   else
   {
     fc::promise<void>::ptr queue_transaction_promise = fc::promise<void>::create( "queue_transaction" );
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
 }
 
 void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_ptr& result, const hive::protocol::signed_transaction& trx,
   std::function< void( bool hf26_auth_fail )> on_full_trx, const lock_type lock /* = lock_type::boost */)
 { try {
+  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json.
+  // A fast-confirm is refused by its shape before anything recovers a key, and is not given to the worker pool: its
+  // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction()).
+  // A transaction with more signatures than its authorities can use is refused before that too
+  const bool fast_confirm = hive::chain::holds_block_approval( trx );
   result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, true /* cache this transaction */);
+  hive::chain::require_acceptable_fast_confirm_shape( *result );
+  hive::chain::require_acceptable_pending_signature_count( *result );
   on_full_trx( false );
-  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json
-  get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+  if( !fast_confirm )
+    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
   try
   {
     accept_transaction(result, lock);
@@ -2438,8 +2548,10 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
   {
     on_full_trx( true );
     result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::legacy, true /* cache this transaction */);
+    hive::chain::require_acceptable_fast_confirm_shape( *result );
     on_full_trx( false );
-    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+    if( !fast_confirm )
+      get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
     try
     {
       accept_transaction(result, lock);
@@ -2462,6 +2574,16 @@ bool chain_plugin::push_transaction( const std::shared_ptr<full_transaction_type
   *
   * @return true if we switched forks as a result of this push.
   */
+void chain_plugin::set_block_release_callback( std::function< void( const std::shared_ptr< full_block_type >& ) > release )
+{
+  my->default_block_writer->set_block_release_callback( std::move( release ) );
+}
+
+bool chain_plugin::is_unchecked_block( const block_id_type& id ) const
+{
+  return my->default_block_writer->is_unchecked_block( id );
+}
+
 bool chain_plugin::push_block( const block_flow_control& block_ctrl, uint32_t skip )
 {
   return my->push_block( block_ctrl, skip );
@@ -2586,11 +2708,6 @@ uint64_t chain_plugin::get_published_relay_limit() const
 uint32_t chain_plugin::get_published_maximum_block_size() const
 {
   return my->published_maximum_block_size.load( std::memory_order_relaxed );
-}
-
-uint64_t chain_plugin::get_max_mempool_size() const
-{
-  return my->max_mempool_size;
 }
 
 } } } // namespace hive::plugins::chain

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 using graphene::net::item_id;
 using graphene::net::message_in_progress;
@@ -114,6 +115,19 @@ BOOST_AUTO_TEST_CASE( burst_of_large_transactions_shrinks_request_quickly )
     estimate.record( HIVE_MAX_TRANSACTION_SIZE );
   BOOST_CHECK_GE( estimate.mean(), size_t( HIVE_MAX_TRANSACTION_SIZE ) / 2 );
   BOOST_CHECK_LE( estimate.max_transactions_per_request(), 2 * max_bytes / HIVE_MAX_TRANSACTION_SIZE );
+}
+
+/// A transaction counts as at most the largest the chain accepts, so however large the ones recorded, the mean stays
+/// within that size.
+BOOST_AUTO_TEST_CASE( recorded_size_is_clamped_to_the_largest_transaction )
+{
+  const size_t largest = 64 * 1024 - 256;
+  transaction_size_estimate estimate;
+  for( int i = 0; i < 100; ++i )
+    estimate.record( 2 * 1024 * 1024, largest );
+  BOOST_CHECK_EQUAL( estimate.mean(), largest );
+  estimate.record( 300, largest );
+  BOOST_CHECK_LT( estimate.mean(), largest );
 }
 
 /// A peer sending transactions larger than the whole byte limit is still asked for one at a time.
@@ -359,8 +373,9 @@ BOOST_AUTO_TEST_CASE( block_request_waits_while_its_message_arrives )
   BOOST_CHECK( with_transaction.timed_out( at( 6.1 ), timeout, &arriving ) == transaction );
 }
 
-/// A block request counts as sent from when the request for it was written to the socket, once it was; a request
-/// queued later is not marked written by an earlier one's write
+/// A block request counts as sent from when the request for it was written to the socket, and not before: while it
+/// waits in the send queue it is not sent at all.  A request queued later is not marked written by an earlier one's
+/// write
 BOOST_AUTO_TEST_CASE( block_requests_sent_when_written )
 {
   const fc::time_point start = fc::time_point::now();
@@ -370,17 +385,46 @@ BOOST_AUTO_TEST_CASE( block_requests_sent_when_written )
 
   requested_items requested;
   requested.insert( first, at( 0 ), fc::seconds( 1 ) );
-  BOOST_CHECK( requested.block_request_sent( first ) == at( 0 ) ); // still queued
+  BOOST_CHECK( !requested.block_request_sent( first ) ); // still queued
   requested.insert( second, at( 1 ), fc::seconds( 1 ) );
   // the request for the first, queued at once, is written after half a second in the queue
   requested.record_block_requests_written( at( 0.01 ), at( 0.5 ) );
   BOOST_CHECK( requested.block_request_sent( first ) == at( 0.5 ) );
-  BOOST_CHECK( requested.block_request_sent( second ) == at( 1 ) );
+  BOOST_CHECK( !requested.block_request_sent( second ) );
   requested.record_block_requests_written( at( 1.01 ), at( 2 ) );
   BOOST_CHECK( requested.block_request_sent( first ) == at( 0.5 ) );
   BOOST_CHECK( requested.block_request_sent( second ) == at( 2 ) );
   requested.erase( requested.find( first ) );
-  BOOST_CHECK( requested.block_request_sent( first ) == fc::time_point() );
+  BOOST_CHECK( !requested.block_request_sent( first ) );
+}
+
+/// The block a block message arriving from the peer answers is the first one requested among those whose request was
+/// written: the first of one request for several, as they were inserted (whatever their hashes), never one still
+/// queued, and the next one once it is erased
+BOOST_AUTO_TEST_CASE( oldest_written_block_request_is_the_one_answered )
+{
+  const fc::time_point start = fc::time_point::now();
+  std::vector< item_id > blocks;
+  for( const char* name : { "c", "a", "d", "b" } )
+    blocks.emplace_back( graphene::net::block_message_type, fc::ripemd160::hash( std::string( name ) ) );
+  const item_id transaction( graphene::net::trx_message_type, fc::ripemd160::hash( std::string( "t" ) ) );
+
+  requested_items requested;
+  BOOST_CHECK( !requested.oldest_written_block_request() );
+  requested.insert( transaction, start );
+  for( size_t i = 0; i < 3; ++i )
+    requested.insert( blocks[ i ], start, fc::seconds( 1 ) );
+  BOOST_CHECK( !requested.oldest_written_block_request() ); // still queued
+  requested.record_block_requests_written( start, start + fc::milliseconds( 10 ) );
+  requested.insert( blocks[ 3 ], start + fc::seconds( 1 ), fc::seconds( 1 ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 0 ] );
+  requested.erase( requested.find( blocks[ 0 ] ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 1 ] );
+  requested.erase( requested.find( blocks[ 1 ] ) );
+  requested.erase( requested.find( blocks[ 2 ] ) );
+  BOOST_CHECK( !requested.oldest_written_block_request() ); // the last one is still queued
+  requested.record_block_requests_written( start + fc::seconds( 1 ), start + fc::seconds( 2 ) );
+  BOOST_CHECK( requested.oldest_written_block_request() == blocks[ 3 ] );
 }
 
 /// The requested items count their transactions, which is what the window is judged on, and the blocks apart.

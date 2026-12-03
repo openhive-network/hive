@@ -47,17 +47,6 @@ _HELP_WITHOUT_DELAYS = """  --p2p-parameters arg
           endpoint_is_busy":true,"peer_inactivity_timeout":5} )
 """
 
-_HELP_WITH_IDLE_PEER_SENTENCE = """  --p2p-parameters arg
-          P2P network parameters. idle_peer_disconnect_timeout is the seconds
-          an active peer may deliver no block while this node is behind and
-          another peer delivers blocks, before it is replaced and kept out for
-          as long; 0 disables replacing idle peers, the default (180 enables
-          it). (Default: {"listen_endpoint":"0.0.0.0:0","accept_incoming_connec
-          tions":true,"wait_if_endpoint_is_busy":true,"peer_inactivity_timeout"
-          :5} )
-  --pacemaker-source arg
-"""
-
 _HELP_WITH_PEER_EXPANSION_STEPS = """  --p2p-parameters arg
           P2P network parameters. peer_expansion_timeout, N seconds, adds
           peers when none delivers blocks: 1. It starts when this node's head
@@ -93,19 +82,17 @@ def test_only_given_parameters_known_to_the_binary_are_applied() -> None:
 
 
 def test_the_default_is_read_whatever_sentences_precede_it() -> None:
-    before_idle_peer_sentence = p2p_parameters.defaults_from_help(_HELP_WITHOUT_DELAYS)
-    with_idle_peer_sentence = p2p_parameters.defaults_from_help(_HELP_WITH_IDLE_PEER_SENTENCE)
-
+    without_sentences = p2p_parameters.defaults_from_help(_HELP_WITHOUT_DELAYS)
     with_peer_expansion_steps = p2p_parameters.defaults_from_help(_HELP_WITH_PEER_EXPANSION_STEPS)
 
-    assert with_idle_peer_sentence == before_idle_peer_sentence
-    assert with_peer_expansion_steps == {**before_idle_peer_sentence, "peer_expansion_timeout": 90}
-    assert with_idle_peer_sentence == {
+    assert with_peer_expansion_steps == {
         "listen_endpoint": "0.0.0.0:0",
         "accept_incoming_connections": True,
         "wait_if_endpoint_is_busy": True,
         "peer_inactivity_timeout": 5,
+        "peer_expansion_timeout": 90,
     }
+    assert with_peer_expansion_steps == {**without_sentences, "peer_expansion_timeout": 90}
 
 
 def test_help_without_p2p_parameters_is_refused() -> None:
@@ -401,9 +388,11 @@ def _p2p_statistics(logged_at: int, requested: int, examined: int, completions: 
         "withholding": {
             "not_available_answers": 4,
             "busy_answers": 3,
-            "late_block_copies": 2,
             "strikes": 1,
             "disconnects": 0,
+        },
+        "block_fetching": {
+            "late_block_copies": 2,
         },
     }
     prefix = f"{_log_time(logged_at, 3)} node.cpp:2190                  statistics_report_loop ] "
@@ -527,12 +516,13 @@ def test_report_of_a_finished_run(tmp_path: Path, relay_format: str) -> None:
     assert witness["withholding"] == {
         "not_available_answers": 8,
         "busy_answers": 6,
-        "late_block_copies": 4,
         "strikes": 2,
         "disconnects": 0,
     }
+    assert witness["block_fetching"] == {"late_block_copies": 4}
     assert "p2p stats witness" in report.format_summary(summary)
     assert "2 strikes, 0 disconnects for strikes" in report.format_summary(summary)
+    assert "block fetching 4 late block copies" in report.format_summary(summary)
 
 
 def test_a_report_names_the_colonies_with_their_own_mix_or_start(tmp_path: Path) -> None:
@@ -1198,7 +1188,7 @@ def test_a_preset_sets_the_flood_load_and_a_labelled_hived_option_only_its_build
 
     cli.main([
         *("ab", "flood", *common, *builds, "--preset", "flood-ch24", "--blocks", "20"),
-        *("--hived-option", "nogate:all=p2p-transaction-fetch-gate-threshold=0"),
+        *("--hived-option", "gate:all=p2p-transaction-fetch-gate-threshold=63M"),
         *("--hived-option", 'relay1=log-logger={"name":"p2p","level":"debug","appender":"p2p"}'),
     ])
 
@@ -1207,8 +1197,8 @@ def test_a_preset_sets_the_flood_load_and_a_labelled_hived_option_only_its_build
         ("nogate", "chain", 1, 24, 360000, 20),
     ]
     p2p_debug = ["relay1", "log-logger", '{"name":"p2p","level":"debug","appender":"p2p"}']
-    assert specs[0].hived_options == [p2p_debug]
-    assert specs[1].hived_options == [["all", "p2p-transaction-fetch-gate-threshold", "0"], p2p_debug]
+    assert specs[0].hived_options == [["all", "p2p-transaction-fetch-gate-threshold", "63M"], p2p_debug]
+    assert specs[1].hived_options == [p2p_debug]
 
     exit_code = cli.main([
         *("run", "r", *common, "--hived", str(hived), "--tpb", "10", "--hived-option", "b:all=max-mempool-size=1G")

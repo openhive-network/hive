@@ -122,7 +122,7 @@ namespace graphene { namespace net {
      
      block_message as_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const;
      compressed_block_message as_compressed_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const;
-     trx_message as_trx_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const;
+     trx_message as_trx_message() const;
   };
 
 

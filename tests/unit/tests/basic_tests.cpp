@@ -1091,6 +1091,38 @@ BOOST_AUTO_TEST_CASE( seeded_process_local_hashers )
     BOOST_CHECK_EQUAL( size_t( counter.at( account_name_type( "name" + std::to_string( i ) ) ) ), i );
 }
 
+BOOST_AUTO_TEST_CASE( seeded_pending_transaction_index )
+{
+  // ids sharing their first 8 bytes, which is all std::hash< fc::ripemd160 > looks at
+  const uint32_t count = 100000;
+  using pending_tx_index = decltype( database::_pending_tx_index );
+  pending_tx_index index;
+  for( uint32_t n = 0; n < count; ++n )
+  {
+    transaction_id_type id;
+    id._hash[ 0 ] = 0x12345678;
+    id._hash[ 1 ] = 0x9abcdef0;
+    id._hash[ 2 ] = n;
+    id._hash[ 3 ] = ~n;
+    id._hash[ 4 ] = n * 2654435761u;
+    BOOST_REQUIRE( index.insert( id ).second );
+  }
+  BOOST_REQUIRE_EQUAL( index.size(), count );
+  size_t fullest = 0;
+  for( size_t bucket = 0; bucket < index.bucket_count(); ++bucket )
+    fullest = std::max( fullest, index.bucket_size( bucket ) );
+  // a random hash puts about ten in the fullest bucket, the leading bytes all of them in one
+  BOOST_CHECK_LE( fullest, 64u );
+
+  // each set draws its own seed; a copy keeps it, so lookups find what was inserted
+  const pending_tx_index::hasher hash_a, hash_b;
+  const pending_tx_index::hasher hash_copy = hash_a;
+  const transaction_id_type id = fc::ripemd160::hash( std::string( "transaction" ) );
+  BOOST_CHECK_NE( hash_a( id ), hash_b( id ) );
+  BOOST_CHECK_EQUAL( hash_a( id ), hash_copy( id ) );
+  BOOST_CHECK( index.find( *index.begin() ) != index.end() );
+}
+
 BOOST_AUTO_TEST_CASE( fc_static_variant_alignment )
 {
   BOOST_CHECK_EQUAL( sizeof(__test_for_alignment), 80u );

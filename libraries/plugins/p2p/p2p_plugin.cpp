@@ -23,6 +23,7 @@
 #include <boost/any.hpp>
 
 #include <chrono>
+#include <mutex>
 
 using std::string;
 using std::vector;
@@ -51,7 +52,7 @@ public:
   virtual void on_worker_done( appbase::application& app ) const override
   {
     transaction_flow_control::on_worker_done( app );
-    on_validated( get_exception(), should_relay() );
+    on_validated( get_exception(), should_relay(), was_ignored() );
   }
 
   virtual bool can_be_held() const override { return true; }
@@ -96,8 +97,10 @@ public:
 
   // node_delegate interface
   virtual bool has_item( const graphene::net::item_id& ) override;
+  virtual bool is_unchecked_block( const graphene::net::item_hash_t& block_id ) override;
   virtual graphene::net::block_handling_result handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool) override;
   virtual void submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
+                                  const graphene::net::node_id_t& originating_peer,
                                   graphene::net::transaction_validated_callback on_validated) override;
   virtual void handle_message( const graphene::net::message& ) override;
   virtual std::vector< graphene::net::item_hash_t > get_block_ids( const std::vector< graphene::net::item_hash_t >&, uint32_t&, uint32_t ) override;
@@ -113,6 +116,7 @@ public:
   virtual uint32_t get_tail_block_num() const override;
   virtual bool is_at_live_sync() override;
   virtual graphene::net::pending_transaction_pool_size get_pending_transaction_pool_size() const override;
+  virtual uint32_t get_maximum_transaction_size() const override;
   virtual void set_transaction_release_callback( graphene::net::transaction_release_callback release ) override;
   virtual uint32_t estimate_last_known_fork_from_git_revision_timestamp( uint32_t ) const override;
   virtual void error_encountered( const std::string& message, const fc::oexception& error ) override;
@@ -133,8 +137,8 @@ public:
   fc::optional<uint32_t> transaction_flush_delay_us;
   fc::optional<uint32_t> fetch_items_minimum_interval_us;
   fc::optional<uint32_t> max_transactions_in_flight;
-  /// p2p-transaction-fetch-gate-threshold in bytes; unset for graphene::net::default_transaction_fetch_gate_threshold()
-  fc::optional<uint64_t> transaction_fetch_gate_threshold;
+  /// p2p-transaction-fetch-gate-threshold in bytes; 0 (no gate) unless set
+  uint64_t transaction_fetch_gate_threshold = 0;
   fc::optional<uint32_t> max_connections_per_host;
   fc::optional<bool> relax_per_host_limit;
   vector<string> host_limit_exempt;
@@ -144,6 +148,8 @@ public:
   shutdown_mgr shutdown_helper;
 
   std::unique_ptr<graphene::net::node> node;
+  /// held while node is set or reset, and by the hand-overs that don't wait for the p2p thread, which run on other threads
+  std::mutex node_mutex;
 
   plugins::chain::chain_plugin& chain;
 
@@ -157,14 +163,18 @@ bool p2p_plugin_impl::has_item( const graphene::net::item_id& id )
 {
   try
   {
+    // Only blocks are looked up: the node asks about nothing else, and for any other type the answer would need the
+    // chain's read lock, which the p2p thread must not wait for (the chain's writer can be waiting for the p2p thread)
     if( id.item_type == graphene::net::block_message_type )
       return chain.block_reader().is_known_block(id.item_hash);
-    else
-      return chain.db().with_read_lock( [&]() {
-        return chain.db().is_known_transaction(id.item_hash);
-      });
+    return false;
   }
   FC_CAPTURE_LOG_AND_RETHROW( (id) )
+}
+
+bool p2p_plugin_impl::is_unchecked_block( const graphene::net::item_hash_t& block_id )
+{
+  return chain.is_unchecked_block( block_id );
 }
 
 graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::shared_ptr<hive::chain::full_block_type>& full_block, bool sync_mode)
@@ -202,7 +212,13 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
         else
           p2p_block_ctrl = std::make_shared<chain::p2p_block_flow_control>(full_block, skip_flags);
         const bool switched_forks = chain.accept_block(p2p_block_ctrl, sync_mode);
-        if (p2p_block_ctrl->ignored())
+        if (p2p_block_ctrl->producer_refused())
+          result = graphene::net::block_handling_result::refused_producer;
+        else if (p2p_block_ctrl->refused())
+          result = graphene::net::block_handling_result::refused;
+        else if (p2p_block_ctrl->kept_unchecked())
+          result = graphene::net::block_handling_result::kept_unchecked;
+        else if (p2p_block_ctrl->ignored())
           result = graphene::net::block_handling_result::ignored;
         else if (switched_forks)
           result = graphene::net::block_handling_result::switched_forks;
@@ -264,6 +280,7 @@ graphene::net::block_handling_result p2p_plugin_impl::handle_block(const std::sh
 } FC_CAPTURE_AND_RETHROW((sync_mode)) }
 
 void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction,
+                                         const graphene::net::node_id_t& originating_peer,
                                          graphene::net::transaction_validated_callback on_validated)
 {
   if (shutdown_helper.is_running())
@@ -272,8 +289,10 @@ void p2p_plugin_impl::submit_transaction(const std::shared_ptr<hive::chain::full
     {
       action_catcher ac( shutdown_helper, hive_p2p_handler_type::HIVE_P2P_TRANSACTION_HANDLER );
 
-      chain.queue_transaction(std::make_shared<p2p_transaction_flow_control>(full_transaction, std::move(on_validated)),
-                              chain::chain_plugin::lock_type::fc);
+      auto trx_ctrl = std::make_shared<p2p_transaction_flow_control>(full_transaction, std::move(on_validated));
+      // the peer's proven node key: the chain counts each sender's fast-confirms under it
+      trx_ctrl->set_sender(std::string(originating_peer.begin(), originating_peer.end()));
+      chain.queue_transaction(trx_ctrl, chain::chain_plugin::lock_type::fc);
 
     } FC_CAPTURE_AND_RETHROW((full_transaction->get_transaction()))
   }
@@ -401,10 +420,14 @@ void p2p_plugin_impl::set_transaction_release_callback( graphene::net::transacti
 
 graphene::net::pending_transaction_pool_size p2p_plugin_impl::get_pending_transaction_pool_size() const
 {
-  const uint64_t threshold = transaction_fetch_gate_threshold ? *transaction_fetch_gate_threshold
-    : graphene::net::default_transaction_fetch_gate_threshold( chain.get_published_relay_limit(), chain.get_max_mempool_size(),
-                                                               chain.get_published_maximum_block_size() );
-  return { chain.get_published_pending_transactions_size(), threshold };
+  return { chain.get_published_pending_transactions_size(), transaction_fetch_gate_threshold };
+}
+
+uint32_t p2p_plugin_impl::get_maximum_transaction_size() const
+{
+  // the limit database::process_non_fast_confirm_transaction() applies
+  const uint32_t maximum_block_size = chain.get_published_maximum_block_size();
+  return maximum_block_size > 256 ? maximum_block_size - 256 : 0;
 }
 
 // Runs on the p2p thread as a long-lived task while any seed string from the configuration is
@@ -537,11 +560,13 @@ void p2p_plugin::set_program_options( bpo::options_description& cli, bpo::option
      "and blocks, are still read and processed as they arrive. Default 10000; 0 for no limit. Overrides maximum_transactions_in_flight in p2p-parameters.")
     ("p2p-transaction-fetch-gate-threshold", bpo::value<string>(), "Pending transactions size (e.g. 300M) above which the node requests only "
      BOOST_PP_STRINGIZE(GRAPHENE_NET_MIN_TRANSACTIONS_PER_GATED_FETCH) " transactions per " BOOST_PP_STRINGIZE(GRAPHENE_NET_TRANSACTION_FETCH_GATE_RECHECK_MS) " ms "
-     "from its peers (blocks are fetched as always). 0 disables this fetch gate. By default it is "
-     BOOST_PP_STRINGIZE(GRAPHENE_NET_TRANSACTION_FETCH_GATE_MARGIN_PERCENT) "% of the pending size beyond which transactions are not relayed "
-     "(see rc-flood-relay-percent), at most max-mempool-size but at least one block above that size, "
-     "so that it engages only after the RC flood surcharge and not relaying; with max-mempool-size 0 there is no gate by default.")
-    ("p2p-max-connections-per-host", bpo::value<uint32_t>(), "Maximum number of connections held to one host, an IPv4 address or an IPv6 /64, inbound and outbound together. "
+     "from its peers (blocks are fetched as always). Default 0: no fetch gate. When set, it is best twice the pending size beyond which "
+     "transactions are not relayed (rc-flood-relay-percent of rc-flood-level + 1 full blocks), at most max-mempool-size and at least one "
+     "full block above that size; when max-mempool-size is below that size plus one block, the latter wins and the gate is above "
+     "max-mempool-size. It then engages after not relaying, and after the RC flood surcharge unless it is below rc-flood-level + 1 full "
+     "blocks, as with an rc-flood-relay-percent below 50 (see libraries/net/README.md). A threshold below the size beyond which "
+     "transactions are not relayed closes the gate before both.")
+    ("p2p-max-connections-per-host", bpo::value<uint32_t>(), "Maximum number of connections held to one host, an IPv4 address or an IPv6 /48, inbound and outbound together. "
      "A hello beyond it is rejected, and the peer counts that as a failed attempt and backs off. Loopback addresses and p2p-host-limit-exempt "
      "ones are not limited, and neither are the seed nodes and add_node targets this node dials (they still count against their host's limit). "
      "Behind a proxy that rewrites the source address of inbound peers (docker-proxy, rootless Docker) every inbound peer is on the proxy's "
@@ -558,7 +583,7 @@ void p2p_plugin::set_program_options( bpo::options_description& cli, bpo::option
      "connections p2p-max-connections-per-host does not limit, such as a proxy that rewrites the source address of inbound peers. "
      "May be given more than once. Added to host_limit_exempt_subnets in p2p-parameters, which lists loopback by default.")
     ("p2p-parameters", bpo::value<string>(), ("P2P network parameters. peer_expansion_timeout, N seconds, adds peers when none delivers blocks: "
-     "1. It starts when this node's head is more than " BOOST_PP_STRINGIZE(GRAPHENE_NET_IDLE_PEERS_HEAD_BEHIND_SEC) " s old "
+     "1. It starts when this node's head is more than " BOOST_PP_STRINGIZE(GRAPHENE_NET_HEAD_BEHIND_SEC) " s old "
      "and no peer has delivered a block for N s. "
      "2. It keeps every current peer and dials up to " BOOST_PP_STRINGIZE(GRAPHENE_NET_PEER_EXPANSION_EXTRA_CONNECTIONS) " extra peers, "
      "preferring new hosts; they get N s to deliver a block. "
@@ -597,8 +622,6 @@ void p2p_plugin::plugin_initialize(const boost::program_options::variables_map& 
 
   if( options.count( "p2p-transaction-fetch-gate-threshold" ) )
     my->transaction_fetch_gate_threshold = fc::parse_size( options.at( "p2p-transaction-fetch-gate-threshold" ).as< string >() );
-  else if( my->chain.get_max_mempool_size() == 0 )
-    ilog( "max-mempool-size is 0, so the p2p transaction fetch gate is disabled; p2p-transaction-fetch-gate-threshold can set one" );
 
   if( options.count( "p2p-max-connections-per-host" ) )
     my->max_connections_per_host = options.at( "p2p-max-connections-per-host" ).as< uint32_t >();
@@ -652,6 +675,10 @@ void p2p_plugin::plugin_initialize(const boost::program_options::variables_map& 
   {
     fc::variant var = fc::json::from_string( options.at("p2p-parameters").as<string>(), fc::json::format_validation_mode::full, fc::json::strict_parser );
     my->config = var.get_object();
+    const fc::variant_object known = fc::variant( graphene::net::node_configuration() ).get_object();
+    for( const fc::mutable_variant_object::entry& parameter : my->config )
+      if( !known.contains( parameter.key().c_str() ) )
+        wlog( "Unknown p2p-parameters key ${key} is ignored", ("key", parameter.key()) );
   }
 }
 
@@ -672,9 +699,17 @@ void p2p_plugin::plugin_finalize_startup()
 
   my->p2p_thread.async( [this]
   {
-    my->node.reset(new graphene::net::node(my->user_agent, get_app(), my->chain.get_thread_pool()));
+    {
+      std::lock_guard<std::mutex> guard( my->node_mutex );
+      my->node.reset(new graphene::net::node(my->user_agent, get_app(), my->chain.get_thread_pool()));
+    }
     my->node->load_configuration(get_app().data_dir() / "p2p");
     my->node->set_node_delegate( &(*my) );
+    // blocks kept unchecked were not relayed; on the writer thread, which the p2p thread may be waiting for
+    my->chain.set_block_release_callback( [this]( const std::shared_ptr<hive::chain::full_block_type>& full_block )
+    {
+      broadcast_block_without_waiting( full_block );
+    } );
 
     if( my->endpoint )
     {
@@ -819,6 +854,8 @@ void p2p_plugin::plugin_pre_shutdown() {
     elog("P2P shutdown timed out before all blocks/transactions were processed: ${e}", (e));
   }
 
+  my->chain.set_block_release_callback( {} );
+
   ilog("P2P Plugin: terminating p2p tasks");
   if( my->retry_unresolved_seeds_task.valid() )
   {
@@ -844,7 +881,12 @@ void p2p_plugin::plugin_pre_shutdown() {
     ilog("Waiting for p2p_thread quit");
     my->p2p_thread.quit();
     ilog("p2p_thread quit done");
-    my->node.reset();
+    std::unique_ptr<graphene::net::node> closed_node;
+    {
+      std::lock_guard<std::mutex> guard( my->node_mutex );
+      closed_node = std::move( my->node );
+    }
+    closed_node.reset();
   }
   else
   {
@@ -876,6 +918,27 @@ void p2p_plugin::broadcast_transaction(const std::shared_ptr<hive::chain::full_t
 
   ulog("Broadcasting tx #${id}", ("id", full_transaction->get_transaction_id()));
   my->node->broadcast(full_transaction);
+}
+
+void p2p_plugin::broadcast_block_without_waiting(const std::shared_ptr<hive::chain::full_block_type>& full_block)
+{
+  std::lock_guard<std::mutex> guard( my->node_mutex );
+  if( !my->node )
+    return;
+
+  ulog("Broadcasting block #${block_num} with ${transaction_count} transactions",
+       ("block_num", full_block->get_block_num())("transaction_count", full_block->get_full_transactions().size()));
+  my->node->broadcast_without_waiting(full_block);
+}
+
+void p2p_plugin::broadcast_transaction_without_waiting(const std::shared_ptr<hive::chain::full_transaction_type>& full_transaction)
+{
+  std::lock_guard<std::mutex> guard( my->node_mutex );
+  if( !my->node )
+    return;
+
+  ulog("Broadcasting tx #${id}", ("id", full_transaction->get_transaction_id()));
+  my->node->broadcast_without_waiting(full_transaction);
 }
 
 void p2p_plugin::set_block_production( bool producing_blocks )

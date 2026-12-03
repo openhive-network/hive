@@ -1758,13 +1758,11 @@ BOOST_AUTO_TEST_CASE( rc_flood_surcharge_privilege_and_relay )
 
     const uint16_t flood_level = 2;
     resource_credits::set_flood_limiters( flood_level, HIVE_100_PERCENT );
-    const size_t max_mempool_size = db->_max_mempool_size;
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     db->_flood_relay_percent = 100;
-    BOOST_SCOPE_EXIT( this_, max_mempool_size, flood_relay_percent )
+    BOOST_SCOPE_EXIT( this_, flood_relay_percent )
     {
       resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
-      this_->db->_max_mempool_size = max_mempool_size;
       this_->db->_flood_relay_percent = flood_relay_percent;
     } BOOST_SCOPE_EXIT_END
 
@@ -1868,13 +1866,50 @@ BOOST_AUTO_TEST_CASE( rc_flood_surcharge_privilege_and_relay )
     BOOST_REQUIRE( !db->_popped_tx.empty() );
     BOOST_CHECK( db->_popped_tx.front()->check_privilege() );
 
-    BOOST_TEST_MESSAGE( "--- max-mempool-size 0 doesn't change what is relayed" );
-    db->_max_mempool_size = 0;
-    BOOST_CHECK( push( "alice", flood - 1 ).relay );
-    BOOST_CHECK( push( "alice", relay_limit ).relay );
-    BOOST_CHECK( !push( "alice", relay_limit + 1 ).relay );
+    BOOST_TEST_MESSAGE( "--- rc-flood-relay-percent 50: not relaying starts halfway to the flood level, before the surcharge" );
+    db->_flood_relay_percent = 50;
+    const uint64_t half_relay_limit = db->get_relay_limit();
+    BOOST_REQUIRE_EQUAL( half_relay_limit, flood / 2 );
+    BOOST_CHECK( push( "alice", half_relay_limit ).relay );
+    const outcome before_the_surcharge = push( "alice", half_relay_limit + 1 );
+    BOOST_CHECK_EQUAL( before_the_surcharge.charged, before_the_surcharge.cost );
+    BOOST_CHECK( !before_the_surcharge.relay );
+
+    BOOST_TEST_MESSAGE( "--- rc-flood-relay-percent 200: surcharged transactions are relayed up to twice the flood level" );
+    db->_flood_relay_percent = 200;
+    const uint64_t double_relay_limit = db->get_relay_limit();
+    BOOST_REQUIRE_EQUAL( double_relay_limit, 2 * flood );
+    const outcome surcharged = push( "alice", double_relay_limit );
+    BOOST_CHECK_GT( surcharged.charged, surcharged.cost );
+    BOOST_CHECK( surcharged.relay );
+    BOOST_CHECK( !push( "alice", double_relay_limit + 1 ).relay );
 
     generate_block();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( transaction_not_counted_in_relayed_pending_is_worth_relaying )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing that a transaction larger than the relayed pending has nothing relayed ahead of it" );
+
+    generate_block();
+    BOOST_REQUIRE( db->_pending_tx.empty() );
+    BOOST_REQUIRE_EQUAL( db->_pending_tx_relayed_size, 0u );
+
+    transfer_operation transfer;
+    transfer.from = HIVE_INIT_MINER_NAME;
+    transfer.to = HIVE_NULL_ACCOUNT;
+    transfer.amount = ASSET( "0.001 TESTS" );
+    signed_transaction tx;
+    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    tx.operations.push_back( transfer );
+    const full_transaction_ptr full_tx = build_transaction( tx, { init_account_priv_key }, pack_type::hf26 );
+    BOOST_REQUIRE_GT( full_tx->get_transaction_size(), db->_pending_tx_relayed_size );
+    BOOST_REQUIRE( !db->rc().is_privileged_transaction( *full_tx ) );
+    BOOST_CHECK( db->is_worth_relaying( *full_tx ) );
   }
   FC_LOG_AND_RETHROW()
 }
@@ -1890,7 +1925,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_as_relayed_pending_drains )
     const uint16_t flood_relay_percent = db->_flood_relay_percent;
     db->_flood_relay_percent = 50;
     std::vector< full_transaction_ptr > released_since;
-    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx ) { released_since.push_back( tx ); } );
+    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released ) { if( released ) released_since.push_back( tx ); } );
     const auto take_released = [&]() { return std::exchange( released_since, {} ); };
     BOOST_SCOPE_EXIT( this_, flood_relay_percent )
     {
@@ -1999,6 +2034,192 @@ BOOST_AUTO_TEST_CASE( held_transactions_released_as_relayed_pending_drains )
                        size_of( head->get_full_transactions() ) + broadcast->get_transaction_size() + size_of( released ) );
     check_relayed_pending();
     BOOST_CHECK( take_released().empty() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( held_transactions_released_only_once_a_reapply_validates_them )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing that held transactions a reapply postpones are not released, the ones it drops are reported unreleased, and the ones it validates are released" );
+
+    // a witness's transactions are privileged only once a schedule update elected it
+    for( uint32_t i = 0; i < 2 * HIVE_MAX_WITNESSES && db->get_witness( HIVE_INIT_MINER_NAME ).schedule != witness_object::elected; ++i )
+      generate_block();
+    BOOST_REQUIRE( db->get_witness( HIVE_INIT_MINER_NAME ).schedule == witness_object::elected );
+
+    // the flood level is one block of pending, and the relay limit half of it
+    resource_credits::set_flood_limiters( 0, HIVE_100_PERCENT );
+    const uint16_t flood_relay_percent = db->_flood_relay_percent;
+    const size_t max_mempool_size = db->_max_mempool_size;
+    const std::optional< fc::microseconds > execution_limit = db->_pending_tx_execution_limit;
+    db->_flood_relay_percent = 50;
+    std::vector< full_transaction_ptr > released_since;
+    std::vector< full_transaction_ptr > dropped_since;
+    db->set_transaction_release_callback( [&]( const full_transaction_ptr& tx, bool released )
+    {
+      ( released ? released_since : dropped_since ).push_back( tx );
+    } );
+    const auto take_dropped = [&]() { return std::exchange( dropped_since, {} ); };
+    const auto take_released = [&]() { return std::exchange( released_since, {} ); };
+    BOOST_SCOPE_EXIT( this_, flood_relay_percent, max_mempool_size, execution_limit )
+    {
+      resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
+      this_->db->_flood_relay_percent = flood_relay_percent;
+      this_->db->_max_mempool_size = max_mempool_size;
+      this_->db->_pending_tx_execution_limit = execution_limit;
+      this_->db->set_transaction_release_callback( {} );
+    } BOOST_SCOPE_EXIT_END
+    db_plugin->debug_update( [&]( database& db )
+    {
+      db.modify( db.get_dynamic_global_properties(), [&]( dynamic_global_property_object& dgpo )
+      {
+        dgpo.set_maximum_block_size( HIVE_MIN_BLOCK_SIZE_LIMIT );
+      } );
+    } );
+    generate_block();
+    BOOST_REQUIRE_EQUAL( db->get_dynamic_global_properties().get_maximum_block_size(), uint32_t( HIVE_MIN_BLOCK_SIZE_LIMIT ) );
+    BOOST_REQUIRE( db->_pending_tx.empty() );
+    const uint64_t relay_limit = db->get_relay_limit();
+    BOOST_REQUIRE_EQUAL( relay_limit, uint64_t( HIVE_MIN_BLOCK_SIZE_LIMIT / 2 ) );
+
+    const auto size_of = []( const auto& transactions )
+    {
+      uint64_t size = 0;
+      for( const full_transaction_ptr& tx : transactions )
+        size += tx->get_transaction_size();
+      return size;
+    };
+    const auto check_relayed_pending = [&]()
+    {
+      auto next_held = db->_held_tx.begin();
+      for( const full_transaction_ptr& tx : db->_pending_tx )
+        if( next_held != db->_held_tx.end() && *next_held == tx )
+          ++next_held;
+      BOOST_CHECK( next_held == db->_held_tx.end() );
+      BOOST_CHECK_EQUAL( db->_pending_tx_size, size_of( db->_pending_tx ) );
+      BOOST_CHECK_EQUAL( db->_pending_tx_relayed_size, db->_pending_tx_size - size_of( db->_held_tx ) );
+    };
+    const auto in_block = [&]( const full_transaction_ptr& tx ) { return db->is_known_transaction( tx->get_transaction_id(), true ); };
+    const auto in_pending = [&]( const full_transaction_ptr& tx ) { return std::find( db->_pending_tx.begin(), db->_pending_tx.end(), tx ) != db->_pending_tx.end(); };
+    const auto held_now = [&]() { return std::vector< full_transaction_ptr >( db->_held_tx.begin(), db->_held_tx.end() ); };
+    // reapplies pending on the same head, as a block that changes nothing would
+    const auto reapply = [&]()
+    {
+      const std::shared_ptr< full_block_type > head = get_block_reader().get_block_by_number( db->head_block_num() );
+      hive::chain::detail::without_pending_transactions( *db, existing_block_flow_control( head ), []() {} );
+    };
+
+    const std::string padding( HIVE_MAX_MEMO_SIZE - 64, 'x' );
+    int transfers = 0;
+    const auto build_transfer = [&]( uint32_t seconds_to_expiration )
+    {
+      transfer_operation transfer;
+      transfer.from = HIVE_INIT_MINER_NAME;
+      transfer.to = HIVE_NULL_ACCOUNT;
+      transfer.amount = ASSET( "0.001 TESTS" );
+      transfer.memo = padding + std::to_string( transfers++ );
+      signed_transaction tx;
+      tx.set_expiration( db->head_block_time() + seconds_to_expiration );
+      tx.operations.push_back( transfer );
+      return build_transaction( tx, { init_account_priv_key }, pack_type::hf26 );
+    };
+    const auto push_held = [&]( uint32_t seconds_to_expiration )
+    {
+      const full_transaction_ptr full_tx = build_transfer( seconds_to_expiration );
+      BOOST_REQUIRE( !get_chain_plugin().push_transaction( full_tx, database::skip_nothing, true ) );
+      return full_tx;
+    };
+
+    BOOST_TEST_MESSAGE( "--- relayed transactions up to the limit, then held ones, the last of them expiring with the next block" );
+    std::vector< full_transaction_ptr > relayed, held;
+    while( size_of( relayed ) <= relay_limit )
+    {
+      const full_transaction_ptr full_tx = build_transfer( HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      BOOST_REQUIRE( get_chain_plugin().push_transaction( full_tx, database::skip_nothing, true ) );
+      relayed.push_back( full_tx );
+    }
+    while( db->_pending_tx_size < 3 * relay_limit )
+      held.push_back( push_held( HIVE_MAX_TIME_UNTIL_EXPIRATION ) );
+    const full_transaction_ptr expiring = push_held( HIVE_BLOCK_INTERVAL );
+    held.push_back( expiring );
+    BOOST_CHECK( held_now() == held );
+    check_relayed_pending();
+
+    BOOST_TEST_MESSAGE( "--- a privileged transaction arriving among held ones is relayed, and leaves them held" );
+    signed_transaction feed_tx;
+    feed_tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    feed_publish_operation feed;
+    feed.publisher = HIVE_INIT_MINER_NAME;
+    feed.exchange_rate = price( asset( 1'000, HBD_SYMBOL ), asset( 1'000, HIVE_SYMBOL ) );
+    feed_tx.operations.push_back( feed );
+    const full_transaction_ptr privileged = build_transaction( feed_tx, { init_account_priv_key }, pack_type::hf26 );
+    const size_t relayed_size = db->_pending_tx_relayed_size;
+    BOOST_CHECK( get_chain_plugin().push_transaction( privileged, database::skip_nothing, true ) );
+    BOOST_REQUIRE( privileged->check_privilege() );
+    BOOST_CHECK( held_now() == held );
+    BOOST_CHECK_EQUAL( db->_pending_tx_relayed_size, relayed_size );
+    check_relayed_pending();
+    BOOST_CHECK( take_released().empty() );
+    BOOST_CHECK( take_dropped().empty() );
+
+    BOOST_TEST_MESSAGE( "--- this node produces a block, and the reapply after it postpones everything: nothing is released, however high the limit" );
+    db->_pending_tx_execution_limit = fc::microseconds( 0 );
+    db->_flood_relay_percent = 1'000;
+    generate_block();
+    BOOST_REQUIRE( std::all_of( relayed.begin(), relayed.end(), in_block ) );
+    BOOST_REQUIRE( std::any_of( held.begin(), held.end(), in_block ) );
+    BOOST_REQUIRE( !in_block( expiring ) );
+    BOOST_REQUIRE_LE( expiring->get_runtime_expiration(), db->head_block_time() );
+    BOOST_CHECK( take_released().empty() );
+    // kept unchecked, the ones in the block and the expired one too
+    BOOST_CHECK( held_now() == held );
+    BOOST_CHECK( take_dropped().empty() );
+    BOOST_CHECK( in_pending( privileged ) || in_block( privileged ) );
+    check_relayed_pending();
+
+    BOOST_TEST_MESSAGE( "--- a reapply that validates them drops the held ones in the block and the expired one, reporting them unreleased, and releases the rest, oldest first" );
+    db->_pending_tx_execution_limit = execution_limit;
+    reapply();
+    std::vector< full_transaction_ptr > still_held, left_unreleased;
+    std::copy_if( held.begin(), held.end(), std::back_inserter( still_held ), [&]( const full_transaction_ptr& tx ) { return !in_block( tx ) && tx != expiring; } );
+    std::copy_if( held.begin(), held.end(), std::back_inserter( left_unreleased ), [&]( const full_transaction_ptr& tx ) { return in_block( tx ) || tx == expiring; } );
+    BOOST_REQUIRE( !still_held.empty() );
+    BOOST_REQUIRE_GT( left_unreleased.size(), 1u );
+    BOOST_CHECK( take_released() == still_held );
+    BOOST_CHECK( take_dropped() == left_unreleased );
+    BOOST_CHECK( db->_held_tx.empty() );
+    BOOST_CHECK( !in_pending( expiring ) );
+    BOOST_CHECK( in_block( privileged ) || db->_pending_tx.front() == privileged );
+    check_relayed_pending();
+
+    BOOST_TEST_MESSAGE( "--- the max-mempool-size trim of a postponing reapply drops the held ones past it, and keeps holding the rest" );
+    db->_flood_relay_percent = 50;
+    BOOST_REQUIRE_GT( db->_pending_tx_relayed_size, relay_limit );
+    std::vector< full_transaction_ptr > held_again;
+    for( int i = 0; i < 4; ++i )
+      held_again.push_back( push_held( HIVE_MAX_TIME_UNTIL_EXPIRATION ) );
+    BOOST_CHECK( held_now() == held_again );
+    db->_pending_tx_execution_limit = fc::microseconds( 0 );
+    db->_max_mempool_size = db->_pending_tx_size - size_of( std::vector< full_transaction_ptr >( held_again.begin() + 2, held_again.end() ) );
+    reapply();
+    BOOST_CHECK( held_now() == std::vector< full_transaction_ptr >( held_again.begin(), held_again.begin() + 2 ) );
+    BOOST_CHECK( !in_pending( held_again[ 2 ] ) );
+    BOOST_CHECK( !in_pending( held_again[ 3 ] ) );
+    check_relayed_pending();
+    BOOST_CHECK( take_released().empty() );
+    BOOST_CHECK( take_dropped() == std::vector< full_transaction_ptr >( held_again.begin() + 2, held_again.end() ) );
+
+    BOOST_TEST_MESSAGE( "--- once validated, the held ones left are released" );
+    db->_pending_tx_execution_limit = execution_limit;
+    db->_max_mempool_size = max_mempool_size;
+    db->_flood_relay_percent = 1'000;
+    reapply();
+    BOOST_CHECK( take_released() == std::vector< full_transaction_ptr >( held_again.begin(), held_again.begin() + 2 ) );
+    BOOST_CHECK( db->_held_tx.empty() );
+    check_relayed_pending();
+    BOOST_CHECK( take_dropped().empty() );
   }
   FC_LOG_AND_RETHROW()
 }

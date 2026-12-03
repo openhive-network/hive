@@ -54,16 +54,24 @@ namespace graphene { namespace net
   {
     struct firewall_check_state_data
     {
+      enum class kind_t
+      {
+        own_check,   ///< on the peer we asked whether we are reachable
+        forwarded,   ///< on the peer we asked to check the node that asked us
+        test_dial    ///< on a connection we dialed to check a node for a peer that asked us
+      };
+      kind_t           kind = kind_t::own_check;
+
       node_id_t        expected_node_id;
       fc::ip::endpoint endpoint_to_test;
 
       // if we're coordinating a firewall check for another node, these are the helper
       // nodes we've already had do the test (if this structure is still relevant, that
-      // that means they have all had indeterminate results
+      // that means they have all had indeterminate results), by node key
       std::set<node_id_t> nodes_already_tested;
 
       // If we're a just a helper node, this is the node we report back to
-      // when we have a result
+      // when we have a result, by node key
       node_id_t        requesting_peer;
     };
 
@@ -138,8 +146,9 @@ namespace graphene { namespace net
         fc::time_point transmission_finish_time;
         /// transaction traffic, which may wait up to the send flush delay to share a socket write
         bool may_wait_for_batch = false;
-        /// a block or a block inventory, queued after the block traffic already queued but ahead of the transaction
-        /// traffic queued behind that, so it does not wait for transactions queued before it
+        /// a block, a block inventory or a fast-confirm's inventory (which approves a block), queued after the block
+        /// traffic already queued but ahead of the transaction traffic queued behind that, so it does not wait for
+        /// transactions queued before it
         bool is_block_traffic = false;
         /// a request for blocks, whose write is recorded in items_requested_from_peer (see requested_items::record_block_requests_written())
         bool is_block_request = false;
@@ -162,8 +171,9 @@ namespace graphene { namespace net
          * before it can be sent can start before its turn comes; may be called more than once
          */
         virtual void prepare(peer_connection_delegate* /* node */, peer_connection* /* peer */) {}
-        /** returns roughly the number of bytes of memory the message is consuming while
-         * it is sitting on the queue; the same value for the whole time it is queued
+        /** returns roughly the number of bytes of memory the message's body is consuming while it is sitting on the
+         * queue, beside the queued object itself (GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES, which the queue adds);
+         * the same value for the whole time it is queued
          */
         virtual size_t get_size_in_queue() = 0;
         virtual ~queued_message() {}
@@ -251,6 +261,10 @@ namespace graphene { namespace net
       };
       /// oldest first; none is empty
       std::deque<deferred_transaction_inventory> _deferred_transaction_inventory;
+      /// fast-confirm ids waiting for the queue to drain below GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES,
+      /// whatever replies wait; oldest first, none is empty
+      std::deque<deferred_transaction_inventory> _deferred_fast_confirm_inventory;
+      /// the ids in both
       size_t _deferred_transaction_inventory_ids = 0;
       /// waiting transaction ids dropped past GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER since they were last logged
       size_t _transaction_inventory_ids_dropped_since_report = 0;
@@ -259,11 +273,14 @@ namespace graphene { namespace net
       fc::time_point _last_dropped_transaction_inventory_report_time;
       /// requested transactions waiting for the queue to drain below GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_REPLY_BYTES, or,
       /// for one larger than that, for the queue's place outside its limit to be free; oldest first.  Transaction
-      /// inventory isn't queued while any wait
+      /// inventory other than fast-confirms' isn't queued while any wait
       std::deque<std::shared_ptr<full_transaction_type>> _deferred_transaction_replies;
       size_t _deferred_transaction_reply_bytes = 0;
       /// set while the send task writes a batch it took off the queue
       bool _write_in_progress = false;
+      /// the start of the minute take_addresses() counts in, and the addresses taken in it
+      fc::time_point _address_window_start;
+      size_t _addresses_taken_in_window = 0;
       /// when the queue last stopped being empty while no write was in progress
       fc::time_point _send_pending_since;
       fc::future<void> _send_queued_messages_done;
@@ -283,13 +300,21 @@ namespace graphene { namespace net
       our_connection_state our_state = our_connection_state::disconnected;
       bool they_have_requested_close = false;
       their_connection_state their_state = their_connection_state::disconnected;
+      /// the peer sent a hello or legacy hello, whatever we made of it
+      bool hello_received = false;
       bool we_have_requested_close = false;
+      /// we sent the peer an address_request_message it has not answered with an address message yet
+      bool addresses_requested = false;
 
       connection_negotiation_status negotiation_status = connection_negotiation_status::disconnected;
       fc::oexception connection_closed_error;
       /** whether the close described by connection_closed_error is a failure; an unrecorded reason
           means the connection dropped unexpectedly, which is one */
       bool connection_closed_by_failure = true;
+      /// on a connection we dialed: its outcome is in the peer database record of the endpoint, its hello exchange
+      /// completed (record_completed_hello()), it was rejected as expected, or a failure counted (record_failed_dial()),
+      /// once for the dial
+      bool dial_outcome_recorded = false;
 
       fc::time_point get_connection_time()const { return _message_connection.get_connection_time(); }
       fc::time_point get_connection_terminated_time()const { return connection_terminated_time; }
@@ -338,6 +363,7 @@ namespace graphene { namespace net
       std::set<item_hash_t> ids_of_items_being_processed; /// list of all items this peer has offered use that we've already handed to the client but the client hasn't finished processing
       uint32_t number_of_unfetched_item_ids = 0; /// number of items in the blockchain that follow ids_of_items_to_get but the peer hasn't yet told us their ids
       bool peer_needs_sync_items_from_us = false;
+      bool asked_us_for_block_ids = false; ///< whether the peer sent us a fetch_blockchain_item_ids_message on this connection
       bool we_need_sync_items_from_peer = false;
       fc::optional<boost::tuple<std::vector<item_hash_t>, fc::time_point> > item_ids_requested_from_peer; /// we check this to detect a timed-out request and in busy()
       fc::time_point last_sync_item_received_time; /// the time we received the last sync item or the time we sent the last batch of sync item requests to this peer
@@ -345,16 +371,41 @@ namespace graphene { namespace net
       item_hash_t last_block_delegate_has_seen; /// the hash of the last block  this peer has told us about that the peer knows
       fc::time_point_sec last_block_time_delegate_has_seen;
       bool inhibit_fetching_sync_blocks = false;
+      // since when the sync loop passes this peer over, with sync blocks to ask of it, while it holds only our item
+      // requests (a transaction or live block fetch); empty when it doesn't.  The end of the last of them, or of one
+      // once only transactions are outstanding and GRAPHENE_NET_SYNC_WAIT_FOR_TRANSACTIONS_SEC passed, wakes the loop
+      // (see node_impl::on_item_request_ended())
+      fc::time_point sync_waits_for_item_requests_since;
+      // when sync with this peer last started, or it last sent us a list of ids or delivered us a sync block (see
+      // GRAPHENE_NET_STUCK_SYNC_SEC)
+      fc::time_point last_sync_progress_time;
+      // the long synopses this peer sent us recently (see GRAPHENE_NET_LONG_BLOCKCHAIN_SYNOPSIS_IDS)
+      graphene::net::long_synopses long_synopses_received;
+      // a sync block of this peer's was on a fork older than our undo history allows us to switch to: sync blocks are
+      // not fetched from it again on this connection, however sync with it restarts (inhibit_fetching_sync_blocks)
+      bool on_unreachable_fork = false;
       // this peer delivered a block we rejected while the invalid-block disconnect circuit
       // breaker was suppressing punitive disconnects.  If the chain later stalls, the
       // inactivity sweep revokes the breaker's deferral and disconnects flagged peers
       bool block_rejected_while_breaker_tripped = false;
+      // the live blocks of this peer the client refused, and its live and sync blocks it kept unchecked, in the current
+      // window of GRAPHENE_NET_REFUSED_LIVE_BLOCKS_WINDOW_SEC, which started at refused_live_blocks_window_start
+      uint32_t refused_live_blocks_in_window = 0;
+      uint32_t unchecked_blocks_in_window = 0;
+      fc::time_point refused_live_blocks_window_start;
       // see is_block_fetching_deprioritized()
       fc::time_point block_fetching_deprioritized_until;
       // the last time we restarted sync with this peer because our head was stalled (while it
       // advertised blocks far past it, or while it may be ahead of us and nothing we asked for
       // was outstanding; see GRAPHENE_NET_STALLED_HEAD_RESYNC_SEC)
       fc::time_point last_stalled_head_resync_time;
+      // the blocks past the grace window this peer advertised since we last restarted sync with it on their account,
+      // each further past our head than the last (see GRAPHENE_NET_FAR_AHEAD_ADVERTISEMENTS_BEFORE_RESYNC); the highest
+      // number of such a block it advertised on this connection; and when we last restarted sync with it on their
+      // account (see GRAPHENE_NET_FAR_AHEAD_RESYNC_SEC)
+      uint32_t far_ahead_blocks_advertised = 0;
+      uint32_t highest_far_ahead_block_advertised = 0;
+      fc::time_point last_far_ahead_resync_time;
       // when this peer last delivered a block that we pushed (not one stored unvalidated on a shorter fork); when it
       // became active if it hasn't yet.  Requests and advertisements cost a peer nothing, so they don't count.  A peer
       // we had that delivered none while a peer expansion found one that does is replaced
@@ -366,12 +417,32 @@ namespace graphene { namespace net
       // whether this peer delivered a block that we pushed on this connection: a proven block source, asked for a
       // block before peers that never delivered one (see choose_block_source())
       bool delivered_block = false;
+      // how long this peer took to deliver the blocks we asked it for that another peer advertised too: a block's
+      // sources are ranked by it, and it says whether the peer is a slow source (see choose_block_source(),
+      // is_slow_block_source())
+      block_delivery_average block_delivery_time;
+      // how many times in a row a block was asked of a slow source once GRAPHENE_NET_FASTER_BLOCK_SOURCE_WAIT_MS had
+      // passed without this peer, which set the measure of slow sources, advertising it (see
+      // GRAPHENE_NET_FASTER_BLOCK_SOURCE_MISSES); back to 0 when it advertises a block within that wait
+      uint32_t faster_block_source_waits_missed = 0;
+      // the highest number of a block this peer advertised to us that we had already; such advertisements are not
+      // recorded in block_inventory_peer_advertised_to_us, but say the peer had the block (see end_peer_expansion())
+      uint32_t highest_known_block_advertised = 0;
+      // how many transactions this peer delivered on this connection that the chain accepted: the gated minimum's turns
+      // go by it (see fetch_turn_order, GRAPHENE_NET_GATED_FETCH_TRANSACTIONS_FOR_NEW_PEERS)
+      uint64_t transactions_accepted = 0;
+      // transactions this peer delivered that were submitted for validation and whose results are not applied yet
+      // (see GRAPHENE_NET_MAX_UNJUDGED_TRANSACTIONS_PER_PEER)
+      uint32_t transactions_being_validated = 0;
       // item_not_available answers to items this peer advertised and we asked it for (see unavailable_item_strikes)
       graphene::net::unavailable_item_strikes unavailable_item_strikes;
       // "answered as not available" warnings about this peer's requests are logged at most once per
       // GRAPHENE_NET_NOT_AVAILABLE_WARNING_INTERVAL_SEC; the requests answered so in between are counted in the next one
       fc::time_point last_not_available_warning_time;
       uint32_t not_available_answers_since_warning = 0;
+      // transactions this peer asked for that we have and answered as not available (or busy): its replies already
+      // waiting were at GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLIES_PER_PEER or GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_REPLY_BYTES_PER_PEER
+      uint64_t transaction_replies_refused = 0;
       /// @}
       void reset_id_search_for_peer() { last_requested_block_number_for_peers_on_this_fork = first_id_block_number - 1; }
       /// latency timing data
@@ -431,13 +502,20 @@ namespace graphene { namespace net
       graphene::net::transaction_busy_time transaction_busy_time;
       // what the peer said in its hello: it understands item_busy_message (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY)
       bool understands_item_busy = false;
+      // what the peer said in its hello: its transaction cache keeps items for a fixed time
+      // (GRAPHENE_NET_HELLO_KEEPS_TRANSACTIONS_BY_TIME)
+      bool keeps_transactions_by_time = false;
       // when this peer last advertised transactions to us while we were at live sync (see idle_block_source())
       fc::time_point last_transaction_advertisement_time;
+      /// how many of the @p offered addresses of an address message from this peer received at @p now are taken: at
+      /// most GRAPHENE_NET_MAX_ADDRESSES_PER_MESSAGE, and GRAPHENE_NET_MAX_ADDRESSES_PER_PEER_PER_MINUTE in a minute
+      size_t take_addresses(size_t offered, fc::time_point now);
 
       uint32_t last_known_fork_block_number = 0;
 
       fc::future<void> accept_or_connect_task_done;
 
+      /// owned by the connection; deleted with it
       firewall_check_state_data *firewall_check_state = nullptr;
 #ifndef NDEBUG
     private:
@@ -462,9 +540,10 @@ namespace graphene { namespace net
       /** queues the message; one that would take the queue over GRAPHENE_NET_MAXIMUM_QUEUED_MESSAGES_IN_BYTES closes
        * the connection instead, unless nothing is queued or being written: a single message is always accepted into an
        * empty queue whatever its size, and the messages queued while it waits or is written are held to the limit
-       * without it
+       * without it.  Each message counts GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES beside its get_size_in_queue().
+       * Returns whether the message was queued: false once the queue passed its limit, by this message or before
        */
-      void send_queueable_message(std::unique_ptr<queued_message>&& message_to_send);
+      bool send_queueable_message(std::unique_ptr<queued_message>&& message_to_send);
       /// queues the block the peer asked for as @p requested_item; it is looked up shortly before it is sent
       void send_block_message(const item_hash_t& requested_item);
       /// sends a trx_message for the transaction, written from its cached serialization without a per-peer copy
@@ -490,13 +569,22 @@ namespace graphene { namespace net
       /** advertises the transactions @p ids to the peer, in inventory messages of at most
        * GRAPHENE_NET_MAX_TRANSACTION_INVENTORY_IDS_PER_MESSAGE ids each.  The ids wait outside the send queue while it
        * has no room for them within GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES, so inventory never closes
-       * the connection; as it drains, each message takes as many as there is room for, newest first, so new ids don't
-       * wait behind a backlog.  Waiting ids are dropped once they are older than
+       * the connection; as it drains, each message takes as many as there is room for, from the newest call's ids
+       * first, so new ids don't wait behind a backlog, and the ids of one call in their order, so a transaction is
+       * advertised after those it depends on.  Waiting ids are dropped once they are older than
        * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_AGE_MS or the delegate no longer has their transaction
        * (peer_connection_delegate::is_transaction_to_advertise()), and the oldest when more than
-       * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER wait
+       * GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER wait.  None is queued while a requested
+       * transaction waits (send_transaction_reply())
        */
       void send_transaction_inventory(const std::vector<item_hash_t>& ids);
+      /** advertises the fast-confirm transactions @p ids to the peer as send_transaction_inventory() does, except that
+       * they are queued while replies wait too, within GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES, and
+       * ahead of the transaction traffic already queued (as block traffic is), so a peer whose requested transactions
+       * fill the queue still learns of them at once.  Past GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER
+       * waiting ids, these are dropped only once no other waiting ids are left to drop
+       */
+      void send_fast_confirm_inventory(const std::vector<item_hash_t>& ids);
       void send_item(const item_id& item_to_send);
       /// Lets queued transaction traffic wait up to `delay` (measured from the oldest queued message) so
       /// more of it goes out in one socket write; any other queued message, or a full batch, ends the
@@ -556,8 +644,11 @@ namespace graphene { namespace net
       /// expires the peer's block inventory and deferred transaction advertisements
       void clear_old_inventory();
       void defer_transaction_advertisement(const item_id& item);
+      /// whether this is a connection we dialed only to check whether a node accepts connections, for a peer that asked us
       bool performing_firewall_check() const;
       fc::optional<fc::ip::endpoint> get_endpoint_for_connecting() const;
+      /// the endpoint the peer's record is kept under: the one we dialed, or the one an inbound peer says it listens
+      /// at, when that is at the address it connected from and accepts_exchanged_address() takes it
       fc::optional<fc::ip::endpoint> get_endpoint_for_db() const;
 
       bool supports_compressed_blocks() const;
@@ -566,16 +657,30 @@ namespace graphene { namespace net
     private:
       void send_queued_messages_task();
       /// queues the deferred transaction replies the queue has room for, and the oldest whatever its size if the queue
-      /// is empty (nothing queued or being written); true if it queued any
+      /// is empty (nothing queued or being written); true only if it queued any, so false when the queue refused the first
       bool queue_deferred_transaction_replies();
-      /// queues inventories of the waiting transaction ids, newest first, while the queue has room for any; true if it queued any
+      /// queues inventories of the waiting fast-confirm ids, and then, while no reply waits, of the other waiting
+      /// transaction ids, as queue_waiting_transaction_inventory() does; true only if it queued any
       bool queue_deferred_transaction_inventory();
-      /// drops the waiting transaction ids that started waiting before @p oldest_to_keep
-      void drop_stale_transaction_inventory(fc::time_point oldest_to_keep);
+      /// queues inventories of the ids in @p waiting, the newest call's first and each call's in order, while the queue
+      /// has room for any: below GRAPHENE_NET_MAXIMUM_QUEUED_FAST_CONFIRM_INVENTORY_BYTES without its message outside
+      /// the limit and ahead of the queued transaction traffic for @p fast_confirms, else below
+      /// GRAPHENE_NET_MAXIMUM_QUEUED_TRANSACTION_INVENTORY_BYTES with it, at the back; true only if it queued any
+      bool queue_waiting_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, bool fast_confirms);
+      /// adds @p ids to @p waiting, queues what fits, and drops the oldest waiting ids past
+      /// GRAPHENE_NET_MAX_DEFERRED_TRANSACTION_INVENTORY_IDS_PER_PEER, the other ids before the fast-confirm ones
+      void defer_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, const std::vector<item_hash_t>& ids);
+      /// drops up to @p count of the oldest ids in @p waiting; returns how many of @p count were left to drop
+      size_t drop_oldest_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, size_t count);
+      /// drops the ids in @p waiting that started waiting before @p oldest_to_keep
+      void drop_stale_transaction_inventory(std::deque<deferred_transaction_inventory>& waiting, fc::time_point oldest_to_keep);
       /// logs, at most once per GRAPHENE_NET_DROPPED_TRANSACTION_INVENTORY_REPORT_INTERVAL_SEC, the waiting transaction ids dropped since the last time
       void report_dropped_transaction_inventory();
       bool send_flush_wait_is_over() const;
+      /// waits, while transaction traffic alone is queued, for more of it up to the send flush delay; returns at once if nothing is queued
       void wait_for_transaction_batch_to_grow();
+      /// what @p queued counts in the queue's size: its body and GRAPHENE_NET_QUEUED_MESSAGE_OVERHEAD_BYTES
+      static size_t counted_size_in_queue(queued_message& queued);
       /// appends the message's bytes to messages_to_write and returns true, or logs and returns false if it cannot be built
       bool build_queued_message(queued_message& message_to_build, size_t queue_position,
                                 std::vector<message_to_write>& messages_to_write, std::deque<message>& built_messages);

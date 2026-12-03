@@ -82,6 +82,16 @@ namespace graphene { namespace net {
     size_t operator()(const item_id& item) const;
   };
 
+  /**
+   * The hasher of the peer database's endpoint index.  Peers tell us endpoints, and std::hash<fc::ip::endpoint> is
+   * computable from the endpoint alone; this is SipHash-1-3 over the address family, address and port under the
+   * per-process key of p2p_item_hash.  Bucket order is process-specific, so such an index is only searched.
+   */
+  struct p2p_endpoint_hash
+  {
+    size_t operator()(const fc::ip::endpoint& endpoint) const;
+  };
+
   enum core_message_type_enum
   {
     trx_message_type                                    = 1000,
@@ -577,6 +587,28 @@ namespace graphene { namespace net {
     uint32_t download_rate_one_hour;
     std::vector<current_connection_data> current_connections;
   };
+
+  /**
+   * Checks the payload of a hello_message (@p legacy false) or legacy_hello_message (@p legacy true) without
+   * decoding it: at most GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE bytes, no string (user_agent, a user_data key or
+   * value) declaring more bytes than follow, and user_data with at most GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES
+   * entries whose values are all scalars.  Returns nullptr if the payload passes, otherwise what is wrong with it.
+   * Bytes after user_data are not looked at, as decoding ignores them too.
+   */
+  const char* find_hello_payload_problem(const std::vector<char>& payload, bool legacy);
+
+  /**
+   * Whether the length or element count @p payload starts with (fc's unsigned_int) is readable and no larger than
+   * the bytes after it could hold at @p minimum_element_size bytes an element
+   */
+  bool leading_count_fits(const std::vector<char>& payload, size_t minimum_element_size);
+
+  /**
+   * Reads the reason (its first GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH bytes) and closing_due_to_error of a
+   * closing_connection_message payload, without decoding the exception that follows; error is left empty.  Empty if
+   * the reason or the flag can't be read.
+   */
+  fc::optional<closing_connection_message> read_closing_connection_message(const std::vector<char>& payload);
 
 } } // graphene::net
 

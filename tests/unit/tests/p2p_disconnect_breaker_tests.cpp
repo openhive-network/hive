@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,8 +15,11 @@ using graphene::net::block_request_deadline;
 using graphene::net::block_source_candidate;
 using graphene::net::choose_block_source;
 using graphene::net::disconnect_breaker;
+using graphene::net::item_id;
+using graphene::net::node_id_t;
 using graphene::net::peer_connection;
 using graphene::net::transaction_busy_time;
+using graphene::net::unavailable_answers;
 using graphene::net::unavailable_item_strikes;
 
 namespace {
@@ -106,6 +110,20 @@ BOOST_AUTO_TEST_CASE( block_source_waits_for_busy_preferred_peer )
 {
   const std::vector<block_source_candidate> candidates{ { true, true }, { false, false } };
   BOOST_CHECK( !choose_block_source( candidates ) );
+}
+
+/// When every advertiser is deprioritized they are ranked as the others are: one that delivered a block before
+/// first, then an idle one, wherever they come
+BOOST_AUTO_TEST_CASE( block_source_ranks_deprioritized_peers_alike )
+{
+  const block_source_candidate unproven_busy{ true, true, false, false };
+  const block_source_candidate unproven_idle{ true, true, true, false };
+  const block_source_candidate proven_busy{ true, true, false, true };
+  const block_source_candidate proven_blocked{ true, false, true, true };
+  BOOST_CHECK( choose_block_source( { unproven_busy, proven_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { unproven_busy, unproven_idle } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { unproven_idle, proven_busy, unproven_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_blocked, unproven_busy } ) == std::optional<size_t>( 1 ) );
 }
 
 /// Nobody to ask: no advertiser, or only advertisers that can't take a request.
@@ -203,15 +221,126 @@ BOOST_AUTO_TEST_CASE( idle_block_source_needs_recent_transaction_advertisements 
   BOOST_CHECK( !peer->idle_block_source( now ) );
 }
 
-/// A block's first request has 1 s to deliver, each later one twice the one before: three withholders in a row cost
-/// 1 + 2 + 4 s
+/// A block's first request has GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS to deliver before a second source is
+/// asked, the second one GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS, each later one twice the one before: three withholders
+/// in a row cost 0.4 + 1 + 2 s
 BOOST_AUTO_TEST_CASE( block_request_deadlines_double )
 {
+  static_assert( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS == 400 );
   static_assert( GRAPHENE_NET_BLOCK_REREQUEST_TIMEOUT_MS == 1000 );
   static_assert( GRAPHENE_NET_MAX_OUTSTANDING_REQUESTS_PER_BLOCK == 3 );
-  BOOST_CHECK( block_request_deadline( 0 ) == fc::seconds( 1 ) );
-  BOOST_CHECK( block_request_deadline( 1 ) == fc::seconds( 2 ) );
-  BOOST_CHECK( block_request_deadline( 2 ) == fc::seconds( 4 ) );
+  const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
+  BOOST_CHECK( block_request_deadline( 0, timeout ) == fc::milliseconds( 400 ) );
+  BOOST_CHECK( block_request_deadline( 1, timeout ) == fc::seconds( 1 ) );
+  BOOST_CHECK( block_request_deadline( 2, timeout ) == fc::seconds( 2 ) );
+  BOOST_CHECK( block_request_deadline( 3, timeout ) == fc::seconds( 4 ) );
+}
+
+/// No deadline is longer than the request timeout: a request past it no longer counts, so a deadline beyond it would
+/// keep the block waiting for nothing
+BOOST_AUTO_TEST_CASE( block_request_deadlines_end_at_the_request_timeout )
+{
+  static_assert( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS == 6 );
+  const fc::microseconds timeout = fc::seconds( GRAPHENE_NET_ACTIVE_IGNORED_REQUEST_TIMEOUT_SECONDS );
+  BOOST_CHECK( block_request_deadline( 4, timeout ) == timeout );
+  BOOST_CHECK( block_request_deadline( 40, timeout ) == timeout );
+  BOOST_CHECK( block_request_deadline( 2, fc::milliseconds( 1500 ) ) == fc::milliseconds( 1500 ) );
+  BOOST_CHECK( block_request_deadline( 0, fc::milliseconds( 300 ) ) == fc::milliseconds( 300 ) );
+}
+
+/// A block's sources are ranked by speed before idleness: of the proven ones, a measured one that is not slow is asked
+/// first, then an unmeasured one, then a slow one, and of those alike the idle one, then the lowest delivery time.  Being
+/// proven still comes first, and a faster source that can't take a request doesn't hold the block
+BOOST_AUTO_TEST_CASE( block_sources_ranked_by_speed_then_idleness )
+{
+  const fc::microseconds fast = fc::milliseconds( 20 );
+  const fc::microseconds slower = fc::milliseconds( 60 );
+  const fc::microseconds holding = fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS - 50 );
+  BOOST_REQUIRE( !graphene::net::is_slow_block_source( slower, fast ) );
+  BOOST_REQUIRE( graphene::net::is_slow_block_source( holding, fast ) );
+  const block_source_candidate proven_slow_idle{ false, true, true, true, holding, true };
+  const block_source_candidate proven_slower_idle{ false, true, true, true, slower, false };
+  const block_source_candidate proven_fast_idle{ false, true, true, true, fast, false };
+  const block_source_candidate proven_fast_busy{ false, true, false, true, fast, false };
+  const block_source_candidate proven_unmeasured_idle{ false, true, true, true, std::nullopt, false };
+  const block_source_candidate proven_unmeasured_busy{ false, true, false, true, std::nullopt, false };
+  BOOST_CHECK( choose_block_source( { proven_slow_idle, proven_fast_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_unmeasured_idle, proven_fast_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_slow_idle, proven_unmeasured_busy } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_unmeasured_busy, proven_unmeasured_idle } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_slower_idle, proven_fast_idle, proven_slow_idle } ) == std::optional<size_t>( 1 ) );
+  BOOST_CHECK( choose_block_source( { proven_fast_idle, proven_slower_idle } ) == std::optional<size_t>( 0 ) );
+  BOOST_CHECK( choose_block_source( { proven_fast_busy, proven_fast_busy } ) == std::optional<size_t>( 0 ) );
+  const block_source_candidate proven_fast_blocked{ false, false, true, true, fast, false };
+  BOOST_CHECK( choose_block_source( { proven_slower_idle, proven_fast_blocked } ) == std::optional<size_t>( 0 ) );
+  const block_source_candidate unproven_fast_idle{ false, true, true, false, fast, false };
+  BOOST_CHECK( choose_block_source( { unproven_fast_idle, proven_slow_idle } ) == std::optional<size_t>( 1 ) );
+}
+
+/// A source is slow next to the fastest connected proven peer when its average is more than
+/// GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR times that one's plus GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS, whatever the
+/// first request's deadline: one that holds each block just under it is slow next to one that delivers in 20 ms
+BOOST_AUTO_TEST_CASE( slow_block_source_judged_against_the_fastest )
+{
+  static_assert( GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR == 2 );
+  static_assert( GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS == 50 );
+  const fc::microseconds fast = fc::milliseconds( 20 );
+  BOOST_CHECK( !graphene::net::is_slow_block_source( fc::milliseconds( 90 ), fast ) );
+  BOOST_CHECK( graphene::net::is_slow_block_source( fc::milliseconds( 90 ) + fc::microseconds( 1 ), fast ) );
+  BOOST_CHECK( graphene::net::is_slow_block_source( fc::milliseconds( GRAPHENE_NET_SECOND_BLOCK_SOURCE_DEADLINE_MS - 10 ), fast ) );
+  BOOST_CHECK( !graphene::net::is_slow_block_source( fast, fast ) );
+  // peers that all deliver within tens of ms are not slow next to each other
+  BOOST_CHECK( !graphene::net::is_slow_block_source( fc::milliseconds( 45 ), fc::milliseconds( 5 ) ) );
+  BOOST_CHECK( graphene::net::is_slow_block_source( fc::milliseconds( 900 ), fc::milliseconds( 400 ) ) );
+}
+
+/// The median the delivery averages decay towards: the middle one, or the mean of the middle two
+BOOST_AUTO_TEST_CASE( median_block_delivery_time_of_the_averages )
+{
+  using graphene::net::median_block_delivery_time;
+  BOOST_CHECK( !median_block_delivery_time( {} ) );
+  BOOST_CHECK( median_block_delivery_time( { fc::milliseconds( 30 ) } ) == fc::milliseconds( 30 ) );
+  BOOST_CHECK( median_block_delivery_time( { fc::milliseconds( 350 ), fc::milliseconds( 20 ) } ) == fc::milliseconds( 185 ) );
+  BOOST_CHECK( median_block_delivery_time( { fc::milliseconds( 350 ), fc::milliseconds( 20 ), fc::milliseconds( 40 ) } ) ==
+               fc::milliseconds( 40 ) );
+  BOOST_CHECK( median_block_delivery_time( { fc::milliseconds( 7 ), fc::milliseconds( 350 ), fc::milliseconds( 20 ), fc::milliseconds( 40 ) } ) ==
+               fc::milliseconds( 30 ) );
+}
+
+/// The running average delivery time: none until a copy is counted, then the first copy in full and each later one one
+/// part in GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT.  Without a copy it moves halfway towards the neutral value for
+/// every GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC, from above or below, and stays put without one: a slow source is
+/// taken for a typical one in time, never for a faster one, and a fast one for no faster than typical
+BOOST_AUTO_TEST_CASE( block_delivery_average_decays_towards_the_neutral_value )
+{
+  static_assert( GRAPHENE_NET_BLOCK_DELIVERY_AVERAGE_WEIGHT == 4 );
+  const std::optional<fc::microseconds> neutral = fc::milliseconds( 200 );
+  graphene::net::block_delivery_average average;
+  BOOST_CHECK( !average.average( start, neutral ) );
+  BOOST_CHECK( !average.recorded() );
+
+  average.record( fc::milliseconds( 875 ), start, neutral );
+  BOOST_CHECK( average.average( start, neutral ) == fc::milliseconds( 875 ) );
+  average.record( fc::milliseconds( 75 ), start, neutral );
+  BOOST_CHECK( average.average( start, neutral ) == fc::milliseconds( 675 ) );
+  BOOST_CHECK( average.recorded() == fc::milliseconds( 675 ) );
+
+  const fc::microseconds half_life = fc::seconds( GRAPHENE_NET_BLOCK_FETCHING_DEMOTION_SEC );
+  const int64_t decayed = average.average( start + half_life, neutral )->count();
+  BOOST_CHECK_LE( std::abs( decayed - ( fc::milliseconds( 200 ).count() + fc::milliseconds( 475 ).count() / 2 ) ), 1 );
+  const fc::microseconds long_after( half_life.count() * 40 );
+  BOOST_CHECK_LE( std::abs( average.average( start + long_after, neutral )->count() - fc::milliseconds( 200 ).count() ), 1 );
+  BOOST_CHECK( average.average( start + long_after, std::nullopt ) == fc::milliseconds( 675 ) );
+  BOOST_CHECK( average.recorded() == fc::milliseconds( 675 ) );
+
+  // a new copy counts against what is left of the average
+  average.record( fc::milliseconds( 75 ), start + half_life, neutral );
+  BOOST_CHECK_LE( std::abs( average.average( start + half_life, neutral )->count() - ( decayed + ( fc::milliseconds( 75 ).count() - decayed ) / 4 ) ), 1 );
+
+  graphene::net::block_delivery_average fast;
+  fast.record( fc::milliseconds( 20 ), start, neutral );
+  const int64_t risen = fast.average( start + half_life, neutral )->count();
+  BOOST_CHECK_LE( std::abs( risen - fc::milliseconds( 110 ).count() ), 1 );
 }
 
 /// Not-available strikes decay: three answers spread over 30 minutes leave the peer short of the limit, three
@@ -279,8 +408,86 @@ BOOST_AUTO_TEST_CASE( unavailable_item_strikes_counting )
   BOOST_CHECK( strikes.record( start + twice ) );
   BOOST_CHECK_EQUAL( strikes.count( start + twice ), 1u );
 
-  strikes.clear();
+  strikes.clear( start + twice );
   BOOST_CHECK_EQUAL( strikes.count( start + twice ), 0u );
+  BOOST_CHECK( strikes.last_cleared() == start + twice );
+}
+
+namespace {
+
+node_id_t node_id( unsigned char n )
+{
+  node_id_t id;
+  for( auto& byte : id.data )
+    byte = n;
+  return id;
+}
+
+item_id transaction_item( const std::string& name )
+{
+  return item_id( graphene::net::trx_message_type, fc::ripemd160::hash( name ) );
+}
+
+std::vector<node_id_t> peers_of( const std::vector<unavailable_answers::answer>& answers )
+{
+  std::vector<node_id_t> peers;
+  for( const unavailable_answers::answer& answer : answers )
+    peers.push_back( answer.peer );
+  return peers;
+}
+
+} // namespace
+
+/// The not-available answers given for an item are taken, oldest first, when it is delivered, and only once; the
+/// answers for other items stay
+BOOST_AUTO_TEST_CASE( unavailable_answers_taken_on_delivery )
+{
+  unavailable_answers answers;
+  const item_id withheld = transaction_item( "withheld" );
+  const item_id other = transaction_item( "other" );
+  answers.record( withheld, node_id( 1 ), start );
+  answers.record( other, node_id( 3 ), start + fc::seconds( 1 ) );
+  answers.record( withheld, node_id( 2 ), start + fc::seconds( 2 ) );
+  BOOST_CHECK_EQUAL( answers.size(), 3u );
+
+  const std::vector<unavailable_answers::answer> taken = answers.take( withheld, start + fc::seconds( 5 ) );
+  BOOST_CHECK( peers_of( taken ) == std::vector<node_id_t>( { node_id( 1 ), node_id( 2 ) } ) );
+  BOOST_CHECK( taken.front().answered == start );
+  BOOST_CHECK( taken.back().answered == start + fc::seconds( 2 ) );
+  BOOST_CHECK( answers.take( withheld, start + fc::seconds( 5 ) ).empty() );
+  BOOST_CHECK( peers_of( answers.take( other, start + fc::seconds( 5 ) ) ) == std::vector<node_id_t>( { node_id( 3 ) } ) );
+  BOOST_CHECK_EQUAL( answers.size(), 0u );
+}
+
+/// An answer for an item nobody delivers within GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC is forgotten: a delivery
+/// after that finds none
+BOOST_AUTO_TEST_CASE( unavailable_answers_forgotten_after_lifetime )
+{
+  const fc::microseconds lifetime = fc::seconds( GRAPHENE_NET_UNAVAILABLE_ANSWER_LIFETIME_SEC );
+  unavailable_answers answers;
+  const item_id kept = transaction_item( "kept" );
+  const item_id forgotten = transaction_item( "forgotten" );
+  answers.record( forgotten, node_id( 1 ), start );
+  answers.record( kept, node_id( 1 ), start + fc::seconds( 1 ) );
+  BOOST_CHECK_EQUAL( answers.take( kept, start + lifetime ).size(), 1u );
+  answers.record( kept, node_id( 2 ), start + fc::seconds( 1 ) );
+  BOOST_CHECK( answers.take( forgotten, start + lifetime + fc::microseconds( 1 ) ).empty() );
+  BOOST_CHECK( answers.take( kept, start + fc::seconds( 1 ) + lifetime + fc::microseconds( 1 ) ).empty() );
+  BOOST_CHECK_EQUAL( answers.size(), 0u );
+}
+
+/// At GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS answers the oldest is forgotten for the next one
+BOOST_AUTO_TEST_CASE( unavailable_answers_bounded )
+{
+  unavailable_answers answers;
+  for( uint32_t i = 0; i < GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS; ++i )
+    answers.record( transaction_item( "answer " + std::to_string( i ) ), node_id( 1 ), start );
+  BOOST_CHECK_EQUAL( answers.size(), size_t( GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS ) );
+  answers.record( transaction_item( "one more" ), node_id( 1 ), start );
+  BOOST_CHECK_EQUAL( answers.size(), size_t( GRAPHENE_NET_MAX_PENDING_UNAVAILABLE_ANSWERS ) );
+  BOOST_CHECK( answers.take( transaction_item( "answer 0" ), start ).empty() );
+  BOOST_CHECK_EQUAL( answers.take( transaction_item( "answer 1" ), start ).size(), 1u );
+  BOOST_CHECK_EQUAL( answers.take( transaction_item( "one more" ), start ).size(), 1u );
 }
 
 /// A peer that answers busy is busy from the request it answered busy for until it delivers a transaction; busy for

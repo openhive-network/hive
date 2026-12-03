@@ -90,8 +90,10 @@ starts leave the data alone, so the command never changes:
 - **Neither.** With both empty the node syncs from genesis over P2P. That is
   slower than a replay because every block's signatures are verified, on the
   order of a day on a fast machine, but it needs no download: started today, it
-  is done tomorrow either way. Add `block-log-split = 0` to `config.ini` to do
-  that without storing a block log at all.
+  is done tomorrow either way. To do that without storing a block log at all,
+  change the `block-log-split = -1` line of `config.ini` to `block-log-split = 0`
+  (change it rather than add a second one: hived refuses to start when a key is
+  given twice).
 
 In every case hived runs with the `config.ini` from this directory. A snapshot
 contains state and account history, not configuration, so the example config

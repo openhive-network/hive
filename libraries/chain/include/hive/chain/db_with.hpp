@@ -108,6 +108,9 @@ struct pending_transactions_restorer
     // _held_transactions are in their order in _pending_transactions, so the next one is either the transaction at
     // hand or still to come
     auto next_held = _held_transactions.begin();
+    // the held transactions kept by applying them, which come before the ones kept by postponing them (once the
+    // pass postpones, it postpones the rest): only these are known to be still valid and not in a block yet
+    size_t validated_held_txs = 0;
 
     auto handle_tx = [&](const std::shared_ptr<full_transaction_type>& full_transaction, bool was_pending)
     {
@@ -122,10 +125,8 @@ struct pending_transactions_restorer
           _db._pending_tx_relayed_size -= full_transaction->get_transaction_size();
         }
       };
-#if !defined IS_TEST_NET || defined NDEBUG //during debugging that limit is highly problematic
-      if( apply_trxs && fc::time_point::now() - start > HIVE_PENDING_TRANSACTION_EXECUTION_LIMIT )
+      if( apply_trxs && _db._pending_tx_execution_limit && fc::time_point::now() - start >= *_db._pending_tx_execution_limit )
         apply_trxs = false;
-#endif
 
       if( apply_trxs )
       {
@@ -145,6 +146,8 @@ struct pending_transactions_restorer
             // the operation_results field will be ignored.
             _db._push_transaction( full_transaction );
             keep_held();
+            if( held )
+              ++validated_held_txs;
             ++applied_txs;
           }
         }
@@ -222,16 +225,26 @@ struct pending_transactions_restorer
           break;
         handle_tx( tx, false );
       }
-      for (auto& tx : _pending_transactions)
-      {
-        if( stop )
-          break;
-        handle_tx( tx, true );
-      }
+      auto pending = _pending_transactions.begin();
+      for( ; pending != _pending_transactions.end() && !stop; ++pending )
+        handle_tx( *pending, true );
+      // the trim dropped the rest, held ones included
+      for( ; pending != _pending_transactions.end() && next_held != _held_transactions.end(); ++pending )
+        if( *next_held == *pending )
+          ++next_held;
       dropped_txs = _db._popped_tx.size() + _pending_transactions.size() - ( known_txs + applied_txs + postponed_txs + expired_txs + failed_txs );
       _db._popped_tx.clear();
     } );
-    const size_t released_txs = _db.release_held_transactions();
+    if( next_held != _held_transactions.end() )
+    {
+      // the held transactions were not a subsequence of pending: the ones from the first unmatched on were taken
+      // for relayed, without having been advertised
+      elog( "NOTIFYALERT! ${x} of ${n} held transactions not found in their order in pending (first unmatched: ${tx})",
+        ( "x", _held_transactions.end() - next_held )( "n", _held_transactions.size() )( "tx", ( *next_held )->get_transaction_id() ) );
+      assert( false && "held transactions out of their order in pending" );
+    }
+    _db.report_unreleased_held_transactions( _held_transactions );
+    const size_t released_txs = _db.release_held_transactions( validated_held_txs );
 
     _block_ctrl.on_end_of_processing( expired_txs, failed_txs, applied_txs, postponed_txs, dropped_txs, _db._pending_tx_size, _db.get_last_irreversible_block_num() );
     if( in_sync && ( postponed_txs || expired_txs ) )

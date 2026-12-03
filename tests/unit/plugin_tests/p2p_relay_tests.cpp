@@ -297,7 +297,8 @@ BOOST_AUTO_TEST_CASE( large_transactions_relayed_across_three_nodes )
     b.set_genesis_time( c.get_genesis_time() );
     b.start( {}, c.get_logging_config() );
     fc::logger::get( "user" ).set_log_level( fc::log_level::info ); // suppress fast confirm broadcast messages
-    fc::logger::get( "p2p" ).set_log_level( fc::log_level::warn );
+    // at info while connecting, so a failure to connect shows why
+    fc::logger::get( "p2p" ).set_log_level( fc::log_level::info );
 
     bool test_passed = false;
     fc::thread api_thread;
@@ -309,6 +310,7 @@ BOOST_AUTO_TEST_CASE( large_transactions_relayed_across_three_nodes )
       try
       {
         connect_in_a_line( a, b, c );
+        fc::logger::get( "p2p" ).set_log_level( fc::log_level::warn );
 
         fc::sleep_until( c.get_genesis_time() + HIVE_BLOCK_INTERVAL );
         c.wait_for_block_num( 1 );
@@ -411,12 +413,14 @@ BOOST_AUTO_TEST_CASE( held_transactions_relayed_as_blocks_drain )
     fc::temp_directory dir_b( hive::utilities::temp_directory_path() );
     fc::temp_directory dir_c( hive::utilities::temp_directory_path() );
     relay_node a( dir_a.path() ), b( dir_b.path() ), c( dir_c.path() );
-    BOOST_SCOPE_EXIT( &a, &b, &c )
+    // rc-flood-level is process wide: B's sets it for A and C too, and would for the tests after this one
+    const uint16_t flood_level = hive::chain::resource_credits::get_flood_level();
+    const uint16_t flood_surcharge = hive::chain::resource_credits::get_flood_surcharge();
+    BOOST_SCOPE_EXIT( &a, &b, &c, flood_level, flood_surcharge )
     {
       for( relay_node* node : { &a, &b, &c } )
         node->stop();
-      // rc-flood-level is process wide: B's set it for every node, and for the tests after this one
-      hive::chain::resource_credits::set_flood_limiters( 20, HIVE_100_PERCENT );
+      hive::chain::resource_credits::set_flood_limiters( flood_level, flood_surcharge );
     } BOOST_SCOPE_EXIT_END
 
     c.start( { HIVE_INIT_MINER_NAME }, {} );
@@ -427,7 +431,8 @@ BOOST_AUTO_TEST_CASE( held_transactions_relayed_as_blocks_drain )
                                             relay_node::config_line_t( { "rc-flood-relay-percent", { "1" } } ),
                                             relay_node::config_line_t( { "p2p-transaction-fetch-gate-threshold", { "0" } } ) } );
     fc::logger::get( "user" ).set_log_level( fc::log_level::info ); // suppress fast confirm broadcast messages
-    fc::logger::get( "p2p" ).set_log_level( fc::log_level::warn );
+    // at info while connecting, so a failure to connect shows why
+    fc::logger::get( "p2p" ).set_log_level( fc::log_level::info );
 
     bool test_passed = false;
     fc::thread api_thread;
@@ -436,6 +441,7 @@ BOOST_AUTO_TEST_CASE( held_transactions_relayed_as_blocks_drain )
       try
       {
         connect_in_a_line( a, b, c );
+        fc::logger::get( "p2p" ).set_log_level( fc::log_level::warn );
 
         fc::sleep_until( c.get_genesis_time() + HIVE_BLOCK_INTERVAL );
         c.wait_for_block_num( 1 );

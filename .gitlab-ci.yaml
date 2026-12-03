@@ -574,12 +574,12 @@ plugin_test_api:
 # leaves it out; this job names it. It runs on develop, master and tags, and on branches whose
 # changes touch the p2p code or the suite; elsewhere it is manual. Each case is its own process,
 # one at a time: several cases wait for the node's timeouts against the wall clock. The cases are
-# split between two shards by their place in the list, every other case each.
+# split between eight shards by their place in the list, every eighth case each.
 plugin_test_p2p_protocol:
   extends: .unit_tests_base
   parallel:
     matrix:
-      - SHARD: [ "1", "2" ]
+      - SHARD: [ "1", "2", "3", "4", "5", "6", "7", "8" ]
   rules:
     - if: $FORCE_FULL_PIPELINE == "true"
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master"
@@ -609,11 +609,11 @@ plugin_test_p2p_protocol:
       ./hived-testnet-binaries/plugin_test --list_content 2>&1 | awk '
         /^[^ ]/ { suite = $1; sub(/[*:].*/, "", suite); next }
         suite == "p2p_protocol_tests" && /^    [^ ]/ { name = $1; sub(/[*:].*/, "", name); print "p2p_protocol_tests/" name }' |
-        awk -v shard="$SHARD" 'NR % 2 == shard % 2' > p2p_protocol_units.txt
+        awk -v shard="$SHARD" 'NR % 8 == shard % 8' > p2p_protocol_units.txt
       test -s p2p_protocol_units.txt
-    # The 62 cases take ~9 min as separate processes on an idle host, ~5.2 min for shard 1 and
-    # ~4.1 min for shard 2; 12m leaves room for a loaded runner and still lets a wedged case reach
-    # its own UNIT_TIMEOUT.
+    # About 222 cases took 10-12 min per shard as separate processes with four shards, so they run
+    # in eight; 12m leaves room for a loaded runner and still lets a wedged case reach its own
+    # UNIT_TIMEOUT.
     # -k: as in plugin_test_witness, SIGKILL 1m after a missed SIGTERM.
     - timeout -k 1m 12m ./run_chain_tests_parallel.sh ./hived-testnet-binaries/plugin_test 1 p2p_protocol_units.txt "$UNIT_TIMEOUT"
   artifacts:
@@ -1945,6 +1945,18 @@ colony_tests_after_real_time_unit_tests:
         - job: "plugin_test_p2p_protocol: [1]"
           artifacts: false
         - job: "plugin_test_p2p_protocol: [2]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [3]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [4]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [5]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [6]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [7]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [8]"
           artifacts: false
       when: always
     - if: $DOCS_ONLY == "true"
