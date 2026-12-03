@@ -1,4 +1,3 @@
-﻿
 #include <hive/chain/hive_fwd.hpp>
 
 #include <hive/plugins/colony/colony_plugin.hpp>
@@ -6,6 +5,7 @@
 #include <hive/plugins/chain/chain_plugin.hpp>
 
 #include <hive/chain/database.hpp>
+#include <hive/chain/database_authority_getter.hpp>
 #include <hive/chain/notifications.hpp>
 #include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/index.hpp>
@@ -22,17 +22,27 @@
 
 #include <boost/scope_exit.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <random>
+#include <thread>
+
 #define COLONY_COMMENT_BUFFER 10000 // number of recent comments kept as targets for replies/votes
 #define COLONY_MAX_CONCURRENT_TRANSACTIONS 1000 // default number of transactions per thread that can be sent with no wait
 #define COLONY_RESTART_CONCURRENCY ( COLONY_MAX_CONCURRENT_TRANSACTIONS / 5 )
 #define COLONY_DEFAULT_THREADS 2 // number of working threads used by default (threads have separate pools of users)
 #define COLONY_DEFAULT_MAX_TRANSACTIONS 1000 // number of max transactions per block used by default when there is
   // no other source of default nor explicit value - the value is split between threads
+#define COLONY_SCAN_LOCK_TIME 50 // max time (milliseconds) the startup account scan holds db read lock in one go
 #define COLONY_WAIT_FOR_WORK 50 // default time (milliseconds) to wait before next check if block was made when there
   // is nothing to produce for current block; also time to wait in spin lock for too many concurrent transactions to be handled
 #define COLONY_OVERFLOW_TOLERANCE_MIN 100 // minimum margin of overflowing transactions
 #define COLONY_OVERFLOW_TOLERANCE_MAX 500 // maximum margin of overflowing transactions
 #define COLONY_OVERFLOW_TOLERANCE_RATE 500 // percentage rate of allowed overflowing transactions (in BP)
+#define COLONY_BROADCAST_QUEUE_LIMIT 10000 // default max number of transactions waiting for broadcast; more are not broadcast
+#define COLONY_MIN_TRANSACTION_EXPIRATION ( 2 * HIVE_BLOCK_INTERVAL ) // shorter could expire before it reaches the witness
 
 namespace hive { namespace plugins { namespace colony {
 
@@ -65,9 +75,9 @@ struct operation_params
     FC_ASSERT( exponent >= 0.0, "Exponent has to be positive value." );
   }
 
-  int32_t randomize() const
+  int32_t randomize( std::mt19937& random ) const
   {
-    double x = double( std::rand() ) / double( RAND_MAX );
+    double x = double( random() ) / double( std::mt19937::max() );
     FC_ASSERT( 0.0 <= x && x <= 1.0, "Wrong randomized value ${x}", (x) );
     int32_t extra_operation_size = ( max - min ) * std::pow( x, exponent ) + min;
     return extra_operation_size;
@@ -89,7 +99,8 @@ struct transaction_builder
 {
   const colony_plugin_impl&                           _common;
   fc::thread                                          _worker;
-  std::vector< const account_object* >                _accounts;
+  // names, not objects: the workers run outside the chain lock, and the state file can be mapped again meanwhile
+  std::vector< account_name_type >                    _accounts;
   uint8_t                                             _id;
   decltype( _accounts )::iterator                     _current_account;
   std::array< operation_stats, NUMBER_OF_OPERATIONS > _stats;
@@ -106,6 +117,7 @@ struct transaction_builder
   std::atomic_uint32_t                                _concurrent_tx_count = 0;
   uint32_t                                            _max_concurrent_tx_count = COLONY_MAX_CONCURRENT_TRANSACTIONS;
   uint32_t                                            _restart_concurrency = COLONY_RESTART_CONCURRENCY;
+  std::mt19937                                        _random; // glibc rand() has one locked state for all threads
 
   hive::protocol::signed_transaction                  _tx;
   std::atomic_bool                                    _tx_needs_update = { true };
@@ -127,11 +139,11 @@ struct transaction_builder
   void push_transaction( kind_of_operation kind );
   void build_transaction();
   void fill_string( std::string& str, size_t size );
-  void build_article( const account_object& actor, uint64_t nonce );
-  void build_reply( const account_object& actor, uint64_t nonce );
-  void build_vote( const account_object& actor, uint64_t nonce );
-  void build_transfer( const account_object& actor, uint64_t nonce );
-  void build_custom( const account_object& actor, uint64_t nonce );
+  void build_article( const account_name_type& actor, uint64_t nonce );
+  void build_reply( const account_name_type& actor, uint64_t nonce );
+  void build_vote( const account_name_type& actor, uint64_t nonce );
+  void build_transfer( const account_name_type& actor, uint64_t nonce );
+  void build_custom( const account_name_type& actor, uint64_t nonce );
 };
 
 class colony_plugin_impl
@@ -141,13 +153,23 @@ class colony_plugin_impl
     : _chain( app.get_plugin< hive::plugins::chain::chain_plugin >() ),
       _db( _chain.db() ),
       _self( _plugin ), theApp( app ) {}
-    ~colony_plugin_impl() {}
+    // the scan has to be over first, because it starts the broadcast thread
+    ~colony_plugin_impl() { stop_scan(); stop_broadcast(); }
 
     void start( uint32_t block_num );
+    void scan_accounts( const flat_set<public_key_type>& common_keys, bool active_needed, bool posting_needed,
+      fc::time_point_sec lib_ts );
+    void start_workers();
+    void stop_scan();
 
     void end_of_sync();
     void post_apply_transaction( const transaction_notification& note );
     void post_apply_block( const block_notification& note );
+
+    void queue_broadcast( const full_transaction_ptr& tx ) const;
+    void broadcast_queued();
+    void stop_broadcast();
+    void log_dropped_broadcasts();
 
     chain::chain_plugin&          _chain;
     plugins::p2p::p2p_plugin*     _p2p_ptr = nullptr;
@@ -169,11 +191,18 @@ class colony_plugin_impl
     uint32_t                                             _max_tx_per_block = -1;
     uint32_t                                             _dynamic_tx_per_block = -1; // updated under _common_mutex
     uint32_t                                             _overflowing_tx = 0; // updated under db write lock but not always under _common_mutex
+    uint32_t                                             _tx_expiration = HIVE_MAX_TIME_UNTIL_EXPIRATION; // seconds from head block time
     uint32_t                                             _start_at_block = 0;
     uint8_t                                              _max_threads = COLONY_DEFAULT_THREADS;
     bool                                                 _disable_broadcast = false;
     bool                                                 _fill_comment_buffers = false;
     bool                                                 _use_posting = false;
+
+    // startup account scan runs in its own thread in short read locked chunks, so it does not stall the writer
+    fc::thread                                           _scanner{ "colony_scan" };
+    fc::future<void>                                     _scan_done;
+    std::atomic_bool                                     _stop_scan = { false };
+    std::atomic_bool                                     _workers_ready = { false }; // _threads is complete
 
     // locking copied from database::with_read_lock/with_write_lock
     typedef boost::shared_mutex read_write_mutex;
@@ -187,6 +216,21 @@ class colony_plugin_impl
     // comments that are target for other comments and votes are shared between threads
     std::array< comment_data, COLONY_COMMENT_BUFFER >    _comments; // updated under _common_mutex
     uint32_t                                             _last_comment = 0; // updated under _common_mutex
+
+    // accepted transactions are handed to the broadcast thread, because p2p broadcast waits for the p2p thread,
+    // and the writer would wait with the write lock held
+    mutable std::mutex                                   _broadcast_mutex;
+    mutable std::condition_variable                      _broadcast_cv;
+    mutable std::vector< full_transaction_ptr >          _to_broadcast; // updated under _broadcast_mutex
+    uint32_t                                             _taken_for_broadcast = 0; // updated under _broadcast_mutex
+    uint32_t                                             _broadcast_queue_limit = COLONY_BROADCAST_QUEUE_LIMIT;
+    // when _to_broadcast and _taken_for_broadcast reach the limit, the transaction is not broadcast (only
+    // local witness can include it), because the writer that hands it over must not wait for p2p
+    mutable colony_plugin::broadcast_stats               _broadcast_stats; // updated under _broadcast_mutex
+    mutable uint64_t                                     _logged_dropped = 0; // updated under _broadcast_mutex
+    std::atomic_int64_t                                  _broadcast_delay_us = { 0 };
+    std::atomic_bool                                     _stop_broadcast = { false };
+    std::thread                                          _broadcaster; // runs only when _p2p_ptr is set
 };
 
 void transaction_builder::finalize()
@@ -244,9 +288,9 @@ void transaction_builder::init( int starting_point )
 {
   _current_account = _accounts.begin();
   std::advance( _current_account, starting_point % _accounts.size() );
+  _random.seed( starting_point );
   _worker.async( [this]()
   {
-    std::srand( std::time( 0 ) + _id );
     ilog( "Starting thread ${n} with ${w} workers.",
       ( "n", _worker.name() )( "w", _accounts.size() ) );
     build_transaction();
@@ -273,7 +317,7 @@ void colony_transaction_flow_control::on_worker_done( appbase::application& app 
   {
     rethrow_if_exception();
     if( builder._common._p2p_ptr )
-      builder._common._p2p_ptr->broadcast_transaction( get_full_transaction() );
+      builder._common.queue_broadcast( get_full_transaction() );
   }
   catch( const fc::canceled_exception& ex )
   {
@@ -360,12 +404,12 @@ void transaction_builder::build_transaction()
         colony_plugin_impl::read_lock lock( _common._common_mutex, boost::defer_lock_t() );
         lock.lock(); // make sure we wait until post_apply_block updates all common data
         _tx.set_reference_block( _common._head_block_id );
-        _tx.set_expiration( _common._head_block_time + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+        _tx.set_expiration( _common._head_block_time + _common._tx_expiration );
         _block_num = block_header::num_from_id( _common._head_block_id );
         _tx_to_produce = -1;
         // randomize for 10% of max to make it less likely for all workers to wait in the same time
         auto ten_percent = std::max( _common._concurrency / 10, 1u );
-        _max_concurrent_tx_count = _common._concurrency + ( std::rand() % ten_percent );
+        _max_concurrent_tx_count = _common._concurrency + ( _random() % ten_percent );
         _restart_concurrency = _max_concurrent_tx_count / 5; // restart at 20% of max
       }
       else // normal limited production
@@ -377,7 +421,7 @@ void transaction_builder::build_transaction()
         _common._db.with_read_lock( [&]()
         {
           _tx.set_reference_block( _common._head_block_id );
-          _tx.set_expiration( _common._head_block_time + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+          _tx.set_expiration( _common._head_block_time + _common._tx_expiration );
           _block_num = block_header::num_from_id( _common._head_block_id );
           uint32_t effective_total;
           if( _common._overflowing_tx == 0 ) // transactions didn't overflow - go with given max
@@ -402,8 +446,8 @@ void transaction_builder::build_transaction()
       continue;
     }
 
-    uint32_t randomTx = std::rand() % _common._total_weight;
-    const auto& account = *(*_current_account);
+    uint32_t randomTx = _random() % _common._total_weight;
+    const account_name_type account = *_current_account;
     ++_current_account;
     if( _current_account == _accounts.end() )
       _current_account = _accounts.begin();
@@ -477,20 +521,20 @@ void transaction_builder::fill_string( std::string& str, size_t size )
   }
 }
 
-void transaction_builder::build_article( const account_object& actor, uint64_t nonce )
+void transaction_builder::build_article( const account_name_type& actor, uint64_t nonce )
 {
   ++_stats[ ARTICLE ].count;
 
   comment_operation article;
   article.title = std::to_string( nonce );
   article.parent_permlink = "category" + std::to_string( nonce % 101 );
-  article.author = actor.get_name();
+  article.author = actor;
   article.permlink = "a" + article.title;
-  auto extra_size = _common._params[ ARTICLE ].randomize();
+  auto extra_size = _common._params[ ARTICLE ].randomize( _random );
   _stats[ ARTICLE ].extra_size += extra_size;
   fill_string( article.body, extra_size );
   _tx.operations.emplace_back( article );
-  int beneficiaries_count = std::min( std::rand() % HIVE_MAX_COMMENT_BENEFICIARIES, (int)_accounts.size() - 1 );
+  int beneficiaries_count = std::min( int( _random() % HIVE_MAX_COMMENT_BENEFICIARIES ), (int)_accounts.size() - 1 );
   if( beneficiaries_count > 0 )
   {
     comment_options_operation options;
@@ -500,7 +544,7 @@ void transaction_builder::build_article( const account_object& actor, uint64_t n
     auto beneficiaryI = _current_account;
     for( int i = 0; i < beneficiaries_count; ++i )
     {
-      extension.beneficiaries.emplace_back( (*beneficiaryI)->get_name(), HIVE_1_PERCENT * 5 );
+      extension.beneficiaries.emplace_back( *beneficiaryI, HIVE_1_PERCENT * 5 );
       ++beneficiaryI;
       if( beneficiaryI == _accounts.end() )
         break; // we are using the fact that accounts are sorted, so we can't wrap around
@@ -511,9 +555,9 @@ void transaction_builder::build_article( const account_object& actor, uint64_t n
   push_transaction( ARTICLE );
 }
 
-void transaction_builder::build_reply( const account_object& actor, uint64_t nonce )
+void transaction_builder::build_reply( const account_name_type& actor, uint64_t nonce )
 {
-  uint32_t random_comment = std::rand() % COLONY_COMMENT_BUFFER;
+  uint32_t random_comment = _random() % COLONY_COMMENT_BUFFER;
   account_name_type existing_author;
   std::string existing_permlink;
   {
@@ -535,18 +579,18 @@ void transaction_builder::build_reply( const account_object& actor, uint64_t non
   reply.title = std::to_string( nonce );
   reply.parent_author = std::move( existing_author );
   reply.parent_permlink = std::move( existing_permlink );
-  reply.author = actor.get_name();
+  reply.author = actor;
   reply.permlink = "r" + reply.title;
-  auto extra_size = _common._params[ REPLY ].randomize();
+  auto extra_size = _common._params[ REPLY ].randomize( _random );
   _stats[ REPLY ].extra_size += extra_size;
   fill_string( reply.body, extra_size );
   _tx.operations.emplace_back( reply );
   push_transaction( REPLY );
 }
 
-void transaction_builder::build_vote( const account_object& actor, uint64_t nonce )
+void transaction_builder::build_vote( const account_name_type& actor, uint64_t nonce )
 {
-  uint32_t random_comment = std::rand() % COLONY_COMMENT_BUFFER;
+  uint32_t random_comment = _random() % COLONY_COMMENT_BUFFER;
   account_name_type existing_author;
   std::string existing_permlink;
   {
@@ -565,22 +609,33 @@ void transaction_builder::build_vote( const account_object& actor, uint64_t nonc
   ++_stats[ VOTE ].count;
 
   vote_operation vote;
-  vote.voter = actor.get_name();
+  vote.voter = actor;
   vote.author = std::move( existing_author );
   vote.permlink = std::move( existing_permlink );
   // there is no other place to use nonce - place it in weight
   nonce >>= 8; // but remove id part for better uniqueness
-  vote.weight = ( std::rand() > 0 ? 1 : -1 ) * ( ( nonce % HIVE_100_PERCENT ) + 1 );
+  vote.weight = ( _random() > 0 ? 1 : -1 ) * ( ( nonce % HIVE_100_PERCENT ) + 1 );
   _tx.operations.emplace_back( vote );
   push_transaction( VOTE );
 }
 
-void transaction_builder::build_transfer( const account_object& actor, uint64_t nonce )
+void transaction_builder::build_transfer( const account_name_type& actor, uint64_t nonce )
 {
+  bool has_hbd = false;
+  bool has_hive = false;
+  // NO! there can be no lock here - it stalls each colony thread that happens to produce transfer,
+  // especially devastating with queen, while not giving anything in return; yes, it will crash when
+  // called during resizing of SHM, but proper node configuration guarantees it will never happen
+  //_common._db.with_read_lock( [&]()
+  //{
+    const auto& account = _common._db.get_account( actor );
+    has_hbd = account.get_hbd_balance().amount.value != 0;
+    has_hive = account.get_hive_balance().amount.value != 0;
+  //} );
   bool use_hive = false;
-  if( actor.get_hbd_balance().amount.value == 0 )
+  if( !has_hbd )
   {
-    if( actor.get_hive_balance().amount.value == 0 )
+    if( !has_hive )
     {
       ++_transfer_substitutions;
       build_custom( actor, nonce );
@@ -592,14 +647,14 @@ void transaction_builder::build_transfer( const account_object& actor, uint64_t 
   ++_stats[ TRANSFER ].count;
 
   transfer_operation transfer;
-  transfer.from = actor.get_name();
-  transfer.to = (*_current_account)->get_name();
+  transfer.from = actor;
+  transfer.to = *_current_account;
   if( use_hive )
     transfer.amount = asset( 1, HIVE_SYMBOL );
   else
     transfer.amount = asset( 1, HBD_SYMBOL );
   transfer.memo = std::to_string( nonce );
-  auto extra_size = _common._params[ TRANSFER ].randomize();
+  auto extra_size = _common._params[ TRANSFER ].randomize( _random );
   _stats[ TRANSFER ].extra_size += extra_size;
   if( extra_size > (int64_t)transfer.memo.size() + 1 )
   {
@@ -612,17 +667,17 @@ void transaction_builder::build_transfer( const account_object& actor, uint64_t 
   push_transaction( TRANSFER );
 }
 
-void transaction_builder::build_custom( const account_object& actor, uint64_t nonce )
+void transaction_builder::build_custom( const account_name_type& actor, uint64_t nonce )
 {
   ++_stats[ CUSTOM_JSON ].count;
 
   custom_json_operation custom;
   if( _common._use_posting )
-    custom.required_posting_auths.emplace( actor.get_name() );
+    custom.required_posting_auths.emplace( actor );
   else
-    custom.required_auths.emplace( actor.get_name() );
+    custom.required_auths.emplace( actor );
   custom.id = "id" + std::to_string( nonce );
-  auto extra_size = _common._params[ CUSTOM_JSON ].randomize();
+  auto extra_size = _common._params[ CUSTOM_JSON ].randomize( _random );
   _stats[ CUSTOM_JSON ].extra_size += extra_size;
   std::string fill;
   fill_string( fill, extra_size );
@@ -641,7 +696,6 @@ void colony_plugin_impl::start( uint32_t block_num )
   _head_block_id = _db.head_block_id();
   _head_block_time = _db.head_block_time();
 
-  // scan existing accounts to extract those for which you can effectively use _sign_with keys
   flat_set<public_key_type> common_keys;
   for( const auto& key : _sign_with )
     common_keys.insert( key.get_public_key() );
@@ -651,7 +705,6 @@ void colony_plugin_impl::start( uint32_t block_num )
   _use_posting = !active_needed;
   if( _use_posting )
     posting_needed = true; // custom jsons will use posting even if there are no comments/votes
-  const auto& accounts = _db.get_index< account_index, by_name >();
   const auto& comments = _db.get_index< comment_cashout_index, by_id >();
   _fill_comment_buffers = _params[ REPLY ].weight > 0 || _params[ VOTE ].weight > 0;
   if( _fill_comment_buffers )
@@ -693,57 +746,111 @@ void colony_plugin_impl::start( uint32_t block_num )
     }
     ilog( "Colony threads have ${initial_comments} initial comments to use.", ( initial_comments ) );
   }
-  decltype( _threads )::iterator threadI;
-  int i = 0;
-  int not_matching_accounts = 0;
   fc::time_point_sec lib_ts = HIVE_GENESIS_TIME;
   {
     auto lib = _db.get_last_irreversible_block_data();
     if( lib.get() != nullptr )
       lib_ts = lib->get_block_header().timestamp;
   }
-  for( const auto& account : accounts )
+  _scan_done = _scanner.async( [this, common_keys, active_needed, posting_needed, lib_ts]()
   {
-    if( account.get_block_creation_time() > lib_ts )
+    try
     {
-      dlog( "Account ${a} is too fresh to be safely used as colony worker.", ( "a", account.get_name() ) );
-      continue;
+      scan_accounts( common_keys, active_needed, posting_needed, lib_ts );
+      if( not _stop_scan.load() )
+        start_workers();
     }
-
-    auto get_active = [&]( const std::string& name ) { return _db.get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-    auto get_owner = [&]( const std::string& name ) { return _db.get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-    auto get_posting = [&]( const std::string& name ) { return _db.get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-    auto get_witness_key = [&]( const std::string& name ) { try { return _db.get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
-
-    bool hf28 = _db.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES );
-    required_authorities_type required_authorities;
-    if( active_needed )
-      required_authorities.required_active.insert( account.get_name() );
-    if( posting_needed && ( hf28 || !active_needed ) )
-      required_authorities.required_posting.insert( account.get_name() );
-
-    if( hive::protocol::has_authorization( hf28, false, // no signature redundancy allowed
-        required_authorities, common_keys, get_active, get_owner, get_posting, get_witness_key ) )
+    catch( const fc::exception& e )
     {
-      if( i < _max_threads )
-        threadI = _threads.emplace( _threads.end(), *this, (uint8_t)i );
-      threadI->_accounts.emplace_back( &account );
-      ++i;
-      ++threadI;
-      if( threadI == _threads.end() )
-        threadI = _threads.begin();
+      elog( "Colony account scan failed: ${e}. Shutting down.", ( "e", e.to_detail_string() ) );
+      theApp.generate_interrupt_request();
     }
-    else
+    catch( const std::exception& e )
     {
-      dlog( "Active authority of ${a} does not match given set of private keys.", ( "a", account.get_name() ) );
-      ++not_matching_accounts; // expected to have at least built-in accounts as not matching
+      elog( "Colony account scan failed: ${e}. Shutting down.", ( "e", e.what() ) );
+      theApp.generate_interrupt_request();
     }
+    catch( ... )
+    {
+      elog( "Colony account scan failed with unknown exception. Shutting down." );
+      theApp.generate_interrupt_request();
+    }
+  } );
+}
+
+void colony_plugin_impl::scan_accounts( const flat_set<public_key_type>& common_keys, bool active_needed,
+  bool posting_needed, fc::time_point_sec lib_ts )
+{
+  // scan existing accounts to extract those for which you can effectively use _sign_with keys;
+  // accounts older than LIB can't vanish between chunks, so resuming by name is safe
+  decltype( _threads )::iterator threadI;
+  int i = 0;
+  int not_matching_accounts = 0;
+  int scanned_accounts = 0;
+  account_name_type last_name;
+  bool started = false;
+  bool finished = false;
+  database_authority_getter authority_getters( _db );
+  while( not finished && not _stop_scan.load() )
+  {
+    _db.with_read_lock( [&]()
+    {
+      const fc::time_point chunk_end = fc::time_point::now() + fc::milliseconds( COLONY_SCAN_LOCK_TIME );
+      const auto& accounts = _db.get_index< account_index, by_name >();
+      auto accountI = started ? accounts.upper_bound( last_name ) : accounts.begin();
+      started = true;
+      bool hf28 = _db.has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES );
+      for( ; accountI != accounts.end() && fc::time_point::now() < chunk_end; ++accountI )
+      {
+        const auto& account = *accountI;
+        last_name = account.get_name();
+        ++scanned_accounts;
+        if( account.get_block_creation_time() > lib_ts )
+        {
+          dlog( "Account ${a} is too fresh to be safely used as colony worker.", ( "a", account.get_name() ) );
+          continue;
+        }
+
+        required_authorities_type required_authorities;
+        if( active_needed )
+          required_authorities.required_active.insert( account.get_name() );
+        if( posting_needed && ( hf28 || !active_needed ) )
+          required_authorities.required_posting.insert( account.get_name() );
+
+        if( hive::protocol::has_authorization( hf28, false, // no signature redundancy allowed
+            required_authorities, common_keys, authority_getters ) )
+        {
+          if( i < _max_threads )
+            threadI = _threads.emplace( _threads.end(), *this, (uint8_t)i );
+          threadI->_accounts.emplace_back( account.get_name() );
+          ++i;
+          ++threadI;
+          if( threadI == _threads.end() )
+            threadI = _threads.begin();
+        }
+        else
+        {
+          dlog( "Active authority of ${a} does not match given set of private keys.", ( "a", account.get_name() ) );
+          ++not_matching_accounts; // expected to have at least built-in accounts as not matching
+        }
+      }
+      if( accountI == accounts.end() )
+      {
+        finished = true;
+        // still under db lock, so no post_apply_block runs between refresh of head data and the flag
+        _head_block_id = _db.head_block_id();
+        _head_block_time = _db.head_block_time();
+        _workers_ready.store( not _threads.empty() );
+      }
+    } );
   }
+  if( not finished )
+    return;
 
   if( not_matching_accounts > 0 )
   {
     ilog( "Found ${a} accounts, ${f} have active authorities that don't match given set of private keys.",
-      ( "a", accounts.size() )( "f", not_matching_accounts ) );
+      ( "a", scanned_accounts )( "f", not_matching_accounts ) );
   }
   if( _threads.empty() )
   {
@@ -755,7 +862,10 @@ void colony_plugin_impl::start( uint32_t block_num )
     wlog( "Not enough accounts suitable for use as colony workers (${i}) to share between ${n} threads.", ( i )( "n", _max_threads ) );
     _max_threads = i;
   }
+}
 
+void colony_plugin_impl::start_workers()
+{
   if( not _disable_broadcast && not theApp.is_interrupt_request() )
   {
     auto* _p2p_plugin = theApp.find_plugin< hive::plugins::p2p::p2p_plugin >();
@@ -764,10 +874,16 @@ void colony_plugin_impl::start( uint32_t block_num )
     else if( _chain.is_p2p_enabled() == false )
       wlog( "P2P plugin disabled - transactions produced by colony won't be broadcast" );
     else
+    {
       _p2p_ptr = _p2p_plugin;
+      _broadcaster = std::thread( [this]() { broadcast_queued(); } );
+    }
   }
 
-  std::srand( std::time( 0 ) );
+  // not seeded with time: nodes started together (f.e. under one libfaketime start) would all get the same
+  // random sequence and starting accounts, and would produce conflicting near duplicates of each other's
+  // transactions, which witness rejects while each of them keeps its own copy pending
+  std::srand( std::random_device{}() );
   for( auto& thread : _threads )
   {
     // randomize starting point to make it easier for multiple colony nodes to run concurrently on the same set of accounts
@@ -794,6 +910,109 @@ void colony_plugin_impl::end_of_sync()
   hive::utilities::disconnect_signal( _end_of_sync_conn );
 }
 
+void colony_plugin_impl::stop_scan()
+{
+  _stop_scan.store( true );
+  if( _scan_done.valid() )
+    _scan_done.wait();
+  if( _scanner.is_running() ) // called again from destructor after pre-shutdown
+    _scanner.quit();
+}
+
+void colony_plugin_impl::queue_broadcast( const full_transaction_ptr& tx ) const
+{
+  bool was_empty = false;
+  {
+    std::lock_guard< std::mutex > guard( _broadcast_mutex );
+    if( _stop_broadcast.load() )
+      return;
+    const uint32_t waiting = _to_broadcast.size() + _taken_for_broadcast;
+    if( waiting >= _broadcast_queue_limit )
+    {
+      ++_broadcast_stats.dropped; // logged once per block by log_dropped_broadcasts
+      return;
+    }
+    was_empty = _to_broadcast.empty();
+    _to_broadcast.emplace_back( tx );
+    _broadcast_stats.max_waiting = std::max( _broadcast_stats.max_waiting, waiting + 1 );
+  }
+  if( was_empty ) // otherwise the broadcast thread was already woken up and will take this one with the rest
+    _broadcast_cv.notify_one();
+}
+
+void colony_plugin_impl::broadcast_queued()
+{
+  fc::thread::current().set_name( "colony_broadcast" );
+  std::vector< full_transaction_ptr > batch;
+  while( true )
+  {
+    {
+      std::unique_lock< std::mutex > guard( _broadcast_mutex );
+      _broadcast_cv.wait( guard, [this]() { return _stop_broadcast.load() || not _to_broadcast.empty(); } );
+      if( _stop_broadcast.load() )
+        return;
+      batch.swap( _to_broadcast );
+      _taken_for_broadcast = batch.size();
+    }
+    for( const auto& tx : batch )
+    {
+      if( _stop_broadcast.load() )
+        return;
+      bool done = false;
+      try
+      {
+        const int64_t delay = _broadcast_delay_us.load();
+        if( delay > 0 )
+          std::this_thread::sleep_for( std::chrono::microseconds( delay ) );
+        _p2p_ptr->broadcast_transaction( tx );
+        done = true;
+      }
+      // the thread has to survive anything, otherwise std::terminate kills the node
+      catch( const fc::exception& ex )
+      {
+        elog( "Exception during broadcast of transaction ${id}: ${d}",
+          ( "id", tx->get_transaction_id() )( "d", ex.to_string() ) );
+      }
+      catch( const std::exception& ex )
+      {
+        elog( "Exception during broadcast of transaction ${id}: ${d}",
+          ( "id", tx->get_transaction_id() )( "d", ex.what() ) );
+      }
+      catch( ... )
+      {
+        elog( "Unknown exception during broadcast of transaction ${id}", ( "id", tx->get_transaction_id() ) );
+      }
+      std::lock_guard< std::mutex > guard( _broadcast_mutex );
+      --_taken_for_broadcast;
+      if( done )
+        ++_broadcast_stats.broadcast;
+    }
+    batch.clear();
+  }
+}
+
+void colony_plugin_impl::stop_broadcast()
+{
+  {
+    std::lock_guard< std::mutex > guard( _broadcast_mutex );
+    _stop_broadcast.store( true );
+  }
+  _broadcast_cv.notify_one();
+  // joined and not abandoned: p2p thread refers to the transaction until the broadcast we wait for returns
+  if( _broadcaster.joinable() )
+    _broadcaster.join();
+}
+
+void colony_plugin_impl::log_dropped_broadcasts()
+{
+  std::lock_guard< std::mutex > guard( _broadcast_mutex );
+  if( _broadcast_stats.dropped == _logged_dropped )
+    return;
+  wlog( "Broadcast list of colony was full (${l}) - ${d} transactions were not broadcast since last block, ${t} in total",
+    ( "l", _broadcast_queue_limit )( "d", _broadcast_stats.dropped - _logged_dropped )( "t", _broadcast_stats.dropped ) );
+  _logged_dropped = _broadcast_stats.dropped;
+}
+
 void colony_plugin_impl::post_apply_transaction( const transaction_notification& note )
 {
   if( _db.is_reapplying_one_tx() )
@@ -808,10 +1027,17 @@ void colony_plugin_impl::post_apply_block( const block_notification& note )
     return;
   }
 
+  log_dropped_broadcasts();
+
+  // until the account scan completes, _threads is being built by the scanner thread
+  const bool workers_ready = _workers_ready.load();
   write_lock lock( _common_mutex, boost::defer_lock_t() );
   lock.lock(); // block all reads until we finish updating common data below
-  for( auto& thread : _threads )
-    thread._tx_needs_update.store( true, std::memory_order_relaxed );
+  if( workers_ready )
+  {
+    for( auto& thread : _threads )
+      thread._tx_needs_update.store( true, std::memory_order_relaxed );
+  }
 
   _head_block_id = _db.head_block_id();
   _head_block_time = _db.head_block_time();
@@ -826,7 +1052,7 @@ void colony_plugin_impl::post_apply_block( const block_notification& note )
   // remain in pending after reapplication
   _overflowing_tx = 0;
   // adjust concurrency limit when option ordered us to (so all threads lock after two blocks)
-  if( _max_concurrency == 0 )
+  if( _max_concurrency == 0 && workers_ready )
     _concurrency = ( 2 * note.full_block->get_full_transactions().size() + _threads.size() - 1 ) / _threads.size();
 
   if( _fill_comment_buffers )
@@ -870,6 +1096,10 @@ void colony_plugin::set_program_options(
     ( "colony-transactions-per-block", bpo::value<std::uint32_t>(), "Max number of transactions produced per block. When not set it will be sum of weights of individual types." )
     ( "colony-start-at-block", bpo::value<std::uint32_t>()->default_value( 0 ), "Start producing transactions when block with given number becomes head block (or right at the start if the block already passed)." )
     ( "colony-no-broadcast", bpo::value<bool>()->default_value( false ), "Disables broadcasting of produced transactions - only local witness will include them in block." )
+    ( "colony-broadcast-queue-limit", bpo::value<std::uint32_t>()->default_value( COLONY_BROADCAST_QUEUE_LIMIT ),
+      ( "Max number of produced transactions waiting for broadcast; when p2p falls behind, further transactions are not broadcast (and are counted in logs). Default is " + std::to_string( COLONY_BROADCAST_QUEUE_LIMIT ) ).c_str() )
+    ( "colony-transaction-expiration", bpo::value<std::uint32_t>()->default_value( HIVE_MAX_TIME_UNTIL_EXPIRATION ),
+      ( "Expiration (in seconds after head block time) of produced transactions; a transaction no block included leaves pending at that time. At least " + std::to_string( COLONY_MIN_TRANSACTION_EXPIRATION ) + ". Default is " + std::to_string( HIVE_MAX_TIME_UNTIL_EXPIRATION ) ).c_str() )
     ( "colony-article", bpo::value<std::string>(), "Size and frequency parameters of article transactions." )
     ( "colony-reply", bpo::value<std::string>(), "Size and frequency parameters of reply transactions." )
     ( "colony-vote", bpo::value<std::string>(), "Size and frequency parameters of vote transactions." )
@@ -964,8 +1194,8 @@ void colony_plugin::plugin_initialize( const boost::program_options::variables_m
       total_weight += my->_params[ CUSTOM_JSON ].weight;
     }
 
-    FC_ASSERT( total_weight <= RAND_MAX, "Sum of weights should be smaller than ${x}, current value: ${t}",
-      ( "x", RAND_MAX )( "t", total_weight ) );
+    FC_ASSERT( total_weight <= std::mt19937::max(), "Sum of weights should be at most ${x}, current value: ${t}",
+      ( "x", std::mt19937::max() )( "t", total_weight ) );
     my->_total_weight = total_weight;
 
     if( options.count( "colony-transactions-per-block" ) )
@@ -975,6 +1205,23 @@ void colony_plugin::plugin_initialize( const boost::program_options::variables_m
 
     my->_start_at_block = options.at( "colony-start-at-block" ).as<std::uint32_t>();
     my->_disable_broadcast = options.at( "colony-no-broadcast" ).as<bool>();
+
+    {
+      uint32_t expiration = options.at( "colony-transaction-expiration" ).as<std::uint32_t>();
+      // transactions built at head block reach the witness a block interval later at the earliest
+      FC_ASSERT( expiration >= COLONY_MIN_TRANSACTION_EXPIRATION && expiration <= HIVE_MAX_TIME_UNTIL_EXPIRATION,
+        "Value for colony-transaction-expiration has to be between ${min} and ${max} seconds, got ${expiration}",
+        ( "min", COLONY_MIN_TRANSACTION_EXPIRATION )( "max", HIVE_MAX_TIME_UNTIL_EXPIRATION )( expiration ) );
+      my->_tx_expiration = expiration;
+    }
+
+    {
+      uint32_t limit = options.at( "colony-broadcast-queue-limit" ).as<std::uint32_t>();
+      FC_ASSERT( limit > 0 && limit <= 1000000,
+        "Value for colony-broadcast-queue-limit has to be between 1 and 1000000, got ${limit}", ( limit ) );
+      my->_broadcast_queue_limit = limit;
+      my->_broadcast_stats.limit = limit;
+    }
 
     // only attach to end of sync for now, so colony does not start producing during replay/sync
     // even if _start_at_block is not set/set too low
@@ -997,6 +1244,16 @@ void colony_plugin::plugin_pre_shutdown()
   hive::utilities::disconnect_signal( my->_post_apply_transaction_conn );
   hive::utilities::disconnect_signal( my->_post_apply_block_conn );
 
+  my->stop_scan();
+  my->stop_broadcast();
+  my->log_dropped_broadcasts();
+  if( my->_p2p_ptr != nullptr )
+  {
+    auto stats = get_broadcast_stats();
+    ilog( "Colony broadcast ${b} transactions, ${d} not broadcast due to full list (max ${m} of ${l} waiting), ${w} still waiting at shutdown",
+      ( "b", stats.broadcast )( "d", stats.dropped )( "m", stats.max_waiting )( "l", stats.limit )( "w", stats.waiting ) );
+  }
+
   for( auto& thread : my->_threads )
     thread.finalize();
 }
@@ -1004,6 +1261,19 @@ void colony_plugin::plugin_pre_shutdown()
 void colony_plugin::plugin_shutdown()
 {
   //Nothing to do. Everything is closed/finished during `pre_shutdown` stage,
+}
+
+colony_plugin::broadcast_stats colony_plugin::get_broadcast_stats() const
+{
+  std::lock_guard< std::mutex > guard( my->_broadcast_mutex );
+  broadcast_stats stats = my->_broadcast_stats;
+  stats.waiting = my->_to_broadcast.size() + my->_taken_for_broadcast;
+  return stats;
+}
+
+void colony_plugin::delay_broadcast( fc::microseconds delay )
+{
+  my->_broadcast_delay_us.store( delay.count() );
 }
 
 } } } // hive::plugins::colony

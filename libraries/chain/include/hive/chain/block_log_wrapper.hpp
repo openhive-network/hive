@@ -23,7 +23,7 @@ namespace hive { namespace chain {
     /// For part 1, opens all parts from part 1 onward. For non-first parts, opens just the single file.
     /// @param allow_artifacts_regeneration - when true and read_only is also true, allows
     ///   auto-regenerating missing/corrupt artifacts instead of throwing. Defaults to false
-    ///   (strict mode) — callers that need auto-repair (e.g. hived startup) must pass true explicitly.
+    ///   (strict mode) - callers that need auto-repair (e.g. hived startup) must pass true explicitly.
     static block_log_wrapper_t create_opened_wrapper( const fc::path& the_path,
       appbase::application& app, blockchain_worker_thread_pool& thread_pool,
       bool read_only, bool allow_artifacts_regeneration = false );
@@ -72,6 +72,7 @@ namespace hive { namespace chain {
                                  block_processor_t processor,
                                  blockchain_worker_thread_pool& thread_pool ) const override;
     virtual full_block_ptr_t fetch_block_by_id( const block_id_type& id ) const override;
+    virtual fc::optional<fc::time_point_sec> fetch_block_time_by_id( const block_id_type& id ) const override;
     virtual full_block_ptr_t get_block_by_number(
       uint32_t block_num, fc::microseconds wait_for_microseconds = fc::microseconds() ) const override;
     virtual full_block_range_t fetch_block_range( const uint32_t starting_block_num, 
@@ -80,6 +81,7 @@ namespace hive { namespace chain {
     virtual std::deque<block_id_type>::const_iterator find_first_item_not_in_blockchain(
       const std::deque<block_id_type>& item_hashes_received ) const override;
     virtual block_id_type find_block_id_for_num( uint32_t block_num ) const override;
+    virtual uint32_t get_tail_block_num() const override;
     virtual std::vector<block_id_type> get_blockchain_synopsis(
       const block_id_type& reference_point, 
       uint32_t number_of_blocks_after_reference_point ) const override;
@@ -191,6 +193,8 @@ namespace hive { namespace chain {
     }
 
     void dispose_garbage( bool closing_time );
+    /// Wipes every part file numbered below given one, whether opened by this run or not.
+    void prune_parts_below( uint32_t lowest_kept_part_number );
 
   private:
     appbase::application&             _app;

@@ -23,6 +23,7 @@ class account_object;
 class database;
 template< typename CustomOperationType >
 class generic_custom_operation_interpreter;
+class rc_custom_operation_interpreter;
 class remove_guard;
 class witness_schedule_object;
 struct full_transaction_type;
@@ -64,6 +65,15 @@ class resource_credits
 
     // sets parameters that can temporarily increase RC cost for new transactions during flood
     static void set_flood_limiters( uint16_t flood_level, uint16_t flood_surcharge_factor );
+    static uint16_t get_flood_level() { return flood_level; }
+    static uint16_t get_flood_surcharge() { return flood_surcharge; }
+    // the smallest pending size at which new transactions pay the flood surcharge (and privileged ones go to the
+    // front of pending): more than flood level full blocks of given size
+    static uint64_t flood_pending_size( uint32_t maximum_block_size );
+
+    // checks if transaction is privileged: a top witness transaction containing only one witness related operation,
+    // which the flood surcharge is not applied to and which goes to the front of pending during flood
+    bool is_privileged_transaction( const full_transaction_type& full_tx ) const;
 
     // scans transaction for used resources
     static void count_resources(
@@ -128,7 +138,7 @@ class resource_credits
     void set_pool_params( const witness_schedule_object& wso ) const;
 
     // resets information for new transaction - should be called at the start of each transaction (fills payer and op)
-    void reset_tx_info( const protocol::signed_transaction& tx );
+    void reset_tx_info( const full_transaction_type& full_tx );
     // returns information collected for current transaction
     const rc_transaction_info& get_tx_info() const { return tx_info; }
 
@@ -140,6 +150,8 @@ class resource_credits
   private:
     // consumes RC mana from payer account (or throws exception if not enough), supplements tx_info with RC mana, returns true for high priority op
     bool use_account_rcs( int64_t rc );
+    // is_privileged_transaction() of transaction paid by given account, with given single operation (if just one)
+    bool is_privileged_operation( const hive::protocol::account_name_type& payer, const optional< uint8_t >& op ) const;
 
     // registers evaluator for custom rc operations
     void initialize_evaluators();
@@ -168,6 +180,7 @@ class resource_credits
     database& db;
     friend class database;
     friend class database_impl;
+    friend class rc_custom_operation_interpreter; //needs to restore tx_info when embedded operations fail
 
     // information collected for current transaction
     rc_transaction_info tx_info;
@@ -184,7 +197,24 @@ class resource_credits
 };
 
   using namespace hive::protocol;
+  /**
+    * delegate_rc_operation is a member of two static variants: rc_custom_operation (embedded in custom_json_operation
+    * with id HIVE_RC_CUSTOM_OPERATION_ID) and operation (regular operation, since HF29). Evaluators of different
+    * variants have unrelated base classes, so each variant has its own evaluator; both share the same core logic.
+    */
+  // evaluator of delegate_rc_operation embedded in custom_json_operation (registered in custom operation interpreter)
   HIVE_DEFINE_PLUGIN_EVALUATOR( void, rc_custom_operation, delegate_rc );
+
+  // evaluator of delegate_rc_operation used as regular operation (registered in main evaluator registry)
+  class delegate_rc_operation_evaluator : public evaluator_impl< delegate_rc_operation_evaluator >
+  {
+    public:
+      typedef delegate_rc_operation operation_type;
+
+      delegate_rc_operation_evaluator( database& db ) : evaluator_impl< delegate_rc_operation_evaluator >( db ) {}
+
+      void do_apply( const delegate_rc_operation& o );
+  };
 
 } } // hive::chain
 

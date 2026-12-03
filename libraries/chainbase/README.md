@@ -70,15 +70,17 @@ struct by_pages;
 struct by_date;
 
 /**
- * This is a relatively standard boost multi_index_container definition that has three 
- * requirements to be used withn a chainbase database:
+ * This is a relatively standard boost multi_index_container definition that has
+ * one requirement to be used withn a chainbase database:
  *   - it must use chainbase::allocator<T> 
- *   - the first index must be on the primary key (id) and must be unique (hashed or ordered)
+ * The ordered by_id index is optional: lookups by id and walks in id order (snapshots,
+ * generic_index::objects_by_id()) go through the id table generic_index keeps. Keep it
+ * only when the code searches or iterates it directly.
  */
 typedef multi_index_container<
   book,
   indexed_by<
-     ordered_unique< tag<by_id>, member<book,book::id_type,&book::id> >, ///< required 
+     ordered_unique< tag<by_id>, member<book,book::id_type,&book::id> >, ///< optional, see above
      ordered_non_unique< tag<by_pages>, BOOST_MULTI_INDEX_MEMBER(book,int,pages) >,
      ordered_non_unique< tag<by_date>, BOOST_MULTI_INDEX_MEMBER(book,int,publish_date) >
   >,

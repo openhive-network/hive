@@ -19,11 +19,24 @@ namespace hive { namespace chain {
 //#define DBG_MOVE_INFO
 //#define DBG_MOVE_DETAILS_INFO
 
-rocksdb_comment_archive::rocksdb_comment_archive( database& db, const bfs::path& blockchain_storage_path, const bfs::path& storage_path, appbase::application& app )
+namespace {
+
+template< typename... Counters >
+void count_lookup( uint64_t time_ns, Counters&... counters )
+{
+  ( ( counters.time_ns += time_ns, ++counters.count ), ... );
+}
+
+}
+
+rocksdb_comment_archive::rocksdb_comment_archive( database& db, const bfs::path& blockchain_storage_path, const bfs::path& storage_path, appbase::application& app,
+  size_t block_cache_size, const rocksdb_trace_config& trace_config )
   : db( db )
 {
   HIVE_ADD_PLUGIN_INDEX( db, volatile_comment_index );
-  provider = std::make_shared<rocksdb_comment_storage_provider>( blockchain_storage_path, storage_path, app );
+  provider = std::make_shared<rocksdb_comment_storage_provider>( blockchain_storage_path, storage_path, app, block_cache_size );
+  if( trace_config.enabled() )
+    provider->enableTrace( trace_config );
   snapshot = std::make_shared<rocksdb_snapshot>( "Comments RocksDB", "comments_rocksdb_data", db, storage_path, provider );
 }
 
@@ -143,28 +156,30 @@ void rocksdb_comment_archive::on_irreversible_block( uint32_t block_num )
 comment rocksdb_comment_archive::get_comment( const account_id_type& author, const std::string& permlink, bool comment_is_required ) const
 {
   auto time_start = std::chrono::high_resolution_clock::now();
+  auto elapsed = [&]() -> uint64_t
+  {
+    return std::chrono::duration_cast< std::chrono::nanoseconds >( std::chrono::high_resolution_clock::now() - time_start ).count();
+  };
+  auto& _path_stats = current_path_stats();
 
   auto _hash = comment_object::compute_author_and_permlink_hash( author, permlink );
   const auto* _comment = db.find< comment_object, by_permlink >( _hash );
   if( _comment )
   {
-    stats.comment_accessed_from_index.time_ns += std::chrono::duration_cast< std::chrono::nanoseconds >( std::chrono::high_resolution_clock::now() - time_start ).count();
-    ++stats.comment_accessed_from_index.count;
+    count_lookup( elapsed(), stats.comment_accessed_from_index, _path_stats.from_index );
     return comment( _comment );
   }
   else
   {
     const auto _external_comment = get_comment_impl( _hash );
-    uint64_t time = std::chrono::duration_cast< std::chrono::nanoseconds >( std::chrono::high_resolution_clock::now() - time_start ).count();
+    const uint64_t time = elapsed();
     if( _external_comment )
     {
-      stats.comment_accessed_from_archive.time_ns += time;
-      ++stats.comment_accessed_from_archive.count;
+      count_lookup( time, stats.comment_accessed_from_archive, _path_stats.archive_read );
     }
     else
     {
-      stats.comment_not_found.time_ns += time;
-      ++stats.comment_not_found.count;
+      count_lookup( time, stats.comment_not_found, _path_stats.not_found );
       FC_ASSERT( !comment_is_required, "Comment with `id`/`permlink` ${author}/${permlink} not found", ( author ) ( permlink ) );
     }
     return comment( _external_comment );

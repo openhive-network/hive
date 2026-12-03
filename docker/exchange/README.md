@@ -21,7 +21,7 @@ procedure, and a fresh volume bootstraps itself.
   few tens of GB: the state file ~5 GB in use (sparse, 8 GB nominal), the
   unpacked snapshot ~7 GB until deleted, and account history that depends on how
   many accounts you track. A node with a block log needs about 1 TB, since the
-  block log is ~550 GB and growing. Network-attached storage (for example AWS
+  block log is ~600 GB and growing. Network-attached storage (for example AWS
   EBS) is too slow for a replay; use an instance with physically attached NVMe.
 - Outbound internet access for the P2P network and the block log download.
   Accepting inbound connections on TCP 2001 helps the network but is optional.
@@ -31,16 +31,27 @@ procedure, and a fresh volume bootstraps itself.
 1. Copy `.env.example` to `.env` and set `HIVED_VERSION` to the release you want.
    Always pin a version; `latest` is deliberately not published because a new
    release may require a replay.
-2. Edit `config.ini`: replace `your-exchange` with your account name. Add one
-   `account-history-rocksdb-track-account-range` line per account. This must be
-   right before the first start, because changing it later means replaying or
-   starting over from a fresh snapshot.
-3. Start the node and follow its log:
+2. Check `config.ini`: its `account-history-rocksdb-track-account-range` lines
+   are the accounts the published exchange snapshot carries history for. If your
+   account is among them, keep the list as it is. If it is not, the snapshot
+   cannot provide its history: add your account (one line per account) and
+   bootstrap from the block log instead (in `.env`, clear `SNAPSHOT_URL` and set
+   `BLOCK_LOG_URL`). Decide before the first start, because changing the list
+   later means a replay from a block log.
+3. Start the node, and follow its log from another terminal:
 
    ```
    docker compose up -d
-   docker compose logs -f hived
+   docker compose logs -f hived-bootstrap hived
    ```
+
+Two services share the data. `hived-bootstrap` brings the state up to date and
+exits; `hived` starts once it has exited successfully, and runs the node. So the
+first `docker compose up -d` returns only when the bootstrap is done: minutes for
+a snapshot, up to a day for a block log replay. If it is interrupted, run it again;
+it waits for the bootstrap still running, or resumes an interrupted download. Each
+later `docker compose up -d` runs the bootstrap again, which finds the state
+complete (or held by the running node) and exits within seconds.
 
 The first start bootstraps the node from whichever source `.env` names, and later
 starts leave the data alone, so the command never changes:
@@ -57,8 +68,17 @@ starts leave the data alone, so the command never changes:
   block log: it serves state, account history and the head block, but
   `get_block` fails for older blocks with "has been pruned", and it cannot
   replay. Use a snapshot made by the same hived version you run.
+
+  hived loads the snapshot only when there is no complete state: on a fresh
+  volume, or when an earlier load was interrupted (a container killed mid-load
+  loads it again on the next start). Once the state exists, restarts and
+  `docker compose up` leave it alone and nothing is downloaded again, so the
+  unpacked snapshot (`/home/hived/datadir/snapshot`) can be deleted after the
+  first start. hived records an unfinished load in
+  `snapshot_load_pending.json` next to its state file; the file disappears
+  once the node has caught up with its block log.
 - **Block log.** With `BLOCK_LOG_URL` set instead, the container downloads the
-  block log (~550 GB, resumable, safe to interrupt) into its data volume and
+  block log (~600 GB, resumable, safe to interrupt) into its data volume and
   replays it. A replay finishes in well under a day on fast NVMe and ends with
   `Done reindexing`; after that hived fetches the remaining blocks from the P2P
   network. The node then holds every block, has history for your accounts from
@@ -70,8 +90,10 @@ starts leave the data alone, so the command never changes:
 - **Neither.** With both empty the node syncs from genesis over P2P. That is
   slower than a replay because every block's signatures are verified, on the
   order of a day on a fast machine, but it needs no download: started today, it
-  is done tomorrow either way. Add `block-log-split = 0` to `config.ini` to do
-  that without storing a block log at all.
+  is done tomorrow either way. To do that without storing a block log at all,
+  change the `block-log-split = -1` line of `config.ini` to `block-log-split = 0`
+  (change it rather than add a second one: hived refuses to start when a key is
+  given twice).
 
 In every case hived runs with the `config.ini` from this directory. A snapshot
 contains state and account history, not configuration, so the example config
@@ -91,7 +113,7 @@ public internet.
 
 ```
 curl -s --data '{"jsonrpc":"2.0","method":"database_api.get_dynamic_global_properties","id":1}' http://127.0.0.1:8091/
-curl -s --data '{"jsonrpc":"2.0","method":"account_history_api.get_account_history","params":{"account":"your-exchange","start":-1,"limit":10},"id":1}' http://127.0.0.1:8091/
+curl -s --data '{"jsonrpc":"2.0","method":"account_history_api.get_account_history","params":{"account":"binance-hot2","start":-1,"limit":10},"id":1}' http://127.0.0.1:8091/
 ```
 
 Only trust results once the node is healthy: a node that is still syncing
@@ -145,8 +167,19 @@ time the container is recreated.
    (it has three minutes to flush its state) and recreated on the new image.
 3. If the release notes say the version needs a replay, set
    `HIVED_EXTRA_ARGS=--force-replay` in `.env` before step 2 and clear it after
-   the node is back. This discards the state and account history and rebuilds
-   both from the block log already on disk; nothing is downloaded again.
+   the node is back. Only `hived-bootstrap` gets `HIVED_EXTRA_ARGS`, so the replay
+   runs once, before the node starts. This discards the state and account history and rebuilds
+   both from the block log already on disk; nothing is downloaded again, and
+   no snapshot is loaded even when `SNAPSHOT_URL` is set.
+
+An upgrade never reloads the snapshot on its own: the state is complete, so it
+is kept. If the new version cannot open it, hived refuses to start without
+touching it and exits with code 78 (see Troubleshooting); replay with
+`--force-replay` as in step 3, or, on a snapshot-only node, start over from a
+fresh snapshot as described below.
+
+Arguments given directly to the image are passed to hived as written, with no
+second shell parse, so do not escape quotes in them (`["a","a"]`, not `[\"a\",\"a\"]`).
 
 The same `--force-replay` step is needed after changing the tracked accounts in
 `config.ini`. For a release that needs a replay, consider running the upgrade on a
@@ -160,16 +193,43 @@ at a snapshot made by the new version, and start again:
 ```
 docker compose down
 docker volume rm hived-exchange_hived-shm
-docker compose run --rm --entrypoint rm hived -rf /home/hived/datadir/snapshot
+docker compose run --rm --entrypoint rm hived-bootstrap -rf /home/hived/datadir/snapshot
 docker compose up -d
 ```
 
 ## Troubleshooting
 
-- `docker compose logs hived` shows hived's output; the same log is written to
-  `hived.log` inside the data volume.
+- `docker compose logs hived-bootstrap` and `docker compose logs hived` show
+  hived's output; the same log is written to `hived.log` inside the data volume.
 - A container that keeps restarting has a startup error in its log, most often a
   mistake in `config.ini`.
+- Exit code 78 means hived refused to start for a reason a restart cannot fix,
+  and changed nothing: the snapshot was refused by this hived version, the state
+  cannot be opened by it, the state and block log disagree, or the options
+  contradict each other. A refusal stops the bootstrap: `docker compose up`
+  reports that `hived-bootstrap` did not complete successfully, `hived` is not
+  started, and nothing restarts. `docker compose logs hived-bootstrap` names the
+  cause and the option that fixes it, usually `--force-replay` (a node with a
+  block log) or a fresh snapshot (a snapshot-only node). Fix it, then run
+  `docker compose up -d` again.
+- A refused snapshot stays refused: hived loads the unpacked snapshot already in
+  the data volume on every attempt and does not download it again. The same goes
+  for one left half unpacked by an interrupted start. Delete it, so that the next
+  start downloads `SNAPSHOT_URL` again (point it at a snapshot made by your hived
+  version first):
+
+  ```
+  docker compose run --rm --entrypoint rm hived-bootstrap -rf /home/hived/datadir/snapshot
+  docker compose up -d
+  ```
+
+- Known limitations. A restart of the host or of the Docker daemon restarts
+  `hived` directly, without the bootstrap; if hived refuses to start at that
+  point, `restart: unless-stopped` restarts it into the same refusal until you
+  act: stop it with `docker compose stop hived` and run `docker compose up -d`
+  once the cause is fixed. A bootstrap killed for lack of memory exits with code
+  137, not 78, and its log does not say why; give the machine more memory and run
+  `docker compose up -d` again, which loads the snapshot again from the start.
 - `unhealthy` with `still syncing` in `docker inspect` output is normal until the
   node has caught up. Raise `HIVED_HEALTHCHECK_MAX_BLOCK_AGE` if your monitoring
   is stricter than the network's block interval warrants.

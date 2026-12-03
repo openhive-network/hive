@@ -3,6 +3,54 @@
 
 #include "../db_fixture/witness_fixture.hpp"
 
+namespace {
+
+// every custom_json transaction in the block (only colony makes them in the colony tests) has to expire
+// given number of seconds after the time of its reference block, which was head block when colony built it;
+// returns number of checked transactions
+uint32_t check_colony_expiration( const hive::chain::block_read_i& block_reader, const full_block_type& block,
+  uint32_t expiration )
+{
+  std::map< uint16_t, fc::time_point_sec > ref_block_times;
+  uint32_t checked = 0;
+  for( const auto& tx : block.get_full_transactions() )
+  {
+    const signed_transaction& trx = tx->get_transaction();
+    if( trx.operations.front().which() != operation::tag< custom_json_operation >::value )
+      continue;
+    auto it = ref_block_times.find( trx.ref_block_num );
+    if( it == ref_block_times.end() )
+    {
+      // the tests run far below 65536 blocks, so reference block number is the block number
+      auto ref_block = block_reader.read_block_by_num( trx.ref_block_num );
+      BOOST_REQUIRE( ref_block );
+      it = ref_block_times.emplace( trx.ref_block_num, ref_block->get_block_header().timestamp ).first;
+    }
+    BOOST_CHECK_EQUAL( trx.expiration.sec_since_epoch(), ( it->second + expiration ).sec_since_epoch() );
+    ++checked;
+  }
+  return checked;
+}
+
+void check_colony_expiration_refused( witness_fixture& fixture, uint32_t expiration )
+{
+  // joins the signals handler thread that initialize() started, as the other tests do
+  BOOST_SCOPE_EXIT( &fixture ) { fixture.theApp.quit( true ); } BOOST_SCOPE_EXIT_END
+
+  BOOST_CHECK_EXCEPTION( fixture.initialize( 3, {}, { "initminer" }, {
+      hived_fixture::config_line_t( { "plugin", { HIVE_COLONY_PLUGIN_NAME } } ),
+      hived_fixture::config_line_t( { "colony-sign-with", { fixture.init_account_priv_key.key_to_wif() } } ),
+      hived_fixture::config_line_t( { "colony-transaction-expiration", { std::to_string( expiration ) } } ),
+    } ), fc::exception, []( const fc::exception& e )
+    {
+      // the message names the bounds
+      return e.to_detail_string().find( "colony-transaction-expiration has to be between " +
+        std::to_string( 2 * HIVE_BLOCK_INTERVAL ) + " and " + std::to_string( HIVE_MAX_TIME_UNTIL_EXPIRATION ) ) != std::string::npos;
+    } );
+}
+
+} // namespace
+
 BOOST_FIXTURE_TEST_SUITE( witness_tests, witness_fixture )
 
 BOOST_AUTO_TEST_CASE( witness_basic_test )
@@ -1016,31 +1064,36 @@ BOOST_AUTO_TEST_CASE( block_conflict_test )
           block_header = &get_block_reader().head_block()->get_block_header();
           BOOST_REQUIRE_EQUAL( block_num, block_header->block_num() );
           ilog( "Time to produce slow block" );
-          // we are first waiting 0.5s and then we generate marker transaction that takes 1s
-          // to process; it means that witness should notice the delay in block N and prepare
-          // to take over in case it reaches next timestamp with block N still missing;
-          // in the meantime we make the slow transaction (ends 1.5s before next timestamp)
-          // and create a block N (production repeats transaction that ends 0.5s before next
-          // timestamp, and starts applying that block which will end 0.5s after next
-          // timestamp); since witness will request to produce block N alternative 0.4s before
-          // next timestamp, we'll have the request of new block waiting for the slow block to
-          // finish processing; only after slow transaction is processed for the third time
-          // during block reapplication, the block number changes, which would be indication
-          // for witness to produce block N+1, but the witness already made its request to
-          // produce alternative for block N; fortunately none of the properties of the block
-          // are carried by block flow control, so by the time the alternative for block N starts
-          // being produced, the actual block N is already visible in state, so in reality block
-          // N+1 is going to be produced; if we didn't know that we are at the start of schedule
-          // there would be a chance for that to happen on schedule switch, in which case it would
-          // be likely that FC_ASSERT( scheduled_witness == witness_owner ); fired, resulting in
-          // the block production failure
-          fc::usleep( fc::milliseconds( 500 ) );
+          // we are first waiting 1.5s with block N missing; it means that witness should notice
+          // the delay in block N and prepare to take over in case it reaches next timestamp with
+          // block N still missing (it needs read lock for that, so we are not holding write lock
+          // in that time - when we did, whether witness noticed the delay depended on its 200ms
+          // production loop phase relative to the moment the lock was released, which made the
+          // test fail on CI on occasion); then we add marker transaction that takes 1s to
+          // process during block production and again during its reapplication, and create
+          // a block N (ends 0.5s after next timestamp); since witness will request to produce
+          // block N alternative 0.4s before next timestamp, we'll have the request of new block
+          // waiting for the slow block to finish processing; only after slow transaction is
+          // processed for the second time during block reapplication, the block number changes,
+          // which would be indication for witness to produce block N+1, but the witness already
+          // made its request to produce alternative for block N; fortunately none of the
+          // properties of the block are carried by block flow control, so by the time the
+          // alternative for block N starts being produced, the actual block N is already visible
+          // in state, so in reality block N+1 is going to be produced; if we didn't know that we
+          // are at the start of schedule there would be a chance for that to happen on schedule
+          // switch, in which case it would be likely that
+          // FC_ASSERT( scheduled_witness == witness_owner ); fired, resulting in the block
+          // production failure
+          fc::sleep_until( fc::time_point( next_block_time ) + fc::milliseconds( 1500 ) );
           ilog( "Adding slow transaction to pending" );
-          db_plugin->debug_update( [&]( database& db )
+          schedule_debug_update( [&]( database& db )
           {
-            ilog( "Slow transaction start - tx status is ${s}", ( "s", (int)db.get_tx_status() ) );
-            fc::usleep( fc::seconds( 1 ) );
-            ilog( "Slow transaction end" );
+            if( db.is_processing_block() )
+            {
+              ilog( "Slow transaction start - tx status is ${s}", ( "s", (int)db.get_tx_status() ) );
+              fc::usleep( fc::seconds( 1 ) );
+              ilog( "Slow transaction end" );
+            }
           } );
           // while it is not exactly the thing we want, since there will be two competing
           // block generations in the queue, it achieves desired result - alternative would
@@ -1060,12 +1113,13 @@ BOOST_AUTO_TEST_CASE( block_conflict_test )
         ilog( "Performing end checks" );
         // the slow block should "win" over witness block
         BOOST_REQUIRE_NE( block_header->witness, chosen_witness );
-        // wait for third block of third schedule
-        fc::usleep( fc::seconds( 1 ) );
-        block_header = &get_block_reader().head_block()->get_block_header();
+        // wait for third block of third schedule; only chosen_witness is represented, so if it
+        // loses its turn, the block does not appear (its next turn is in the next schedule)
+        wait_for_block_num( slow_block_num + 1 );
+        auto next_block = get_block_reader().get_block_by_number( slow_block_num + 1 );
+        BOOST_REQUIRE( next_block );
         // the block should be normal next block, even though it was requested as alternative for missed
-        BOOST_REQUIRE_EQUAL( block_header->block_num(), slow_block_num + 1 );
-        BOOST_REQUIRE_EQUAL( block_header->witness, chosen_witness );
+        BOOST_REQUIRE_EQUAL( next_block->get_block_header().witness, chosen_witness );
 
         ilog( "'API' thread finished" );
         test_passed = !theApp.is_interrupt_request();
@@ -1143,7 +1197,7 @@ BOOST_AUTO_TEST_CASE( block_lock_test )
           ilog( "Adding slow transaction to pending" );
           // generate marker transaction that takes 1.5s to process
           // it will be waiting as pending for next block to pick it up
-          db_plugin->debug_update( [&]( database& db )
+          schedule_debug_update( [&]( database& db )
           {
             ilog( "Slow transaction start - tx status is ${s}", ( "s", (int)db.get_tx_status() ) );
             fc::usleep( fc::milliseconds( 1500 ) );
@@ -1266,7 +1320,7 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
           ilog( "Adding marker transaction to pending" );
           // generate marker transaction that takes 10s to process during block reapplication;
           // it will be waiting as pending for next block to pick it up
-          db_plugin->debug_update( [&]( database& db )
+          schedule_debug_update( [&]( database& db )
           {
             if( db.get_tx_status() == database::TX_STATUS_P2P_BLOCK )
             {
@@ -1279,6 +1333,7 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
         fc::sleep_until( next_block_time );
         // second block of third schedule - the slow block
         uint32_t slow_block_num = block_num + 1;
+        fc::time_point slow_block_applied;
         {
           block_header = &get_block_reader().head_block()->get_block_header();
           BOOST_REQUIRE_EQUAL( block_num, block_header->block_num() );
@@ -1296,6 +1351,7 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
           // plugin sending "double producing" request)
           witness_plugin->set_witnesses( all_but_slow );
           schedule_block();
+          slow_block_applied = fc::time_point::now();
           // ABW: there is a very small but nonzero chance that the read below could happen
           // after block N+1 is produced; in such case reading head_block() would give us not
           // the slow block we've just scheduled, but next one; to prevent that, we
@@ -1308,12 +1364,25 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
         ilog( "Performing end checks" );
         // block_num and next_block_time is a number and ts of slow block
         BOOST_REQUIRE_NE( block_header->witness, chosen_witness );
-        fc::usleep( fc::seconds( HIVE_BLOCK_INTERVAL ) );
-        // we should now have a first block after slow one, which should be 4 intervals further
-        // (3 missing blocks)
-        block_header = &get_block_reader().head_block()->get_block_header();
-        BOOST_REQUIRE_EQUAL( block_header->block_num(), slow_block_num + 1 );
-        BOOST_REQUIRE_EQUAL( block_header->timestamp, next_block_time + 4 * HIVE_BLOCK_INTERVAL );
+        // wait for first block after slow one (on loaded machine more blocks might follow before
+        // we look, so we are reading block with specific number)
+        wait_for_block_num( slow_block_num + 1 );
+        auto next_block = get_block_reader().get_block_by_number( slow_block_num + 1 );
+        BOOST_REQUIRE( next_block );
+        fc::time_point_sec next_block_ts = next_block->get_block_header().timestamp;
+        ilog( "Block #${n}, ts: ${t}, witness: ${w}", ( "n", next_block->get_block_num() )
+          ( "t", next_block_ts )( "w", next_block->get_block_header().witness ) );
+        // it should be 4 intervals further (3 missing blocks) - no block should be produced
+        // for the slots that passed while the slow block was being processed...
+        BOOST_REQUIRE_GE( next_block_ts, next_block_time + 4 * HIVE_BLOCK_INTERVAL );
+        // ...and production should resume in the first slot it could still happen after slow
+        // block was applied (witness needs couple of its production loop iterations to notice);
+        // with nominal timing that is also 4 intervals further, but on loaded machine the slow
+        // block might end too late for that slot
+        fc::time_point_sec latest_expected_ts = next_block_time + 4 * HIVE_BLOCK_INTERVAL;
+        while( fc::time_point( latest_expected_ts ) < slow_block_applied + fc::seconds( 1 ) )
+          latest_expected_ts += HIVE_BLOCK_INTERVAL;
+        BOOST_REQUIRE_LE( next_block_ts, latest_expected_ts );
 
         ilog( "'API' thread finished" );
         test_passed = !theApp.is_interrupt_request();
@@ -1450,7 +1519,7 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
       try
       {
         ilog( "Wait for first block after genesis" );
-        fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+        wait_for_block_num( 1 );
         ilog( "All hardforks should have been applied" );
         BOOST_REQUIRE( db->has_hardfork( HIVE_NUM_HARDFORKS ) );
         db->_log_hardforks = true;
@@ -1548,6 +1617,7 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
         const uint32_t FULL_RATE_BLOCKS = ( COLONY_START + 20 + 10 ) / 21 * 21 - 3;
           // there needs to be 2 blocks of margin before next schedule
         uint32_t start = COLONY_START + 5; // 5 blocks of margin
+        uint32_t expiration_checked = 0;
         do
         {
           block_num = wait_for_block_change( block_num, [&]()
@@ -1559,10 +1629,14 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
             {
               BOOST_CHECK_LT( tx_count, 5200 );
               BOOST_CHECK_GT( tx_count, 4800 );
+              // colony-transaction-expiration is not set
+              if( expiration_checked == 0 )
+                expiration_checked = check_colony_expiration( block_reader, *block, HIVE_MAX_TIME_UNTIL_EXPIRATION );
             }
           } );
         }
         while( block_num < FULL_RATE_BLOCKS && !theApp.is_interrupt_request() );
+        BOOST_CHECK_GT( expiration_checked, 0u );
 
         ilog( "#${b} block size should soon change to 1MB - colony production rate should be reduced", ( "b", block_num ) );
 
@@ -1659,11 +1733,419 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
   FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( colony_pending_backpressure_test )
+{
+  // limited colony lowers its quota by every transaction that is reapplied from pending after a block,
+  // whatever its origin (here API, in real life usually p2p transactions of other colonies), so it does
+  // not keep filling pending that already holds enough
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      this_->theApp.generate_interrupt_request();
+      this_->theApp.wait4interrupt_request();
+      this_->theApp.quit( true );
+    } BOOST_SCOPE_EXIT_END
+
+    const uint32_t COLONY_START = 24; // after first schedule sets block size to default 128kB
+    const uint32_t COLONY_TX_PER_BLOCK = 8;
+    const uint32_t FOREIGN_TX_PER_BLOCK = 2; // two foreign transactions fill a 128kB block, third does not fit
+    const uint32_t FOREIGN_BACKLOG = 4; // foreign transactions left pending after each block (keep it within
+      // HIVE_BLOCK_GENERATION_POSTPONED_TX_LIMIT, so block generation still reaches colony transactions)
+    bool test_passed = false;
+
+    initialize( 3, {}, { "initminer" }, {
+      config_line_t( { "plugin", { HIVE_COLONY_PLUGIN_NAME } } ),
+      config_line_t( { "colony-sign-with", { init_account_priv_key.key_to_wif() } } ),
+      config_line_t( { "colony-start-at-block", { std::to_string( COLONY_START ) } } ),
+      config_line_t( { "colony-transactions-per-block", { std::to_string( COLONY_TX_PER_BLOCK ) } } ),
+      config_line_t( { "colony-no-broadcast", { "1" } } ),
+      config_line_t( { "colony-custom", { R"~({"min":0,"max":0,"weight":1,"exponent":1})~" } } ),
+    }, "1G" );
+
+    fc::thread api_thread;
+    auto _future = api_thread.async( [&]()
+    {
+      BOOST_SCOPE_EXIT( this_ ) { this_->theApp.generate_interrupt_request(); } BOOST_SCOPE_EXIT_END
+      try
+      {
+        wait_for_block_num( 1 );
+        BOOST_REQUIRE( db->has_hardfork( HIVE_NUM_HARDFORKS ) );
+
+        for( int i = 0; i < 20 && !theApp.is_interrupt_request(); ++i )
+        {
+          auto account_name = "account" + std::to_string( i );
+          schedule_account_create( account_name );
+          schedule_vest( account_name, ASSET( "1000.000 TESTS" ) );
+        }
+
+        uint32_t foreign_tx_num = 0;
+        auto push_foreign_transaction = [&]()
+        {
+          signed_transaction tx;
+          db->with_read_lock( [&]()
+          {
+            tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+            tx.set_reference_block( db->head_block_id() );
+          } );
+          const std::string memo = std::to_string( ++foreign_tx_num ) + std::string( 2000, 'x' );
+          for( int i = 0; i < 25; ++i ) // ~51kB
+          {
+            transfer_operation transfer;
+            transfer.from = HIVE_INIT_MINER_NAME;
+            transfer.to = "account0";
+            transfer.amount = ASSET( "0.001 TESTS" );
+            transfer.memo = memo;
+            tx.operations.emplace_back( transfer );
+          }
+          schedule_transaction( tx );
+        };
+
+        uint32_t block_num = wait_for_block_num( COLONY_START - 2, 3 * COLONY_START + 30 );
+        db->with_read_lock( [&]()
+        {
+          BOOST_REQUIRE_EQUAL( db->get_dynamic_global_properties().get_maximum_block_size(), HIVE_MIN_BLOCK_SIZE_LIMIT * 2 );
+        } );
+        for( uint32_t i = 0; i < FOREIGN_TX_PER_BLOCK + FOREIGN_BACKLOG; ++i )
+          push_foreign_transaction();
+
+        const auto& block_reader = get_chain_plugin().block_reader();
+        const uint32_t start = COLONY_START + 3; // margin for colony to get going
+        const uint32_t stop = start + 10;
+        uint32_t checked_blocks = 0;
+        do
+        {
+          block_num = wait_for_block_change( block_num, [&]()
+          {
+            auto block = block_reader.head_block();
+            uint32_t colony_tx_count = 0;
+            uint32_t foreign_tx_count = 0;
+            for( const auto& tx : block->get_full_transactions() )
+            {
+              const operation& op = tx->get_transaction().operations.front();
+              if( op.which() == operation::tag< custom_json_operation >::value )
+                ++colony_tx_count;
+              else if( op.which() == operation::tag< transfer_operation >::value )
+                ++foreign_tx_count;
+            }
+            ilog( "Block #${b} has ${c} colony and ${f} foreign transactions",
+              ( "b", block->get_block_num() )( "c", colony_tx_count )( "f", foreign_tx_count ) );
+            if( block->get_block_num() >= start )
+            {
+              // foreign transactions do not fit in the block - they are reapplied from pending after it
+              BOOST_CHECK_EQUAL( foreign_tx_count, FOREIGN_TX_PER_BLOCK );
+              BOOST_CHECK_GE( colony_tx_count, COLONY_TX_PER_BLOCK - FOREIGN_BACKLOG - 1 );
+              BOOST_CHECK_LE( colony_tx_count, COLONY_TX_PER_BLOCK - FOREIGN_BACKLOG + 1 );
+              ++checked_blocks;
+            }
+          } );
+          for( uint32_t i = 0; i < FOREIGN_TX_PER_BLOCK; ++i )
+            push_foreign_transaction();
+        }
+        while( block_num < stop && !theApp.is_interrupt_request() );
+
+        BOOST_REQUIRE_GE( checked_blocks, stop - start );
+        test_passed = !theApp.is_interrupt_request();
+      }
+      CATCH( "API" )
+    } );
+
+    _future.wait();
+    theApp.wait4interrupt_request();
+    theApp.quit( true );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+    BOOST_REQUIRE( test_passed );
+    ilog( "Test done" );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( colony_expiration_test )
+{
+  // colony transactions that never make a block (in real life the witness rejected them, f.e. as conflicting
+  // with transactions of other colony, while they stay valid on the colony node and are never rebroadcast)
+  // leave pending at colony-transaction-expiration and stop lowering the quota, so colony produces again;
+  // here the witness never reaches them because a wall of foreign transactions that was pushed before
+  // colony started always stops block generation at HIVE_BLOCK_GENERATION_POSTPONED_TX_LIMIT before them
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      this_->theApp.generate_interrupt_request();
+      this_->theApp.wait4interrupt_request();
+      this_->theApp.quit( true );
+    } BOOST_SCOPE_EXIT_END
+
+    const uint32_t COLONY_START = 24; // after first schedule sets block size to default 128kB
+    const uint32_t ACCOUNTS = 40; // HIVE_CUSTOM_OP_BLOCK_LIMIT custom jsons each can be pending
+    // well above the wall, which lowers the quota too (by number of its transactions left pending)
+    const uint32_t COLONY_TX_PER_BLOCK = 100;
+    const uint32_t EXPIRATION = 3 * HIVE_BLOCK_INTERVAL;
+    const uint32_t FOREIGN_TX_PER_BLOCK = 2; // two foreign transactions fill most of 128kB block, third does not fit
+    const uint32_t WALLED_BLOCKS = 16; // from block that follows the wall to the end of the test
+    const uint32_t FOREIGN_WALL = FOREIGN_TX_PER_BLOCK * WALLED_BLOCKS + HIVE_BLOCK_GENERATION_POSTPONED_TX_LIMIT + 3;
+    bool test_passed = false;
+
+    initialize( 3, {}, { "initminer" }, {
+      config_line_t( { "plugin", { HIVE_COLONY_PLUGIN_NAME } } ),
+      config_line_t( { "colony-sign-with", { init_account_priv_key.key_to_wif() } } ),
+      config_line_t( { "colony-start-at-block", { std::to_string( COLONY_START ) } } ),
+      config_line_t( { "colony-transactions-per-block", { std::to_string( COLONY_TX_PER_BLOCK ) } } ),
+      config_line_t( { "colony-no-broadcast", { "1" } } ),
+      config_line_t( { "colony-transaction-expiration", { std::to_string( EXPIRATION ) } } ),
+      config_line_t( { "colony-custom", { R"~({"min":0,"max":0,"weight":1,"exponent":1})~" } } ),
+    }, "1G" );
+
+    fc::thread api_thread;
+    auto _future = api_thread.async( [&]()
+    {
+      BOOST_SCOPE_EXIT( this_ ) { this_->theApp.generate_interrupt_request(); } BOOST_SCOPE_EXIT_END
+      try
+      {
+        wait_for_block_num( 1 );
+        BOOST_REQUIRE( db->has_hardfork( HIVE_NUM_HARDFORKS ) );
+
+        for( uint32_t i = 0; i < ACCOUNTS && !theApp.is_interrupt_request(); ++i )
+        {
+          auto account_name = "account" + std::to_string( i );
+          schedule_account_create( account_name );
+          schedule_vest( account_name, ASSET( "1000.000 TESTS" ) );
+        }
+
+        uint32_t foreign_tx_num = 0;
+        auto push_foreign_transaction = [&]()
+        {
+          signed_transaction tx;
+          db->with_read_lock( [&]()
+          {
+            tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION / 2 );
+            tx.set_reference_block( db->head_block_id() );
+          } );
+          const std::string memo = std::to_string( ++foreign_tx_num ) + std::string( 2000, 'x' );
+          for( int i = 0; i < 25; ++i ) // ~51kB
+          {
+            transfer_operation transfer;
+            transfer.from = HIVE_INIT_MINER_NAME;
+            transfer.to = "account0";
+            transfer.amount = ASSET( "0.001 TESTS" );
+            transfer.memo = memo;
+            tx.operations.emplace_back( transfer );
+          }
+          schedule_transaction( tx );
+        };
+        std::set< transaction_id_type > colony_pending_ids; // every colony transaction seen in pending
+        // called under read lock
+        auto check_colony_pending = [&]()
+        {
+          const fc::time_point_sec head_block_time = db->head_block_time();
+          for( const auto& tx : db->_pending_tx )
+          {
+            const signed_transaction& trx = tx->get_transaction();
+            if( trx.operations.front().which() != operation::tag< custom_json_operation >::value )
+              continue;
+            BOOST_CHECK_GT( trx.expiration.sec_since_epoch(), head_block_time.sec_since_epoch() );
+            BOOST_CHECK_LE( trx.expiration.sec_since_epoch(), head_block_time.sec_since_epoch() + EXPIRATION );
+            colony_pending_ids.insert( tx->get_transaction_id() );
+          }
+        };
+
+        uint32_t block_num = wait_for_block_num( COLONY_START - 2, 3 * COLONY_START + 30 );
+        db->with_read_lock( [&]()
+        {
+          BOOST_REQUIRE_EQUAL( db->get_dynamic_global_properties().get_maximum_block_size(), HIVE_MIN_BLOCK_SIZE_LIMIT * 2 );
+        } );
+        for( uint32_t i = 0; i < FOREIGN_WALL; ++i )
+          push_foreign_transaction();
+
+        const auto& block_reader = get_chain_plugin().block_reader();
+        const uint32_t stop = block_num + WALLED_BLOCKS;
+        uint32_t walled_blocks = 0;
+        do
+        {
+          block_num = wait_for_block_change( block_num, [&]()
+          {
+            auto block = block_reader.head_block();
+            uint32_t colony_tx_count = 0;
+            uint32_t foreign_tx_count = 0;
+            for( const auto& tx : block->get_full_transactions() )
+            {
+              const operation& op = tx->get_transaction().operations.front();
+              if( op.which() == operation::tag< custom_json_operation >::value )
+                ++colony_tx_count;
+              else if( op.which() == operation::tag< transfer_operation >::value )
+                ++foreign_tx_count;
+            }
+            ilog( "Block #${b} has ${c} colony and ${f} foreign transactions",
+              ( "b", block->get_block_num() )( "c", colony_tx_count )( "f", foreign_tx_count ) );
+            if( block->get_block_num() >= COLONY_START )
+            {
+              // the wall has to hold for the whole test, otherwise it does not test stuck transactions
+              BOOST_CHECK_EQUAL( colony_tx_count, 0u );
+              ++walled_blocks;
+            }
+            check_colony_pending();
+          } );
+        }
+        while( block_num < stop && !theApp.is_interrupt_request() );
+
+        BOOST_REQUIRE_GE( walled_blocks, WALLED_BLOCKS - 3 );
+        // colony fills the quota, then produces about as much as the wall shrinks (two transactions per block)
+        // until its transactions expire, and fills the quota again; if they stayed pending for the default
+        // hour, colony would make one quota and two transactions per block afterwards
+        ilog( "${s} colony transactions passed through pending", ( "s", colony_pending_ids.size() ) );
+        BOOST_CHECK_GE( colony_pending_ids.size(), 2 * COLONY_TX_PER_BLOCK );
+        test_passed = !theApp.is_interrupt_request();
+      }
+      CATCH( "API" )
+    } );
+
+    _future.wait();
+    theApp.wait4interrupt_request();
+    theApp.quit( true );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+    BOOST_REQUIRE( test_passed );
+    ilog( "Test done" );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( colony_expiration_zero_refused_test )
+{
+  try
+  {
+    check_colony_expiration_refused( *this, 0 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( colony_expiration_below_two_blocks_refused_test )
+{
+  // transactions built at head block T reach witness at T+3 or later, so they would expire on arrival
+  try
+  {
+    check_colony_expiration_refused( *this, 2 * HIVE_BLOCK_INTERVAL - 1 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( colony_expiration_too_long_refused_test )
+{
+  try
+  {
+    check_colony_expiration_refused( *this, HIVE_MAX_TIME_UNTIL_EXPIRATION + 1 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( colony_broadcast_test )
+{
+  // colony with broadcast on hands its transactions to p2p on its own thread; when p2p is slower than
+  // production, the broadcast list stays within its limit and the writer goes on, so the local witness
+  // still includes the whole quota; shutdown with transactions still waiting for broadcast has to be clean
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      this_->theApp.generate_interrupt_request();
+      this_->theApp.wait4interrupt_request();
+      this_->theApp.quit( true );
+    } BOOST_SCOPE_EXIT_END
+
+    const uint32_t COLONY_START = 24; // colony takes only accounts older than LIB as workers
+    const uint32_t ACCOUNTS = 40; // HIVE_CUSTOM_OP_BLOCK_LIMIT custom jsons each can be pending
+    const uint32_t COLONY_TX_PER_BLOCK = 100;
+    const uint32_t BROADCAST_LIMIT = 20;
+    const fc::microseconds BROADCAST_DELAY = fc::milliseconds( 200 ); // 15 transactions per block reach p2p
+    bool test_passed = false;
+
+    initialize( 3, {}, { "initminer" }, {
+      config_line_t( { "plugin", { HIVE_COLONY_PLUGIN_NAME } } ),
+      config_line_t( { "colony-sign-with", { init_account_priv_key.key_to_wif() } } ),
+      config_line_t( { "colony-start-at-block", { std::to_string( COLONY_START ) } } ),
+      config_line_t( { "colony-transactions-per-block", { std::to_string( COLONY_TX_PER_BLOCK ) } } ),
+      config_line_t( { "colony-broadcast-queue-limit", { std::to_string( BROADCAST_LIMIT ) } } ),
+      config_line_t( { "colony-custom", { R"~({"min":0,"max":0,"weight":1,"exponent":1})~" } } ),
+    }, "1G" );
+
+    BOOST_REQUIRE( get_chain_plugin().is_p2p_enabled() );
+    auto& colony = theApp.get_plugin< hive::plugins::colony::colony_plugin >();
+    colony.delay_broadcast( BROADCAST_DELAY );
+
+    fc::thread api_thread;
+    auto _future = api_thread.async( [&]()
+    {
+      BOOST_SCOPE_EXIT( this_ ) { this_->theApp.generate_interrupt_request(); } BOOST_SCOPE_EXIT_END
+      try
+      {
+        wait_for_block_num( 1 );
+        BOOST_REQUIRE( db->has_hardfork( HIVE_NUM_HARDFORKS ) );
+
+        for( uint32_t i = 0; i < ACCOUNTS && !theApp.is_interrupt_request(); ++i )
+        {
+          auto account_name = "account" + std::to_string( i );
+          schedule_account_create( account_name );
+          schedule_vest( account_name, ASSET( "1000.000 TESTS" ) );
+        }
+
+        uint32_t block_num = wait_for_block_num( COLONY_START, 3 * COLONY_START + 30 );
+        const auto& block_reader = get_chain_plugin().block_reader();
+        const uint32_t start = COLONY_START + 3; // margin for colony to get going
+        const uint32_t stop = start + 5;
+        uint32_t checked_blocks = 0;
+        do
+        {
+          block_num = wait_for_block_change( block_num, [&]()
+          {
+            auto block = block_reader.head_block();
+            uint32_t colony_tx_count = 0;
+            for( const auto& tx : block->get_full_transactions() )
+            {
+              if( tx->get_transaction().operations.front().which() == operation::tag< custom_json_operation >::value )
+                ++colony_tx_count;
+            }
+            auto stats = colony.get_broadcast_stats();
+            ilog( "Block #${b} has ${c} colony transactions; broadcast ${s}, dropped ${d}, waiting ${w}",
+              ( "b", block->get_block_num() )( "c", colony_tx_count )( "s", stats.broadcast )( "d", stats.dropped )
+              ( "w", stats.waiting ) );
+            BOOST_CHECK_LE( stats.waiting, BROADCAST_LIMIT );
+            if( block->get_block_num() >= start )
+            {
+              // way more than p2p takes - the writer is not paced by broadcast
+              BOOST_CHECK_GE( colony_tx_count, COLONY_TX_PER_BLOCK / 2 );
+              ++checked_blocks;
+            }
+          } );
+        }
+        while( block_num < stop && !theApp.is_interrupt_request() );
+
+        BOOST_REQUIRE_GE( checked_blocks, stop - start );
+        auto stats = colony.get_broadcast_stats();
+        BOOST_CHECK_EQUAL( stats.limit, BROADCAST_LIMIT );
+        BOOST_CHECK_EQUAL( stats.max_waiting, BROADCAST_LIMIT );
+        BOOST_CHECK_GT( stats.broadcast, 0u );
+        BOOST_CHECK_GT( stats.dropped, 0u );
+        BOOST_CHECK_GT( stats.waiting, 0u ); // shutdown follows with transactions waiting
+        test_passed = !theApp.is_interrupt_request();
+      }
+      CATCH( "API" )
+    } );
+
+    _future.wait();
+    theApp.wait4interrupt_request();
+    theApp.quit( true );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+    BOOST_REQUIRE( test_passed );
+    ilog( "Test done" );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE( colony_no_workers_test )
 {
   // this test checks reaction of colony with delayed start on lack of suitable worker accounts
   bool test_passed = false;
-  BOOST_SCOPE_EXIT( &test_passed ) { BOOST_REQUIRE( test_passed ); } BOOST_SCOPE_EXIT_END
+  // not BOOST_REQUIRE - it throws, and throwing from scope exit terminates whole test program
+  BOOST_SCOPE_EXIT( &test_passed ) { BOOST_CHECK( test_passed ); } BOOST_SCOPE_EXIT_END
 
   try
   {
@@ -1691,24 +2173,23 @@ BOOST_AUTO_TEST_CASE( colony_no_workers_test )
       try
       {
         ilog( "Wait for first block after genesis" );
-        fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+        wait_for_block_num( 1 );
         ilog( "All hardforks should have been applied" );
         BOOST_REQUIRE( db->has_hardfork( HIVE_NUM_HARDFORKS ) );
         db->_log_hardforks = true;
 
         ilog( "Waiting for 'colony' to activate" );
-        fc::sleep_until( get_genesis_time() + COLONY_START * HIVE_BLOCK_INTERVAL - 1 );
-        uint32_t block_num = db->head_block_num();
-        BOOST_REQUIRE_EQUAL( block_num, COLONY_START - 1 );
-        // we are now 1 second before timestamp of block that will activate 'colony' in its
-        // post_apply_block notification
+        wait_for_block_num( COLONY_START - 1 );
+        // next block will activate 'colony' in its post_apply_block notification;
         // 'colony' should stop the application which means no new blocks should be created;
-        // also this thread should be terminated with cancel exeption before it finishes
-
-        fc::usleep( fc::seconds( 2 ) );
-        BOOST_REQUIRE_EQUAL( db, nullptr );
+        // also this thread should be terminated with cancel exeption during shutdown, long
+        // before the following sleep ends (it is long so slow block production on loaded
+        // machine does not matter)
+        const uint32_t COLONY_STOP_TIMEOUT_BLOCKS = 10;
+        fc::sleep_until( get_genesis_time() + ( COLONY_START + COLONY_STOP_TIMEOUT_BLOCKS ) * HIVE_BLOCK_INTERVAL );
 
         ilog( "'API' thread finished incorrectly" );
+        BOOST_ERROR( "'colony' did not stop the application" );
       }
       catch( const fc::canceled_exception& )
       {
@@ -1716,6 +2197,9 @@ BOOST_AUTO_TEST_CASE( colony_no_workers_test )
         test_passed = true;
       }
       CATCH( "API" )
+      // don't leave main thread waiting for 'colony' to stop the application when we already failed
+      if( !test_passed )
+        theApp.generate_interrupt_request();
     } );
 
     theApp.wait4interrupt_request();
@@ -1845,6 +2329,7 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
   {
     configuration_data.min_root_comment_interval = fc::seconds( 3 );
     const uint32_t COLONY_START = 63; // at the start of fourth schedule (increased for CI stability)
+    const uint32_t COLONY_EXPIRATION = 60;
     bool test_passed = false;
 
     BOOST_SCOPE_EXIT( this_ )
@@ -1860,6 +2345,7 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
       config_line_t( { "colony-start-at-block", { std::to_string( COLONY_START ) } } ),
       config_line_t( { "colony-transactions-per-block", { "0" } } ), // unlimited
       config_line_t( { "colony-no-broadcast", { "1" } } ),
+      config_line_t( { "colony-transaction-expiration", { std::to_string( COLONY_EXPIRATION ) } } ),
       config_line_t( { "colony-article", { R"~({"min":100,"max":5000,"weight":16,"exponent":4})~" } } ),
       config_line_t( { "colony-reply", { R"~({"min":30,"max":1000,"weight":110,"exponent":5})~" } } ),
       config_line_t( { "colony-vote", { R"~({"weight":2070})~" } } ),
@@ -2003,6 +2489,14 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
 
         const uint32_t FULL2_RATE_BLOCKS = ( MINIMAL_RATE_BLOCKS + 3 + 20 + 10 ) / 21 * 21;
         block_num = wait_for_block_change_nolock( FULL2_RATE_BLOCKS );
+
+        uint32_t expiration_checked = 0;
+        db->with_read_lock( [&]()
+        {
+          const auto& block_reader = get_chain_plugin().block_reader();
+          expiration_checked = check_colony_expiration( block_reader, *block_reader.head_block(), COLONY_EXPIRATION );
+        } );
+        BOOST_CHECK_GT( expiration_checked, 0u );
 
         ilog( "'API' thread finished" );
         test_passed = !theApp.is_interrupt_request();

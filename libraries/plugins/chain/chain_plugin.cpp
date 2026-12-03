@@ -2,6 +2,7 @@
 
 #include <appbase/application.hpp>
 
+#include <hive/chain/applied_block_releaser.hpp>
 #include <hive/chain/blockchain_worker_thread_pool.hpp>
 #include <hive/chain/block_storage_interface.hpp>
 #include <hive/chain/notifications.hpp>
@@ -17,6 +18,7 @@
 #include <hive/chain/external_storage/state_snapshot_provider.hpp>
 
 #include <hive/plugins/chain/abstract_block_producer.hpp>
+#include <hive/plugins/chain/snapshot_load_marker.hpp>
 
 #include <hive/plugins/statsd/utility.hpp>
 
@@ -46,11 +48,17 @@
 #include <mutex>
 #include <condition_variable>
 #include <queue>
+#include <map>
+#include <optional>
+#include <string>
 #include <algorithm>
+#include <cctype>
+#include <limits>
 
 namespace hive { namespace plugins { namespace chain {
 
-#define BENCHMARK_FILE_NAME "replay_benchmark.json"
+#define BENCHMARK_FILE_NAME "replay_benchmark.jsonl"
+#define ADVANCED_BENCHMARK_FILE_NAME "advanced_benchmark.json"
 
 using namespace hive;
 
@@ -60,6 +68,7 @@ using hive::chain::block_id_type;
 using index_memory_details_cntr_t = hive::utilities::benchmark_dumper::index_memory_details_cntr_t;
 using comment_archive_details_t = hive::utilities::benchmark_dumper::comment_archive_details_t;
 using get_stat_details_t = hive::utilities::benchmark_dumper::get_stat_details_t;
+using summary_type = hive::utilities::benchmark_dumper::summary_type;
 
 #define NUM_THREADS 1
 
@@ -72,9 +81,33 @@ typedef fc::static_variant<
 struct write_context
 {
   write_request_ptr             req_ptr;
+  // set for a fast-confirm of the shape the node takes: the sender it counts against, in its own lane or, past the
+  // sender's room there, in the ordinary queue
+  std::optional< std::string >  fast_confirm_sender;
+  bool                          fast_confirm_in_lane = false;
 };
 
 namespace detail {
+
+/// Parses a "<first>-<last>" block range, first below last.
+std::pair< uint32_t, uint32_t > parse_block_range( const std::string& range )
+{
+  auto parse_block = [&range]( const std::string& number ) -> uint32_t
+  {
+    FC_ASSERT( !number.empty() && number.size() <= 10 && std::all_of( number.begin(), number.end(), []( char c ) { return std::isdigit( static_cast< unsigned char >( c ) ); } ),
+      "Block range `${r}` is not <first>-<last>", ("r", range) );
+    const uint64_t block = std::stoull( number );
+    FC_ASSERT( block <= std::numeric_limits< uint32_t >::max(), "Block number ${b} in block range `${r}` is too large", ("b", number)("r", range) );
+    return static_cast< uint32_t >( block );
+  };
+
+  const auto separator = range.find( '-' );
+  FC_ASSERT( separator != std::string::npos, "Block range `${r}` is not <first>-<last>", ("r", range) );
+  const uint32_t first = parse_block( range.substr( 0, separator ) );
+  const uint32_t last = parse_block( range.substr( separator + 1 ) );
+  FC_ASSERT( first < last, "Block range `${r}` must end after it starts", ("r", range) );
+  return { first, last };
+}
 
 class chain_plugin_impl
 {
@@ -112,20 +145,25 @@ class chain_plugin_impl
     bool start_replay_processing( std::shared_ptr< block_write_i > reindex_block_writer,
                                   hive::chain::blockchain_worker_thread_pool& thread_pool );
 
+    void decide_snapshot_load();
     void initial_settings();
     void open();
     bool replay_blockchain( const block_read_i& block_reader, hive::chain::blockchain_worker_thread_pool& thread_pool );
     void process_snapshot_dump_request();
     void process_snapshot_load_request();
-    bool check_data_consistency( const block_read_i& block_reader );
+    void log_newer_snapshot() const;
+    void finish_snapshot_load();
+    void check_data_consistency( const block_read_i& block_reader );
+    [[noreturn]] void refuse_startup( const std::string& reason );
 
     void prepare_work( bool started );
     void work();
 
     void write_default_database_config( bfs::path& p );
     void setup_benchmark_dumper();
+    void dump_benchmark_summary( summary_type summary );
 
-    void push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip );
+    bool push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip, bool hold_unrelayed );
     bool push_block( const block_flow_control& block_ctrl, uint32_t skip );
 
     bool test_checkpoint( const std::shared_ptr<full_block_type>& block );
@@ -140,6 +178,8 @@ class chain_plugin_impl
     uint32_t                         chainbase_flags = 0;
     bfs::path                        shared_memory_dir;
     bfs::path                        comments_storage_path;
+    uint64_t                         comments_block_cache_size = 0;
+    rocksdb_trace_config             comments_trace;
     bool                             replay = false;
     bool                             resync   = false;
     bool                             readonly = false;
@@ -162,12 +202,25 @@ class chain_plugin_impl
     bool                             enable_block_log_compression = true;
     bool                             enable_block_log_auto_fixing = true;
     bool                             load_snapshot = false;
+    std::string                      load_snapshot_name; // --load-snapshot
+    std::string                      load_snapshot_if_no_state_name; // --load-snapshot-if-no-state
+    std::string                      snapshot_to_load; // set by decide_snapshot_load() when load_snapshot is true
+    std::optional< snapshot_load_marker::pending_load > pending_snapshot_load; // as found at startup
+    bool                             resume_replay_after_snapshot_load = false;
+    bool                             startup_refused = false;
     bool                             dump_snapshot = false;
     int                              block_log_compression_level = 15;
     flat_map<uint32_t,block_id_type> checkpoints;
     bool                             last_pushed_block_was_before_checkpoint = false;
     bool                             stop_at_block_interrupt_request = false;
     uint64_t                         max_mempool_size = 0;
+    uint16_t                         flood_relay_percent = 75;
+    // db._pending_tx_size as of the end of the last write queue item, for readers that hold no lock; it is not
+    // updated in the middle of an item, so the pool emptied while a block is applied is never seen
+    std::atomic<uint64_t>            published_pending_tx_size{0};
+    // db.get_relay_limit() and the maximum block size as of the end of the last write queue item
+    std::atomic<uint64_t>            published_relay_limit{0};
+    std::atomic<uint32_t>            published_maximum_block_size{0};
 
     enum class comment_archive_type
     {
@@ -197,14 +250,27 @@ class chain_plugin_impl
 
     std::shared_ptr< std::thread >   write_processor_thread;
 
-    // `priority_write_queue`, `write_queue` and `running` are guarded by the queue_mutex
+    // the queues, `queued_fast_confirms`, `overflowed_fast_confirms` and `running` are guarded by the queue_mutex
     std::mutex                       queue_mutex;
     std::condition_variable          queue_condition_variable;
 
     typedef std::shared_ptr<write_context> t_write_context_ptr;
     typedef std::queue<t_write_context_ptr> t_write_queue;
+    // the writer serves blocks first, then fast-confirms, then the other transactions, each queue in order
     t_write_queue                    priority_write_queue;
+    t_write_queue                    fast_confirm_write_queue;
     t_write_queue                    write_queue;
+    // how many fast-confirms each sender has in fast_confirm_write_queue
+    std::map< std::string, uint32_t > queued_fast_confirms;
+    // how many fast-confirms each sender has in write_queue, past its room in the lane.  While it has any, its later ones
+    // follow them there rather than taking the lane again as it drains: a sender's approvals are applied in the order they
+    // came, as one applied ahead of older ones makes their blocks irreversible, and those are then ignored
+    std::map< std::string, uint32_t > overflowed_fast_confirms;
+    // A sender's fast-confirms past this many take write_queue, so that the lane holds a bounded number per sender and
+    // one sender's do not delay another's.  A peer relays one approval per witness and block, and the lane is served
+    // before any other transaction, so its approvals drain as fast as they come; this admits two blocks' worth from
+    // every witness at once
+    static constexpr uint32_t max_queued_fast_confirms_per_sender = 2 * HIVE_MAX_WITNESSES;
 
     void add_to_any_queue( t_write_queue& any_queue, const t_write_context_ptr& ctx )
     {
@@ -219,9 +285,66 @@ class chain_plugin_impl
       add_to_any_queue( priority_write_queue, ctx );
     }
 
-    void add_to_write_queue( const t_write_context_ptr& ctx )
+    /// queues @p ctx, a request for @p tx_ctrl, in fast_confirm_write_queue if it is a fast-confirm of the shape the
+    /// node takes, its sender has room there and none of its sender's fast-confirms waits in write_queue, in write_queue
+    /// otherwise
+    void add_to_transaction_write_queue( const t_write_context_ptr& ctx, const transaction_flow_control& tx_ctrl )
     {
-      add_to_any_queue( write_queue, ctx );
+      const std::shared_ptr< full_transaction_type >& full_transaction = tx_ctrl.get_full_transaction();
+      const bool fast_confirm = db.is_fast_confirm_transaction( full_transaction ) &&
+                                hive::chain::has_acceptable_fast_confirm_shape( *full_transaction );
+      std::lock_guard<std::mutex> lock( queue_mutex );
+      if( fast_confirm )
+      {
+        const std::string& sender = tx_ctrl.get_sender();
+        ctx->fast_confirm_sender = sender;
+        const auto queued = queued_fast_confirms.find( sender );
+        ctx->fast_confirm_in_lane = overflowed_fast_confirms.find( sender ) == overflowed_fast_confirms.end() &&
+                                    ( queued == queued_fast_confirms.end() || queued->second < max_queued_fast_confirms_per_sender );
+        if( ctx->fast_confirm_in_lane )
+        {
+          ++queued_fast_confirms[ sender ];
+          fast_confirm_write_queue.push( ctx );
+        }
+        else
+        {
+          ++overflowed_fast_confirms[ sender ];
+          write_queue.push( ctx );
+        }
+      }
+      else
+        write_queue.push( ctx );
+      queue_condition_variable.notify_one();
+    }
+
+    /// requires queue_mutex held
+    bool write_queues_empty() const
+    {
+      return priority_write_queue.empty() && fast_confirm_write_queue.empty() && write_queue.empty();
+    }
+
+    /// requires queue_mutex held
+    size_t write_queues_size() const
+    {
+      return priority_write_queue.size() + fast_confirm_write_queue.size() + write_queue.size();
+    }
+
+    /// takes the request the writer serves next; requires queue_mutex held and a queue not empty
+    t_write_context_ptr pop_write_request()
+    {
+      t_write_queue& queue = !priority_write_queue.empty() ? priority_write_queue
+                           : !fast_confirm_write_queue.empty() ? fast_confirm_write_queue
+                           : write_queue;
+      t_write_context_ptr cxt = queue.front();
+      queue.pop();
+      if( cxt->fast_confirm_sender )
+      {
+        std::map< std::string, uint32_t >& counts = cxt->fast_confirm_in_lane ? queued_fast_confirms : overflowed_fast_confirms;
+        auto queued = counts.find( *cxt->fast_confirm_sender );
+        if( --queued->second == 0 )
+          counts.erase( queued );
+      }
+      return cxt;
     }
 
     bool                             running = true;
@@ -371,7 +494,17 @@ struct chain_plugin_impl::write_request_visitor
       STATSD_START_TIMER( "chain", "write_time", "push_transaction", 1.0f, cp.theApp)
       fc::time_point time_before_pushing_transaction = fc::time_point::now();
       ++count_tx_pushed;
-      cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing );
+      const bool relay = cp.push_transaction( tx_ctrl->get_full_transaction(), database::skip_nothing, tx_ctrl->can_be_held() );
+      tx_ctrl->set_relay( relay );
+      // a fast-confirm is relayed exactly when it was recorded.  One submitted through the API that was ignored is
+      // still checked as a recorded one is, so a bad signature is reported as such (accept_transaction() refuses it
+      // in any case); a peer's isn't, whatever its sender, a key recovery being what ignoring it saves
+      if( !relay && cp.db.is_fast_confirm_transaction( tx_ctrl->get_full_transaction() ) )
+      {
+        tx_ctrl->set_ignored();
+        if( tx_ctrl->was_submitted_by_api() )
+          cp.db.validate_ignored_fast_confirm( tx_ctrl->get_full_transaction() );
+      }
       cp.cumulative_time_processing_transactions += fc::time_point::now() - time_before_pushing_transaction;
       STATSD_STOP_TIMER( "chain", "write_time", "push_transaction" )
 
@@ -469,7 +602,10 @@ void chain_plugin_impl::start_write_processing()
         {
           if( this_->last_pushed_block_was_before_checkpoint )
           {
-            wlog( "main writer loop interrupted before last checkpoint was crossed and normal validation restored" );
+            if( this_->db.head_block_num() >= this_->checkpoints.rbegin()->first )
+              ilog( "Final checkpoint reached, normal block validation restored on exit." );
+            else
+              wlog( "main writer loop interrupted before last checkpoint was crossed and normal validation restored" );
             this_->last_pushed_block_was_before_checkpoint = false;
             this_->db.set_revision( this_->db.head_block_num() );
           }
@@ -495,6 +631,8 @@ void chain_plugin_impl::start_write_processing()
       theApp.notify_status( "syncing" );
       ilog( "Write processing thread started." );
       bool is_syncing = is_p2p_enabled;
+      // phase of work in progress, its summary is dumped when it ends
+      std::optional< summary_type > benchmark_phase = is_syncing ? summary_type::sync : summary_type::live;
       if( !is_syncing )
       {
         // Under the write lock: unit-test fixtures also call notify_end_of_syncing() right after
@@ -555,11 +693,11 @@ void chain_plugin_impl::start_write_processing()
 
           //divide `max_time_to_wait` into smaller fragments (~500ms) in order to check faster `is_running` status
           int64_t chunk_time = max_time_to_wait.count() / time_fragments;
-          while (is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out)
+          while (is_running() && write_queues_empty() && !wait_timed_out)
           {
             size_t cnt = 0;
             size_t wait_timed_out_cnt = 0;
-            while( cnt < time_fragments && is_running() && priority_write_queue.empty() && write_queue.empty() && !wait_timed_out )
+            while( cnt < time_fragments && is_running() && write_queues_empty() && !wait_timed_out )
             {
               if( queue_condition_variable.wait_for(lock, std::chrono::microseconds(chunk_time)) == std::cv_status::timeout )
               {
@@ -575,22 +713,13 @@ void chain_plugin_impl::start_write_processing()
           {
             std::lock_guard<std::mutex> _guard(finish.mtx);
             finish.status = true;
-            if( priority_write_queue.empty() && write_queue.empty() )
+            if( write_queues_empty() )
               break;
           }
           if (wait_timed_out) // we timed out, restart the while loop to print a "No P2P data" message
             continue;
-          // otherwise, we woke because the priority_write_queue or write_queue is non-empty
-          if( not priority_write_queue.empty() )
-          {
-            cxt = priority_write_queue.front();
-            priority_write_queue.pop();
-          }
-          else
-          {
-            cxt = write_queue.front();
-            write_queue.pop();
-          }
+          // otherwise, we woke because a write queue is non-empty
+          cxt = pop_write_request();
         }
 
         cumulative_time_waiting_for_work += fc::time_point::now() - wait_start_time;
@@ -606,15 +735,18 @@ void chain_plugin_impl::start_write_processing()
           cumulative_time_waiting_for_locks += write_lock_acquisition_time;
 
           if( write_lock_acquisition_time > fc::milliseconds( 50 ) )
-            wlog("write_lock_acquisition_time = ${write_lock_aquisition_time}μs exceeds warning threshold of 50ms",
+            wlog("write_lock_acquisition_time = ${write_lock_aquisition_time}us exceeds warning threshold of 50ms",
                  ("write_lock_aquisition_time", write_lock_acquisition_time.count()));
-          fc_dlog(fc::logger::get("chainlock"), "write_lock_acquisition_time = ${write_lock_aquisition_time}μs",
+          fc_dlog(fc::logger::get("chainlock"), "write_lock_acquisition_time = ${write_lock_aquisition_time}us",
                  ("write_lock_aquisition_time", write_lock_acquisition_time.count()));
           STATSD_START_TIMER( "chain", "lock_time", "write_lock", 1.0f, theApp )
           while (true)
           {
             req_visitor.cxt = cxt;
             last_block_number = cxt->req_ptr.visit( req_visitor );
+            published_pending_tx_size.store( db._pending_tx_size, std::memory_order_relaxed );
+            published_relay_limit.store( db.get_relay_limit(), std::memory_order_relaxed );
+            published_maximum_block_size.store( db.get_dynamic_global_properties().get_maximum_block_size(), std::memory_order_relaxed );
 
             ++write_queue_items_processed;
 
@@ -628,6 +760,8 @@ void chain_plugin_impl::start_write_processing()
                 if( is_syncing )
                 {
                   is_syncing = false;
+                  dump_benchmark_summary( summary_type::sync );
+                  benchmark_phase.reset(); // writer stops after reaching stop-at-block, so no other phase follows
                   db.notify_end_of_syncing();
                 }
                 theApp.notify_status( "entering API mode" );
@@ -648,10 +782,10 @@ void chain_plugin_impl::start_write_processing()
               if (write_lock_held_duration > fc::milliseconds(write_lock_hold_time))
               {
                 wlog("Stopped processing write_queue before empty because we exceeded ${write_lock_hold_time}ms, "
-                  "held lock for ${write_lock_held_duration}μs, ${i} items left in queue",
+                  "held lock for ${write_lock_held_duration}us, ${i} items left in queue",
                   (write_lock_hold_time)
                   ("write_lock_held_duration", write_lock_held_duration.count())
-                  ("i", priority_write_queue.size() + write_queue.size()));
+                  ("i", write_queues_size()));
 
                 if ( is_running() ) {
                   break;
@@ -674,35 +808,28 @@ void chain_plugin_impl::start_write_processing()
 
             {
               std::unique_lock<std::mutex> lock(queue_mutex);
-              if (!running || (priority_write_queue.empty() && write_queue.empty()))
+              if (!running || write_queues_empty())
               {
                 fc::microseconds write_queue_processed_duration = fc::time_point::now() - write_lock_acquired_time;
                 //if (write_queue_processed_duration > fc::milliseconds(500))
-                  fc_dlog(fc::logger::get("chainlock"), "Emptied write_queue of ${write_queue_items_processed} items after ${write_queue_processed_duration}µs (${per_item}µs/item)",
+                  fc_dlog(fc::logger::get("chainlock"), "Emptied write_queue of ${write_queue_items_processed} items after ${write_queue_processed_duration}us (${per_item}us/item)",
                           (write_queue_items_processed)("write_queue_processed_duration", write_queue_processed_duration.count())
                           ("per_item", write_queue_processed_duration.count() / write_queue_items_processed));
                 break;
               }
-              if( not priority_write_queue.empty() )
-              {
-                cxt = priority_write_queue.front();
-                priority_write_queue.pop();
-              }
-              else
-              {
-                cxt = write_queue.front();
-                write_queue.pop();
-              }
+              cxt = pop_write_request();
             }
 
             last_popped_item_time = fc::time_point::now();
-          } // while items in priority_write_queue or write_queue and time limit not exceeded for live sync
+          } // while items in a write queue and time limit not exceeded for live sync
           head_block_time = db.head_block_time();
         }); // with_write_lock
 
         if (is_syncing && get_time_gap_to_live_sync( head_block_time ).count() < 0) //we're syncing, see if we are close enough to move to live sync
         {
           is_syncing = false;
+          dump_benchmark_summary( summary_type::sync );
+          benchmark_phase = summary_type::live;
           db.notify_end_of_syncing();
           default_block_writer->set_is_at_live_sync();
           theApp.notify_status("entering live mode");
@@ -736,6 +863,8 @@ void chain_plugin_impl::start_write_processing()
           cumulative_times_last_reported_time = fc::time_point::now();
         }
       } // while running
+      if( benchmark_phase )
+        dump_benchmark_summary( *benchmark_phase );
       ilog("Write processing thread finished.");
       if( exit_at_block > 0 && exit_at_block == last_block_number )
       {
@@ -831,7 +960,7 @@ void chain_plugin_impl::initial_settings()
     ilog( "'ROCKSDB' - comments will be archived in RocksDB at ${csp}",
       ( "csp", comments_storage_path.c_str() ) );
     comment_archive = std::make_shared<rocksdb_comment_archive>( db, shared_memory_dir,
-      comments_storage_path, theApp );
+      comments_storage_path, theApp, comments_block_cache_size, comments_trace );
     break;
   }
   db.set_comments_handler( comment_archive );
@@ -854,6 +983,7 @@ void chain_plugin_impl::initial_settings()
   db.set_require_locking( check_locks );
 
   db._max_mempool_size = max_mempool_size;
+  db._flood_relay_percent = flood_relay_percent;
 
   get_stat_details = [ this ](index_memory_details_cntr_t& index_memory_details_cntr, comment_archive_details_t& comment_archive_stats, uint64_t& shm_free)
   {
@@ -885,18 +1015,16 @@ void chain_plugin_impl::initial_settings()
   db_open_args.database_cfg = database_config;
   db_open_args.replay_in_memory = replay_in_memory;
   db_open_args.replay_memory_indices = replay_memory_indices;
-  db_open_args.load_snapshot = load_snapshot;
 
   bl_open_args.data_dir = db_open_args.data_dir;
   bl_open_args.enable_block_log_compression = enable_block_log_compression;
   bl_open_args.enable_block_log_auto_fixing = enable_block_log_auto_fixing;
   bl_open_args.block_log_compression_level = block_log_compression_level;
-  bl_open_args.load_snapshot = load_snapshot;
   bl_open_args.replay = replay;
   bl_open_args.force_replay = force_replay;
 }
 
-bool chain_plugin_impl::check_data_consistency( const block_read_i& block_reader )
+void chain_plugin_impl::check_data_consistency( const block_read_i& block_reader )
 {
   uint64_t head_block_num_origin = 0;
   uint64_t head_block_num_state = 0;
@@ -906,44 +1034,132 @@ bool chain_plugin_impl::check_data_consistency( const block_read_i& block_reader
 
   if( !_is_reindex_complete )
   {
+    const std::string heads = " { \"block_log-head\": " + std::to_string( head_block_num_origin ) +
+      ", \"state-head\": " + std::to_string( head_block_num_state ) + " }";
     if( head_block_num_state > head_block_num_origin )
-    {
-      theApp.generate_interrupt_request();
-      return false;
-    }
+      refuse_startup( "Error: The state is ahead of the block log. Aborting hived!" + heads );
     if( db.get_snapshot_loaded() )
     {
       wlog( "Replaying has to be forced, after snapshot's loading. { \"block_log-head\": ${b1}, \"state-head\": ${b2} }", ( "b1", head_block_num_origin )( "b2", head_block_num_state ) );
     }
     else
     {
-      elog( "Error: Headblock and statefile are inconsistent, need to start hived with --replay-blockchain. Aborting hived! { \"block_log-head\": ${b1}, \"state-head\": ${b2} }", ( "b1", head_block_num_origin )( "b2", head_block_num_state ) );
-      theApp.generate_interrupt_request();
-      return false;
+      refuse_startup( "Error: Headblock and statefile are inconsistent, need to start hived with --replay-blockchain. Aborting hived!" + heads );
     }
   }
+}
 
-  return true;
+void chain_plugin_impl::refuse_startup( const std::string& reason )
+{
+  startup_refused = true;
+  FC_THROW( "${reason}", ( reason ) );
+}
+
+namespace {
+
+/// The subject of a message about the load recorded in the marker, which may not even name its snapshot.
+std::string describe_pending_load( const snapshot_load_marker::pending_load& load, const bfs::path& shared_memory_dir )
+{
+  if( load.snapshot.empty() )
+    return "The snapshot load recorded in " + snapshot_load_marker( shared_memory_dir ).path().string() + ", which is empty or cannot be read,";
+  return "The load of snapshot `" + load.snapshot + "'";
+}
+
+} // namespace
+
+void chain_plugin_impl::decide_snapshot_load()
+{
+  const bool load_if_no_state = !load_snapshot_if_no_state_name.empty();
+  if( load_if_no_state && ( force_replay || resync || !load_snapshot_name.empty() ) )
+    refuse_startup( "--load-snapshot-if-no-state cannot be combined with --force-replay, --resync-blockchain or --load-snapshot." );
+
+  pending_snapshot_load = snapshot_load_marker( shared_memory_dir ).read();
+  const bool load_unfinished = pending_snapshot_load && pending_snapshot_load->stage == snapshot_load_marker::load_stage::loading;
+
+  if( !load_snapshot_name.empty() )
+  {
+    snapshot_to_load = load_snapshot_name;
+  }
+  else if( load_if_no_state )
+  {
+    if( !bfs::exists( shared_memory_dir / "shared_memory.bin" ) )
+    {
+      ilog( "No state found, loading snapshot `${s}'.", ( "s", load_snapshot_if_no_state_name ) );
+      snapshot_to_load = load_snapshot_if_no_state_name;
+    }
+    else if( load_unfinished )
+    {
+      ilog( "${p} did not complete, loading snapshot `${s}'.",
+        ( "p", describe_pending_load( *pending_snapshot_load, shared_memory_dir ) )( "s", load_snapshot_if_no_state_name ) );
+      snapshot_to_load = load_snapshot_if_no_state_name;
+    }
+    else if( pending_snapshot_load )
+    {
+      ilog( "Snapshot `${p}' is loaded already, snapshot `${s}' is not loaded.",
+        ( "p", pending_snapshot_load->snapshot )( "s", load_snapshot_if_no_state_name ) );
+    }
+    else
+    {
+      ilog( "Complete state found, snapshot `${s}' is not loaded.", ( "s", load_snapshot_if_no_state_name ) );
+    }
+  }
+  load_snapshot = !snapshot_to_load.empty();
+  db_open_args.load_snapshot = load_snapshot;
+  bl_open_args.load_snapshot = load_snapshot;
+
+  if( pending_snapshot_load && !load_snapshot && !force_replay && !resync )
+  {
+    const std::string pending_load = describe_pending_load( *pending_snapshot_load, shared_memory_dir );
+    if( load_unfinished )
+      refuse_startup( pending_load + " did not complete, so the state is unusable. "
+        "Start hived with --load-snapshot-if-no-state=<snapshot> to load a snapshot again, or with --force-replay to rebuild the state from the block log." );
+    // A resumed replay would start from genesis instead of the snapshot's block.
+    if( !bfs::exists( shared_memory_dir / "shared_memory.bin" ) )
+      refuse_startup( pending_load + " was left to replay the block log forward from the snapshot's block, but there is no state to resume it on. "
+        "Start hived with --load-snapshot-if-no-state=<snapshot> to load a snapshot again, or with --force-replay to rebuild the state from the block log." );
+    ilog( "Snapshot `${s}' was loaded, but the replay of the block log forward from its block did not complete; resuming it.",
+      ( "s", pending_snapshot_load->snapshot ) );
+    resume_replay_after_snapshot_load = true;
+  }
 }
 
 void chain_plugin_impl::open()
 {
   bool was_error = true;
 
-  BOOST_SCOPE_EXIT(&was_error, &thread_pool, &theApp)
+  BOOST_SCOPE_EXIT(&was_error, &startup_refused, &thread_pool, &theApp)
   {
     if( was_error )
     {
       /// This is a hack - seems blockchain_worker_thread_pool is completely out of control in the errorneous cases and can lead to 2nd level crash 
       thread_pool.shutdown();
 
-      wlog( "Error opening database or block log. If the binary or configuration has changed, replay the blockchain explicitly using `--force-replay`." );
+      // a refusal already says what to do instead
+      if( !startup_refused )
+        wlog( "Error opening database or block log. If the binary or configuration has changed, replay the blockchain explicitly using `--force-replay`." );
       theApp.notify_status("exitting with open database error");
     }
   } BOOST_SCOPE_EXIT_END
 
   try
   {
+    setup_benchmark_dumper();
+
+    if( load_snapshot )
+    {
+      FC_ASSERT( snapshot_provider != nullptr, "Snapshot loading requested, but no snapshot provider is registered" );
+      try
+      {
+        snapshot_provider->verify_snapshot_load_request( snapshot_to_load );
+      }
+      catch( const fc::exception& )
+      {
+        startup_refused = true;
+        elog( "Snapshot `${s}' cannot be loaded; the state is left as it is.", ( "s", snapshot_to_load ) );
+        throw;
+      }
+    }
+
     if(resync)
     {
       wlog("resync requested: deleting block log and shared memory");
@@ -952,26 +1168,67 @@ void chain_plugin_impl::open()
       block_storage->wipe_storage_files( theApp.data_dir() / "blockchain" );
     }
 
-    if( force_replay || load_snapshot || resync )
+    const snapshot_load_marker marker( shared_memory_dir );
+    // Written before the first wipe, so that an interrupted load is never taken for a complete state.
+    if( load_snapshot )
+      marker.write( snapshot_load_marker::load_stage::loading, snapshot_to_load );
+
+    const bool wipe_state = force_replay || load_snapshot || resync;
+    if( wipe_state )
       db.wipe( shared_memory_dir );
 
-    db.pre_open( db_open_args );
+    if( ( force_replay || resync ) && !load_snapshot )
+      marker.clear();
+
+    const auto refuse_unopenable_state = [&]()
+    {
+      startup_refused = true;
+      const std::string snapshot = load_snapshot_if_no_state_name.empty() ? "<snapshot>" : load_snapshot_if_no_state_name;
+      elog( "The existing state cannot be opened by this version of hived, and it is not wiped automatically. "
+        "Start hived with --load-snapshot=${s} to replace it with a snapshot, or with --force-replay to rebuild it from the block log.",
+        ( "s", snapshot ) );
+    };
+    const auto open_or_refuse = [&]( auto&& open_step )
+    {
+      try
+      {
+        open_step();
+      }
+      catch( const shm_state_definitions_mismatch_exception& )
+      {
+        if( !wipe_state )
+          refuse_unopenable_state();
+        throw;
+      }
+      catch( const blockchain_config_mismatch_exception& )
+      {
+        if( !wipe_state )
+          refuse_unopenable_state();
+        throw;
+      }
+    };
+    open_or_refuse( [&]() { db.pre_open( db_open_args ); } );
     db.with_write_lock([&]()
     {
       block_storage->open_and_init( bl_open_args, true/*read_only*/, true/*allow_artifacts_regeneration*/, &db );
     });
-    db.open( db_open_args );
-
-    setup_benchmark_dumper();
-    if( dump_memory_details )
-      dumper.dump( true, db.head_block_num(), get_stat_details );
-  } FC_LOG_AND_RETHROW()
+    open_or_refuse( [&]() { db.open( db_open_args ); } );
+  }
+  catch( ... )
+  {
+    if( startup_refused )
+      throw; // hived reports a refused start once, as it exits
+    try { throw; } FC_LOG_AND_RETHROW()
+  }
 
   was_error = false;
 }
 
-void chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip )
+bool chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip, bool hold_unrelayed )
 {
+  // outside the rethrow below, which captures the whole transaction
+  hive::chain::require_acceptable_fast_confirm_shape( *full_transaction );
+  hive::chain::require_acceptable_pending_signature_count( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {
@@ -980,10 +1237,11 @@ void chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
       // skip_transaction_dupe_check prevents populating of transaction_index - check is done anyway
       // but with dedicated in-memory index for pending transactions
       db.process_non_fast_confirm_transaction( full_transaction, skip | database::skip_transaction_dupe_check );
-      return;
+      return hold_unrelayed ? db.relay_or_hold( full_transaction ) : db.is_worth_relaying( *full_transaction );
     }
 
     auto sf = [&]( std::shared_ptr<full_block_type> new_head_block, uint32_t old_last_irreversible )-> std::optional< uint32_t > {
+      bool switched = false;
       try
       {
         hive::chain::detail::without_pending_transactions( db, existing_block_flow_control( new_head_block ),
@@ -994,7 +1252,7 @@ void chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
               uint32_t new_head_block_num = new_head_block->get_block_num();
 
               uint32_t skip = db.get_node_skip_flags();
-              default_block_writer->switch_forks( 
+              switched = default_block_writer->switch_forks(
                 new_head_block_id,
                 new_head_block_num,
                 skip,
@@ -1006,7 +1264,8 @@ void chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
                 [&] ( const block_id_type end_block ) -> uint32_t
                   { return db.pop_block_extended( end_block ); }
                 );
-              theApp.notify_fork(new_head_block_num, new_head_block_id.str());
+              if( switched )
+                theApp.notify_fork(new_head_block_num, new_head_block_id.str());
 
               // when we switch forks, irreversibility will be re-evaluated at the end of every block pushed
               // on the new fork, so we don't need to mark the block as irreversible here
@@ -1019,11 +1278,14 @@ void chain_plugin_impl::push_transaction( const std::shared_ptr<full_transaction
       {
         return std::optional< uint32_t >( old_last_irreversible );
       }
+      // a refused switch left the node on its chain, where the candidate irreversible block isn't
+      if( !switched )
+        return std::optional< uint32_t >( old_last_irreversible );
       return std::optional< uint32_t >();
     }; // end sf lambda
 
     // fast-confirm transactions are just processed in memory, they're not added to the blockchain
-    db.process_fast_confirm_transaction( full_transaction, sf );
+    return db.process_fast_confirm_transaction( full_transaction, sf );
   }
   FC_CAPTURE_AND_RETHROW((trx))
 }
@@ -1091,15 +1353,32 @@ bool chain_plugin_impl::push_block( const block_flow_control& block_ctrl, uint32
     db.set_revision( db.head_block_num() );
   }
 
-  bool result;
+  bool result = false;
   hive::chain::detail::with_skip_flags( db, skip, [&]()
   {
+    // a block that changes nothing in the state needs no pending transactions taken out and applied again
+    bool handled = false;
+    try
+    {
+      handled = default_block_writer->push_block_without_state_change( full_block, block_ctrl, db.head_block_num(),
+                                                                       db.head_block_id(), db.get_node_skip_flags() );
+    }
+    catch( unlinkable_block_exception& er )
+    {
+      FC_RETHROW_EXCEPTION( er, warn, "", FC_FORMAT_ARG_PARAMS( (new_block_header) ) );
+    }
+    FC_CAPTURE_AND_RETHROW( (block_num)(block_id) )
+    if( handled )
+      return;
+
     hive::chain::detail::without_pending_transactions( db, block_ctrl, [&]()
     {
       try
       {
         result = _push_block( block_ctrl );
-        db.notify_finish_push_block( full_block );
+        // nothing was applied: no witness is to confirm it
+        if( !block_ctrl.refused() && !block_ctrl.kept_unchecked() )
+          db.notify_finish_push_block( full_block );
         block_ctrl.on_end_of_apply_block();
       }
       catch( unlinkable_block_exception& er )
@@ -1111,10 +1390,12 @@ bool chain_plugin_impl::push_block( const block_flow_control& block_ctrl, uint32
       // offending peer inside a closing_connection_message, and a full block nests deeper than
       // the serializer's recursion limit, making the message undecodable by the receiver
       FC_CAPTURE_AND_RETHROW( (block_num)(block_id) )
-
-      db.check_free_memory( false, full_block->get_block_num() );
     });
   });
+
+  // Growing the state file maps it again, so it waits until the block and the pending transactions restored after it
+  // are fully processed and no scope above holds references into the old mapping.
+  db.check_free_memory( false, block_num );
 
   //fc::time_point end_time = fc::time_point::now();
   //fc::microseconds dt = end_time - begin_time;
@@ -1279,6 +1560,8 @@ uint32_t chain_plugin_impl::reindex_internal( const open_args& args,
   db.set_tx_status( chain::database::TX_STATUS_BLOCK );
 
   std::shared_ptr<full_block_type> last_applied_block;
+  // drains when this function exits, including on interrupt or exception
+  chain::applied_block_releaser block_releaser;
   const auto process_block = [&](const std::shared_ptr<full_block_type>& full_block) {
     test_checkpoint( full_block );
     const uint32_t current_block_num = full_block->get_block_num();
@@ -1294,7 +1577,11 @@ uint32_t chain_plugin_impl::reindex_internal( const open_args& args,
     }
 
     db.apply_block(full_block, skip_flags);
+    // usually the last reference to the previous block, so freeing it happens on the releaser's thread
+    block_releaser.release( std::move( last_applied_block ) );
     last_applied_block = full_block;
+    // as in push_block, between blocks: replay applies them outside any undo session
+    db.check_free_memory( false, current_block_num );
 
     return !theApp.is_interrupt_request();
   };
@@ -1347,17 +1634,7 @@ bool chain_plugin_impl::replay_blockchain( const block_read_i& block_reader, hiv
     uint32_t last_block_number = 0;
     last_block_number = reindex( db_open_args, block_reader, thread_pool );
 
-    if( benchmark_interval > 0 )
-    {
-      const hive::utilities::benchmark_dumper::measurement& total_data = dumper.dump( dump_memory_details, db.head_block_num(), get_stat_details );
-      ilog( "Performance report (total). Blocks: ${b}. Elapsed time: ${rt} ms (real), ${ct} ms (cpu). Memory usage: ${cm} (current), ${pm} (peak) kilobytes. Free space in SHM: ${sf} kilobytes.",
-          ("b", total_data.block_number)
-          ("rt", total_data.real_ms)
-          ("ct", total_data.cpu_ms)
-          ("cm", total_data.current_mem)
-          ("pm", total_data.peak_mem)
-          ("sf", total_data.shm_free) );
-    }
+    dump_benchmark_summary( summary_type::replay );
 
     if( stop_replay_at > 0 && stop_replay_at == last_block_number )
     {
@@ -1381,8 +1658,42 @@ void chain_plugin_impl::process_snapshot_dump_request()
 
 void chain_plugin_impl::process_snapshot_load_request()
 {
-  if( snapshot_provider != nullptr )
-    snapshot_provider->process_explicit_snapshot_load_requests( db_open_args );
+  snapshot_provider->process_snapshot_load_request( snapshot_to_load, db_open_args );
+  snapshot_load_marker( shared_memory_dir ).write( snapshot_load_marker::load_stage::replaying, snapshot_to_load );
+}
+
+void chain_plugin_impl::log_newer_snapshot() const
+{
+  if( snapshot_provider == nullptr )
+    return;
+  try
+  {
+    const auto snapshot_lib = snapshot_provider->find_snapshot_irreversible_block_num( load_snapshot_if_no_state_name );
+    if( snapshot_lib && *snapshot_lib > db.head_block_num() )
+      ilog( "Snapshot `${s}' (irreversible block ${b}) is newer than the state (head block ${h}). It is not loaded because the state is complete; "
+        "load it with --load-snapshot to replace the state.",
+        ( "s", load_snapshot_if_no_state_name )( "b", *snapshot_lib )( "h", db.head_block_num() ) );
+  }
+  catch( const fc::exception& e )
+  {
+    // The snapshot is not used, so a broken one must not stop a node with a complete state.
+    wlog( "Cannot read snapshot `${s}' to compare it with the state: ${e}", ( "s", load_snapshot_if_no_state_name )( "e", e.to_string() ) );
+  }
+}
+
+void chain_plugin_impl::finish_snapshot_load()
+{
+  if( !load_snapshot && !resume_replay_after_snapshot_load )
+    return;
+  if( is_reindex_complete( nullptr, nullptr, default_block_writer->get_block_reader() ) )
+  {
+    snapshot_load_marker( shared_memory_dir ).clear();
+    ilog( "Snapshot load completed: the state is at the head of the block log." );
+  }
+  else
+  {
+    ilog( "The replay of the block log after the snapshot load did not reach its head; the next start resumes it." );
+  }
 }
 
 void chain_plugin_impl::prepare_work( bool started )
@@ -1455,8 +1766,49 @@ void chain_plugin_impl::setup_benchmark_dumper()
 {
   if( not dumper.is_initialized() )
   {
-    dumper.initialize( dump_memory_details ? BENCHMARK_FILE_NAME : "" );
+    if( dump_memory_details )
+    {
+      const bfs::path benchmark_file = theApp.data_dir() / BENCHMARK_FILE_NAME;
+      ilog( "Database objects memory usage info will be dumped to ${f}", ( "f", benchmark_file.string() ) );
+      dumper.initialize( benchmark_file.string() );
+    }
+    else
+    {
+      dumper.initialize();
+    }
+
+    if( benchmark_is_enabled )
+    {
+      const bfs::path advanced_benchmark_file = theApp.data_dir() / ADVANCED_BENCHMARK_FILE_NAME;
+      // file from previous run would be mistaken for the current data until first dump
+      boost::system::error_code ec;
+      bfs::remove( advanced_benchmark_file, ec );
+      ilog( "Execution times of evaluators and plugin reactions to notifications will be dumped to ${f}",
+        ( "f", advanced_benchmark_file.string() ) );
+      db.get_benchmark_dumper().set_file_name( advanced_benchmark_file.string() );
+    }
   }
+}
+
+void chain_plugin_impl::dump_benchmark_summary( summary_type summary )
+{
+  // execution times are collected while blocks and transactions are processed, so there is nothing to show
+  // before the first phase starts
+  if( benchmark_is_enabled && summary != summary_type::initial )
+    db.get_benchmark_dumper().dump( db.head_block_num() );
+
+  if( benchmark_interval == 0 && !dump_memory_details )
+    return;
+
+  const hive::utilities::benchmark_dumper::measurement& data = dumper.dump( summary, db.head_block_num(), get_stat_details );
+  ilog( "Performance report (${s} summary). Blocks: ${b}. Elapsed time: ${rt} ms (real), ${ct} ms (cpu). Memory usage: ${cm} (current), ${pm} (peak) kilobytes. Free space in SHM: ${sf} kilobytes.",
+    ("s", summary)
+    ("b", data.block_number)
+    ("rt", data.real_ms)
+    ("ct", data.cpu_ms)
+    ("cm", data.current_mem)
+    ("pm", data.peak_mem)
+    ("sf", data.shm_free) );
 }
 
 void chain_plugin_impl_deleter::operator()( chain_plugin_impl* impl ) const
@@ -1512,8 +1864,11 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("shared-file-dir", bpo::value<bfs::path>()->default_value("blockchain")->value_name("dir"), // NOLINT(clang-analyzer-optin.cplusplus.VirtualCall)
         "the location of the chain shared memory files (absolute path or relative to application data dir)")
       ("shared-file-size", bpo::value<string>()->default_value("7G"), "Size of the shared memory file. Default: 7G. If running with many plugins, increase this value to 11G.")
+      ("comments-rocksdb-block-cache-size", bpo::value<string>()->default_value("1G"), "Capacity of the block cache shared by the column families of the RocksDB comment archive. Memory is taken as blocks are read, up to this limit, not reserved up front. From 1G up the archive keeps one bloom filter and a binary search index per file; smaller caches get partitioned index and filters, which cost more CPU per lookup but are not evicted and re-read as multi-megabyte blocks. Default: 1G.")
+      ("comments-rocksdb-trace-dir", bpo::value<bfs::path>()->value_name("dir"), "Record the operations of the RocksDB comment archive with RocksDB's tracing, over the block range of comments-rocksdb-trace-blocks, for replaying them with db_bench (see doc/devs/rocksdb-trace-replay.md). The trace, a checkpoint of the archive where the trace starts and trace_info.json go into <dir>/COMMENT, which must not exist yet. Absolute path or relative to shared-file-dir; keep it on the file system of the archive, so the checkpoint hard links the archive's files instead of copying them. Off by default.")
+      ("comments-rocksdb-trace-blocks", bpo::value<string>()->value_name("first-last"), "Block range traced into comments-rocksdb-trace-dir: the trace starts when the last irreversible block reaches <first> and ends when it reaches <last>, or when the node stops before that.")
       ("shared-file-full-threshold", bpo::value<uint16_t>()->default_value(0),
-        "A 2 precision percentage (0-10000) that defines the threshold for when to autoscale the shared memory file. Setting this to 0 disables autoscaling. Recommended value for consensus node is 9500 (95%)." )
+        "A 2 precision percentage (0-10000) that defines the threshold for when to autoscale the shared memory file: it grows once no single free block of (100% - threshold) of its size is left, which can happen well before that much memory is used when the free memory is fragmented. Setting this to 0 disables autoscaling. Recommended value for consensus node is 9500 (95%)." )
       ("shared-file-scale-rate", bpo::value<uint16_t>()->default_value(0),
         "A 2 precision percentage (0-10000) that defines how quickly to scale the shared memory file. When autoscaling occurs the file's size will be increased by this percent. Setting this to 0 disables autoscaling. Recommended value is between 1000-2000 (10-20%)" )
       ("checkpoint,c", bpo::value<vector<string>>()->composing(), "Pairs of [BLOCK_NUM,BLOCK_ID] that should be enforced as checkpoints.")
@@ -1535,6 +1890,10 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("block-log-split", bpo::value<int>()->default_value( 9999 ), "Whether the block log should be single file (-1), not used at all & keeping only head block in memory (0), or split into files each containing 1M blocks & keeping N full million latest blocks (N). Default 9999." )
       ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
+      ("rc-flood-relay-percent", bpo::value<uint16_t>()->default_value( 75 ), "Percentage of the RC flood level (rc-flood-level + 1 full blocks of pending) beyond which the pending this node relayed "
+       "keeps a transaction received from a p2p peer in pending without relaying it to other peers yet, unless it is a privileged witness transaction. Such held transactions are relayed, "
+       "oldest first, each time a block makes pending reapply, while the relayed pending is within that level, unless they leave pending first. 1-65535. Default 75; from 100 up a "
+       "transaction not relayed has paid the flood surcharge.")
       ("rc-flood-surcharge", bpo::value<uint16_t>()->default_value( HIVE_100_PERCENT ), "Multiplication factor for temporary extra RC cost charged for each block above flood level before transaction is allowed to enter and remain in pending. 0-10000. Default 10000 (100%).")
 #ifdef USE_ALTERNATE_CHAIN_ID
       ("comment-archive", bpo::value<string>()->default_value("ROCKSDB"), "Type of comment archive to use: NONE means comments won't be archived, MEMORY keeps archived comments in memory, ROCKSDB stores them in RocksDB. Default: ROCKSDB")
@@ -1548,9 +1907,9 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("exit-before-sync", bpo::bool_switch()->default_value(false), "Exits before starting sync, handy for dumping snapshot without starting replay")
       ("force-replay", bpo::bool_switch()->default_value(false), "Before replaying clean all old files. If specifed, `--replay-blockchain` flag is implied")
       ("validate-during-replay", bpo::bool_switch()->default_value(false), "Runs all validations that are normally turned off during replay")
-      ("advanced-benchmark", "Make profiling for every plugin.")
+      ("advanced-benchmark", "Measure execution time of evaluators, automatic processing and plugin reactions to notifications. Times collected since start are written to " ADVANCED_BENCHMARK_FILE_NAME " in data dir every set-benchmark-interval blocks and at the end of each phase (replay, sync, live).")
       ("set-benchmark-interval", bpo::value<uint32_t>(), "Print time and memory usage every given number of blocks")
-      ("dump-memory-details", bpo::bool_switch()->default_value(false), "Dump database objects memory usage info. Use set-benchmark-interval to set dump interval.")
+      ("dump-memory-details", bpo::bool_switch()->default_value(false), "Dump database objects memory usage info to " BENCHMARK_FILE_NAME " in data dir, one json record per line: every set-benchmark-interval blocks and summary at the end of each phase (initial, replay, sync, live).")
       ("check-locks", bpo::bool_switch()->default_value(false), "Check correctness of chainbase locking" )
       ("validate-database-invariants", bpo::bool_switch()->default_value(false), "Validate all supply invariants check out" )
       ("comments-rocksdb-path", bpo::value<bfs::path>()->default_value("comments-rocksdb-storage"), "the location of the comments data files" )
@@ -1601,6 +1960,18 @@ void chain_plugin::plugin_initialize(const variables_map& options)
       my->comments_storage_path = crp;
   }
 
+  my->comments_block_cache_size = fc::parse_size( options.at( "comments-rocksdb-block-cache-size" ).as< string >() );
+
+  FC_ASSERT( options.count( "comments-rocksdb-trace-dir" ) == options.count( "comments-rocksdb-trace-blocks" ),
+    "comments-rocksdb-trace-dir and comments-rocksdb-trace-blocks go together: set both or neither" );
+  if( options.count( "comments-rocksdb-trace-dir" ) )
+  {
+    auto trace_dir = options.at( "comments-rocksdb-trace-dir" ).as<bfs::path>();
+    my->comments_trace.dir = trace_dir.is_relative() ? my->shared_memory_dir / trace_dir : trace_dir;
+    std::tie( my->comments_trace.first_block, my->comments_trace.last_block ) =
+      detail::parse_block_range( options.at( "comments-rocksdb-trace-blocks" ).as< string >() );
+  }
+
   std::string comment_archive_type_str( "ROCKSDB" );
   if( options.count( "comment-archive" ) )
     comment_archive_type_str = options.at( "comment-archive" ).as<std::string>();
@@ -1612,6 +1983,8 @@ void chain_plugin::plugin_initialize(const variables_map& options)
     my->comment_archive_choice = detail::chain_plugin_impl::comment_archive_type::ROCKSDB;
   else
     FC_THROW_EXCEPTION( fc::parse_error_exception, "Unknown comment archive type" );
+  FC_ASSERT( !my->comments_trace.enabled() || my->comment_archive_choice == detail::chain_plugin_impl::comment_archive_type::ROCKSDB,
+    "comments-rocksdb-trace-dir needs the ROCKSDB comment archive" );
 
   my->shared_memory_size = fc::parse_size( options.at( "shared-file-size" ).as< string >() );
 
@@ -1650,8 +2023,10 @@ void chain_plugin::plugin_initialize(const variables_map& options)
     my->stop_replay_at = my->stop_at_block;
   }
 
-  if (options.count("load-snapshot"))
-    my->load_snapshot = true;
+  if( options.count( "load-snapshot" ) )
+    my->load_snapshot_name = options.at( "load-snapshot" ).as< std::string >();
+  if( options.count( "load-snapshot-if-no-state" ) )
+    my->load_snapshot_if_no_state_name = options.at( "load-snapshot-if-no-state" ).as< std::string >();
 
   if (options.count("dump-snapshot"))
     my->dump_snapshot = true;
@@ -1784,6 +2159,12 @@ void chain_plugin::plugin_initialize(const variables_map& options)
     if ( alternate_chain_spec.get_object().contains( "hf_21_stall_block" ) )
       configuration_data.hf_21_stall_block = alternate_chain_spec[ "hf_21_stall_block" ].as< uint32_t >();
 
+#ifdef IS_TEST_NET
+    // limit of the price feed check, fixed in code on mainnet (see hive_evaluator.cpp), settable here for tests
+    if( alternate_chain_spec.get_object().contains( "max_feed_deviation_from_median" ) )
+      configuration_data.set_max_feed_deviation_from_median( alternate_chain_spec[ "max_feed_deviation_from_median" ].as< uint32_t >() );
+#endif
+
     std::vector< string > init_witnesses;
     if( alternate_chain_spec.get_object().contains("init_witnesses") )
       init_witnesses = alternate_chain_spec["init_witnesses"].as< std::vector< string > >();
@@ -1847,6 +2228,8 @@ void chain_plugin::plugin_initialize(const variables_map& options)
                                     options.at("rc-stats-report-output").as<std::string>());
   resource_credits::set_flood_limiters(options.at("rc-flood-level").as<uint16_t>(),
                                        options.at("rc-flood-surcharge").as<uint16_t>());
+  my->flood_relay_percent = options.at( "rc-flood-relay-percent" ).as<uint16_t>();
+  FC_ASSERT( my->flood_relay_percent > 0, "rc-flood-relay-percent has to be between 1 and 65535" );
 
   if(my->benchmark_interval > 0)
   {
@@ -1866,6 +2249,9 @@ void chain_plugin::plugin_initialize(const variables_map& options)
           ("sf", measure.shm_free) );
 
         get_app().notify_information("hived_benchmark", "multiindex_stats", fc::variant{measure});
+
+        if( my->benchmark_is_enabled )
+          db().get_benchmark_dumper().dump( current_block_number );
       }
     }, *this, 0);
   }
@@ -1878,7 +2264,9 @@ void chain_plugin::plugin_startup()
 {
   ilog("Chain plugin initialization...");
 
+  // After initial_settings(), so that a refusal leaves the database in a state it can be shut down from.
   my->initial_settings();
+  my->decide_snapshot_load();
 
   ilog("Database opening...");
   my->open();
@@ -1893,17 +2281,26 @@ void chain_plugin::plugin_startup()
     ilog("Looking for load snapshot processing requests...");
     my->process_snapshot_load_request();
   }
+  else if( my->resume_replay_after_snapshot_load )
+  {
+    my->db.set_snapshot_loaded();
+  }
+  else if( !my->load_snapshot_if_no_state_name.empty() )
+  {
+    my->log_newer_snapshot();
+  }
 
   if( not my->replay )
   {
     ilog( "Consistency data checking..." );
-    if( my->check_data_consistency( my->default_block_writer->get_block_reader() ) )
-    {
-      start = true;
-      if( my->db.get_snapshot_loaded() )
-        force_replay_after_snapshot_loading = true; //Replaying is forced, because after snapshot loading, node should work in synchronization mode.
-    }
+    my->check_data_consistency( my->default_block_writer->get_block_reader() );
+    start = true;
+    if( my->db.get_snapshot_loaded() )
+      force_replay_after_snapshot_loading = true; //Replaying is forced, because after snapshot loading, node should work in synchronization mode.
   }
+
+  // state is opened (and possibly loaded from snapshot), but no block was applied to it yet
+  my->dump_benchmark_summary( summary_type::initial );
 
   if( !my->checkpoints.empty() )
   {
@@ -1919,6 +2316,8 @@ void chain_plugin::plugin_startup()
     ilog( "Replaying..." );
     start = !my->start_replay_processing( reindex_block_writer, get_thread_pool() );
   }
+
+  my->finish_snapshot_load();
 
   if (my->dump_snapshot)
   {
@@ -1982,6 +2381,11 @@ void chain_plugin::register_snapshot_provider(state_snapshot_provider& provider)
   my->register_snapshot_provider(provider);
 }
 
+bool chain_plugin::startup_refused() const
+{
+  return my->startup_refused;
+}
+
 void chain_plugin::report_state_options( const string& plugin_name, const fc::variant_object& opts )
 {
   my->loaded_plugins.push_back( plugin_name );
@@ -2012,7 +2416,7 @@ bool chain_plugin::accept_block( const std::shared_ptr< p2p_block_flow_control >
       float microseconds_per_block = (float)duration.count() / 10000.f;
       std::ostringstream microseconds_per_block_stream;
       microseconds_per_block_stream << std::setprecision(2) << std::fixed << microseconds_per_block;
-      ilog("Syncing Blockchain --- Got block: #${n} time: ${t} producer: ${p} --- ${microseconds_per_block}µs/block, avg. size ${s}, avg. tx count ${c}",
+      ilog("Syncing Blockchain --- Got block: #${n} time: ${t} producer: ${p} --- ${microseconds_per_block}us/block, avg. size ${s}, avg. tx count ${c}",
            ("t", block.timestamp)("n", block.block_num())("p", block.witness)("microseconds_per_block", microseconds_per_block_stream.str())
            ("s", (my->sync_progress->total_block_size+5000)/10000)("c", (my->sync_progress->total_tx_count+5000)/10000));
     }
@@ -2056,6 +2460,7 @@ bool chain_plugin::accept_block( const std::shared_ptr< p2p_block_flow_control >
 void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, const lock_type lock /* = lock_type::boost */  )
 {
   auto tx_ctrl = std::make_shared<transaction_flow_control>( full_transaction );
+  tx_ctrl->set_submitted_by_api();
   auto cxt = std::make_shared< write_context >();
   cxt->req_ptr = tx_ctrl;
   static std::atomic_int call_count = 0;
@@ -2071,7 +2476,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     std::shared_ptr<boost::promise<void>> accept_transaction_promise = std::make_shared<boost::promise<void>>();
     boost::unique_future<void> accept_transaction_future(accept_transaction_promise->get_future());
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2083,7 +2488,7 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
     fc::promise<void>::ptr accept_transaction_promise = fc::promise<void>::create("accept_transaction");
     fc::future<void> accept_transaction_future(accept_transaction_promise);
     tx_ctrl->attach_promise( accept_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *tx_ctrl );
     if( is_finished_write_processing() )
       FC_THROW_EXCEPTION( fc::canceled_exception, "Interrupt request occured a transaction accepting");
     else
@@ -2091,6 +2496,15 @@ void chain_plugin::accept_transaction( const std::shared_ptr<full_transaction_ty
   }
 
   tx_ctrl->rethrow_if_exception();
+  // a caller that broadcasts what it submitted would otherwise spread an approval that changes nothing; a peer's is
+  // dropped quietly instead (p2p_plugin)
+  if( tx_ctrl->was_ignored() )
+  {
+    const auto& approval = full_transaction->get_transaction().operations.front().get< hive::protocol::witness_block_approve_operation >();
+    FC_THROW_EXCEPTION( fc::assert_exception, "Fast-confirm from witness ${witness} for block #${block_num} was not recorded: the witness is not "
+                        "on the schedule, the block is already irreversible, or an approval at least as new is recorded for the witness",
+                        ("witness", approval.witness)("block_num", hive::protocol::block_header::num_from_id( approval.block_id )) );
+  }
 }
 
 void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_control>& trx_ctrl, const lock_type lock /* = lock_type::boost */ )
@@ -2102,23 +2516,30 @@ void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_con
   {
     std::shared_ptr<boost::promise<void>> queue_transaction_promise = std::make_shared<boost::promise<void>>();
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
   else
   {
     fc::promise<void>::ptr queue_transaction_promise = fc::promise<void>::create( "queue_transaction" );
     trx_ctrl->attach_promise( queue_transaction_promise );
-    my->add_to_write_queue( cxt );
+    my->add_to_transaction_write_queue( cxt, *trx_ctrl );
   }
 }
 
 void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_ptr& result, const hive::protocol::signed_transaction& trx,
   std::function< void( bool hf26_auth_fail )> on_full_trx, const lock_type lock /* = lock_type::boost */)
 { try {
+  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json.
+  // A fast-confirm is refused by its shape before anything recovers a key, and is not given to the worker pool: its
+  // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction()).
+  // A transaction with more signatures than its authorities can use is refused before that too
+  const bool fast_confirm = hive::chain::holds_block_approval( trx );
   result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, true /* cache this transaction */);
+  hive::chain::require_acceptable_fast_confirm_shape( *result );
+  hive::chain::require_acceptable_pending_signature_count( *result );
   on_full_trx( false );
-  // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json
-  get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+  if( !fast_confirm )
+    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
   try
   {
     accept_transaction(result, lock);
@@ -2127,8 +2548,10 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
   {
     on_full_trx( true );
     result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::legacy, true /* cache this transaction */);
+    hive::chain::require_acceptable_fast_confirm_shape( *result );
     on_full_trx( false );
-    get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
+    if( !fast_confirm )
+      get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
     try
     {
       accept_transaction(result, lock);
@@ -2140,9 +2563,9 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
   }
 } FC_CAPTURE_AND_RETHROW() }
 
-void chain_plugin::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip )
+bool chain_plugin::push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip, bool hold_unrelayed )
 {
-  my->push_transaction( full_transaction, skip );
+  return my->push_transaction( full_transaction, skip, hold_unrelayed );
 }
 
 /**
@@ -2151,6 +2574,16 @@ void chain_plugin::push_transaction( const std::shared_ptr<full_transaction_type
   *
   * @return true if we switched forks as a result of this push.
   */
+void chain_plugin::set_block_release_callback( std::function< void( const std::shared_ptr< full_block_type >& ) > release )
+{
+  my->default_block_writer->set_block_release_callback( std::move( release ) );
+}
+
+bool chain_plugin::is_unchecked_block( const block_id_type& id ) const
+{
+  return my->default_block_writer->is_unchecked_block( id );
+}
+
 bool chain_plugin::push_block( const block_flow_control& block_ctrl, uint32_t skip )
 {
   return my->push_block( block_ctrl, skip );
@@ -2260,6 +2693,21 @@ void chain_plugin::finish_request()
 bool chain_plugin::is_finished_write_processing() const
 {
   return my->finish.status.load();
+}
+
+uint64_t chain_plugin::get_published_pending_transactions_size() const
+{
+  return my->published_pending_tx_size.load( std::memory_order_relaxed );
+}
+
+uint64_t chain_plugin::get_published_relay_limit() const
+{
+  return my->published_relay_limit.load( std::memory_order_relaxed );
+}
+
+uint32_t chain_plugin::get_published_maximum_block_size() const
+{
+  return my->published_maximum_block_size.load( std::memory_order_relaxed );
 }
 
 } } } // namespace hive::plugins::chain

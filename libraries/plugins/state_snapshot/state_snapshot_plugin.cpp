@@ -16,6 +16,7 @@
 #include <hive/chain/util/state_checker_tools.hpp>
 
 #include <hive/chain/external_storage/fd_budget.hpp>
+#include <hive/chain/external_storage/rocksdb_format.hpp>
 #include <hive/chain/external_storage/state_snapshot_provider.hpp>
 #include <hive/chain/external_storage/types.hpp>
 
@@ -44,6 +45,7 @@
 #include <boost/asio.hpp>
 
 #include <limits>
+#include <optional>
 #include <string>
 #include <typeindex>
 #include <typeinfo>
@@ -51,7 +53,9 @@
 namespace bpo = boost::program_options;
 using work_guard_type = boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
 
-#define SNAPSHOT_FORMAT_VERSION "2.3"
+#define SNAPSHOT_FORMAT_VERSION "2.4"
+/// Format whose manifest describes state objects only by their memory layout (STATE_DEFINITIONS_DATA), without STATE_SERIALIZATION_DATA.
+#define LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION "2.3"
 
 namespace {
 
@@ -152,9 +156,9 @@ rocksdb_cleanup_helper rocksdb_cleanup_helper::open(const ::rocksdb::Options& op
   {
   rocksdb_cleanup_helper retVal;
 
-  ::rocksdb::DB* db = nullptr;
-  auto status = ::rocksdb::DB::Open(opts, path.string(), &db);
-  retVal._db.reset(db);
+  ::rocksdb::Options formatOpts(opts);
+  hive::chain::apply_rocksdb_on_disk_format(formatOpts);
+  auto status = ::rocksdb::DB::Open(formatOpts, path.string(), &retVal._db);
   if(status.ok())
     {
     ilog("Successfully opened db at path: `${p}'", ("p", path.string()));
@@ -180,6 +184,7 @@ void rocksdb_cleanup_helper::close()
 
   if(cfOptions != nullptr)
     actualOptions = *cfOptions;
+  hive::chain::apply_rocksdb_on_disk_format(actualOptions);
 
   ::rocksdb::ColumnFamilyHandle* cf = nullptr;
   auto status = _db->CreateColumnFamily(actualOptions, name, &cf);
@@ -269,10 +274,6 @@ namespace {
 class dumping_worker;
 class loading_worker;
 
-typedef hive::chain::PrimitiveTypeComparatorImpl<size_t> size_t_comparator;
-
-size_t_comparator _size_t_comparator;
-
 template <class BaseClass>
 class snapshot_processor_data : public BaseClass
   {
@@ -292,7 +293,8 @@ class snapshot_processor_data : public BaseClass
     ::rocksdb::Options get_storage_config() const
       {
       ::rocksdb::Options opts;
-      opts.comparator = &_size_t_comparator;
+      opts.comparator = hive::chain::snapshot_index_Comparator();
+      hive::chain::apply_rocksdb_on_disk_format(opts);
       hive::chain::raise_fd_limit();
 
       return opts;
@@ -889,9 +891,27 @@ class state_snapshot_plugin::impl final : protected chain::state_snapshot_provid
   protected:
     /// chain::state_snapshot_provider implementation:
     virtual void process_explicit_snapshot_dump_requests(const hive::chain::open_args& openArgs) override;
-    virtual void process_explicit_snapshot_load_requests(const hive::chain::open_args& openArgs) override;
+    virtual void process_snapshot_load_request(const std::string& snapshotName, const hive::chain::open_args& openArgs) override;
+    virtual void verify_snapshot_load_request(const std::string& snapshotName) override;
+    virtual std::optional<uint32_t> find_snapshot_irreversible_block_num(const std::string& snapshotName) const override;
 
     private:
+      struct state_serialization_data
+      {
+        /// STATE_SERIALIZATION_DESCRIPTOR_VERSION of the build which produced the descriptors.
+        std::string descriptor_version;
+        std::string descriptors;
+      };
+
+      struct snapshot_compatibility_data
+      {
+        std::string state_definitions;
+        /// Not present in snapshots of LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION.
+        std::optional<state_serialization_data> state_serialization;
+        std::string blockchain_configuration;
+        std::string plugins;
+      };
+
       void collectOptions(const bpo::variables_map& options);
       std::string generate_name() const;
       void safe_spawn_snapshot_dump(const chainbase::abstract_index* idx, index_dump_writer* writer);
@@ -899,8 +919,13 @@ class state_snapshot_plugin::impl final : protected chain::state_snapshot_provid
       void store_snapshot_manifest(const bfs::path& actualStoragePath, const std::vector<std::unique_ptr<index_dump_writer>>& builtWriters,
         const snapshot_dump_supplement_helper& dumpHelper) const;
 
-      std::tuple<snapshot_manifest, plugin_external_data_index, std::string, std::string, std::string, uint32_t>
+      std::tuple<snapshot_manifest, plugin_external_data_index, std::string, std::string, uint32_t>
       load_snapshot_manifest(const bfs::path& actualStoragePath, std::shared_ptr<hive::chain::full_block_type>& lib);
+      /// Reads the parts of the snapshot manifest needed to decide whether the snapshot can be loaded. Does not need an open database.
+      snapshot_compatibility_data load_snapshot_compatibility_data(const bfs::path& actualStoragePath) const;
+      void compare_snapshot_plugins(const std::string& plugins_in_snapshot) const;
+      void verify_snapshot_is_loadable(const bfs::path& actualStoragePath);
+      bfs::path get_snapshot_path(const std::string& snapshotName) const;
       void load_snapshot_external_data(const plugin_external_data_index& idx);
 
       void load_snapshot_impl(const std::string& snapshotName, const hive::chain::open_args& openArgs);
@@ -910,10 +935,8 @@ class state_snapshot_plugin::impl final : protected chain::state_snapshot_provid
       database&               _mainDb;
       bfs::path               _storagePath;
       std::unique_ptr<DB>     _storage;
-      std::string             _snapshot_load_name;
       std::string             _snapshot_dump_name;
       uint32_t                _num_threads = 0;
-      bool                    _do_immediate_load = false;
       bool                    _do_immediate_dump = false;
       std::exception_ptr      _exception;
       std::atomic_bool        _is_error{false};
@@ -935,16 +958,14 @@ void state_snapshot_plugin::impl::collectOptions(const bpo::variables_map& optio
 
   _storagePath = snapshotPath;
 
-  _do_immediate_load = options.count("load-snapshot");
-  if(_do_immediate_load)
-    _snapshot_load_name = options.at("load-snapshot").as<std::string>();
-
   _do_immediate_dump = options.count("dump-snapshot");
   if(_do_immediate_dump)
+  {
     _snapshot_dump_name = options.at("dump-snapshot").as<std::string>();
-
-  if(_do_immediate_load && _do_immediate_dump)
-    FC_ASSERT(_snapshot_load_name != _snapshot_dump_name, "Load and dump snapshot names must differ.");
+    for(const char* loadOption : { "load-snapshot", "load-snapshot-if-no-state" })
+      if(options.count(loadOption))
+        FC_ASSERT(options.at(loadOption).as<std::string>() != _snapshot_dump_name, "Load and dump snapshot names must differ.");
+  }
 
   if (options.count("process-snapshot-threads-num"))
   {
@@ -1136,6 +1157,36 @@ void state_snapshot_plugin::impl::store_snapshot_manifest(const bfs::path& actua
   }
 
   {
+    const std::string json = _mainDb.get_current_state_objects_serialization_data();
+    Slice key("STATE_SERIALIZATION_DATA");
+    Slice value(json);
+    auto status = db->Put(writeOptions, StateDefinitionsDataCF, key, value);
+
+    if(status.ok() == false)
+    {
+      elog("Cannot write an index manifest entry to output file: `${p}'. Error details: `${e}'.", ("p", manifestDbPath.string())("e", status.ToString()));
+      ilog("Failing key value: \"STATE_SERIALIZATION_DATA\"");
+
+      throw std::exception();
+    }
+  }
+
+  {
+    const std::string version = std::to_string(hive::chain::util::STATE_SERIALIZATION_DESCRIPTOR_VERSION);
+    Slice key("STATE_SERIALIZATION_DESCRIPTOR_VERSION");
+    Slice value(version);
+    auto status = db->Put(writeOptions, StateDefinitionsDataCF, key, value);
+
+    if(status.ok() == false)
+    {
+      elog("Cannot write an index manifest entry to output file: `${p}'. Error details: `${e}'.", ("p", manifestDbPath.string())("e", status.ToString()));
+      ilog("Failing key value: \"STATE_SERIALIZATION_DESCRIPTOR_VERSION\"");
+
+      throw std::exception();
+    }
+  }
+
+  {
     const std::string json = _mainDb.get_blockchain_config_from_shm();
     Slice key("BLOCKCHAIN_CONFIGURATION");
     Slice value(json);
@@ -1168,7 +1219,7 @@ void state_snapshot_plugin::impl::store_snapshot_manifest(const bfs::path& actua
   db.close();
   }
 
-std::tuple<snapshot_manifest, plugin_external_data_index, std::string, std::string, std::string, uint32_t>
+std::tuple<snapshot_manifest, plugin_external_data_index, std::string, std::string, uint32_t>
 state_snapshot_plugin::impl::load_snapshot_manifest(const bfs::path& actualStoragePath, std::shared_ptr<hive::chain::full_block_type>& lib)
 {
   bfs::path manifestDbPath(actualStoragePath);
@@ -1206,10 +1257,8 @@ state_snapshot_plugin::impl::load_snapshot_manifest(const bfs::path& actualStora
   cfDescriptors.push_back(cfDescriptor);
 
   std::vector<::rocksdb::ColumnFamilyHandle*> cfHandles;
-  std::unique_ptr<::rocksdb::DB> manifestDbPtr;
-  ::rocksdb::DB* manifestDb = nullptr;
+  std::unique_ptr<::rocksdb::DB> manifestDb;
   auto status = ::rocksdb::DB::OpenForReadOnly(dbOptions, manifestDbPath.string(), cfDescriptors, &cfHandles , &manifestDb);
-  manifestDbPtr.reset(manifestDb);
   if(status.ok())
     {
     ilog("Successfully opened snapshot manifest-db at path: `${p}'", ("p", manifestDbPath.string()));
@@ -1328,28 +1377,12 @@ state_snapshot_plugin::impl::load_snapshot_manifest(const bfs::path& actualStora
     FC_ASSERT(keyName == "SNAPSHOT_VERSION", "Broken snapshot - no entry for SNAPSHOT_VERSION, ${k} found.", ("k", keyName));
 
     std::string versionValue = valueSlice.ToString();
-    FC_ASSERT(versionValue == SNAPSHOT_FORMAT_VERSION, "Snapshot version mismatch - ${f} found, ${e} expected.", ("f", versionValue)("e", SNAPSHOT_FORMAT_VERSION));
+    FC_ASSERT(versionValue == SNAPSHOT_FORMAT_VERSION || versionValue == LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION,
+      "Snapshot version mismatch - ${f} found, ${e} or ${l} expected.", ("f", versionValue)("e", SNAPSHOT_FORMAT_VERSION)("l", LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION));
 
     irreversibleStateIterator->Next();
 
     FC_ASSERT(irreversibleStateIterator->Valid() == false, "Unexpected entries specifying irreversible block ?");
-  }
-
-  std::string state_definitions_data;
-
-  {
-    ::rocksdb::ReadOptions rOptions;
-
-    std::unique_ptr<::rocksdb::Iterator> stateDefinitionsDataIterator(manifestDb->NewIterator(rOptions, cfHandles[4]));
-    stateDefinitionsDataIterator->SeekToFirst();
-    FC_ASSERT(stateDefinitionsDataIterator->Valid(), "No entry for STATE_DEFINITIONS_DATA. Probably used old snapshot format (must be regenerated).");
-
-    Slice keySlice = stateDefinitionsDataIterator->key();
-    auto valueSlice = stateDefinitionsDataIterator->value();
-
-    std::string keyName = keySlice.ToString();
-    FC_ASSERT(keyName == "STATE_DEFINITIONS_DATA", "Broken snapshot - no entry for STATE_DEFINITIONS_DATA");
-    state_definitions_data = valueSlice.ToString();
   }
 
   std::string blockchain_configuration;
@@ -1395,9 +1428,125 @@ state_snapshot_plugin::impl::load_snapshot_manifest(const bfs::path& actualStora
   }
 
   manifestDb->Close();
-  manifestDbPtr.release();
 
-  return std::make_tuple(retVal, extDataIdx, std::move(state_definitions_data), std::move(blockchain_configuration), std::move(plugins), libn);
+  return std::make_tuple(retVal, extDataIdx, std::move(blockchain_configuration), std::move(plugins), libn);
+}
+
+state_snapshot_plugin::impl::snapshot_compatibility_data
+state_snapshot_plugin::impl::load_snapshot_compatibility_data(const bfs::path& actualStoragePath) const
+{
+  bfs::path manifestDbPath(actualStoragePath);
+  manifestDbPath /= "snapshot-manifest";
+
+  hive::chain::raise_fd_limit();
+  ::rocksdb::Options dbOptions;
+  dbOptions.create_if_missing = false;
+
+  /// Read-only mode allows to open just the needed subset of column families.
+  const std::vector<std::pair<std::string, std::string>> entries = {
+    { "IRREVERSIBLE_STATE", "SNAPSHOT_VERSION" },
+    { "STATE_DEFINITIONS_DATA", "STATE_DEFINITIONS_DATA" },
+    { "BLOCKCHAIN_CONFIGURATION", "BLOCKCHAIN_CONFIGURATION" },
+    { "PLUGINS", "PLUGINS" }
+  };
+
+  std::vector<::rocksdb::ColumnFamilyDescriptor> cfDescriptors;
+  cfDescriptors.emplace_back(::rocksdb::kDefaultColumnFamilyName, ::rocksdb::ColumnFamilyOptions());
+  for(const auto& [columnFamily, key] : entries)
+    cfDescriptors.emplace_back(columnFamily, ::rocksdb::ColumnFamilyOptions());
+
+  std::vector<::rocksdb::ColumnFamilyHandle*> cfHandles;
+  std::unique_ptr<::rocksdb::DB> manifestDb;
+  auto status = ::rocksdb::DB::OpenForReadOnly(dbOptions, manifestDbPath.string(), cfDescriptors, &cfHandles, &manifestDb);
+  FC_ASSERT(status.ok(), "Cannot open snapshot manifest-db at path: `${p}'. Error details: `${e}'.", ("p", manifestDbPath.string())("e", status.ToString()));
+
+  std::vector<std::string> values(entries.size());
+  std::vector<::rocksdb::Status> statuses;
+  for(size_t i = 0; i < entries.size(); ++i)
+    statuses.emplace_back(manifestDb->Get(ReadOptions(), cfHandles[i + 1], entries[i].second, &values[i]));
+
+  state_serialization_data stateSerialization;
+  const ::rocksdb::Status stateSerializationStatus = manifestDb->Get(ReadOptions(), cfHandles[2], "STATE_SERIALIZATION_DATA", &stateSerialization.descriptors);
+  const ::rocksdb::Status descriptorVersionStatus =
+    manifestDb->Get(ReadOptions(), cfHandles[2], "STATE_SERIALIZATION_DESCRIPTOR_VERSION", &stateSerialization.descriptor_version);
+
+  for(auto* cfh : cfHandles)
+  {
+    status = manifestDb->DestroyColumnFamilyHandle(cfh);
+    if(status.ok() == false)
+      elog("Cannot destroy column family handle...'. Error details: `${e}'.", ("e", status.ToString()));
+  }
+  manifestDb->Close();
+
+  for(size_t i = 0; i < entries.size(); ++i)
+    FC_ASSERT(statuses[i].ok(), "No entry for ${k}. Probably used old snapshot format (must be regenerated). Error details: `${e}'.",
+      ("k", entries[i].second)("e", statuses[i].ToString()));
+
+  if(values[0] == LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION)
+    return { std::move(values[1]), std::nullopt, std::move(values[2]), std::move(values[3]) };
+
+  FC_ASSERT(values[0] == SNAPSHOT_FORMAT_VERSION, "Snapshot version mismatch - ${f} found, ${e} or ${l} expected.",
+    ("f", values[0])("e", SNAPSHOT_FORMAT_VERSION)("l", LAYOUT_ONLY_SNAPSHOT_FORMAT_VERSION));
+  FC_ASSERT(stateSerializationStatus.ok(), "No entry for STATE_SERIALIZATION_DATA in snapshot of version ${v}. Error details: `${e}'.",
+    ("v", values[0])("e", stateSerializationStatus.ToString()));
+  FC_ASSERT(descriptorVersionStatus.ok(), "No entry for STATE_SERIALIZATION_DESCRIPTOR_VERSION in snapshot of version ${v}. Error details: `${e}'.",
+    ("v", values[0])("e", descriptorVersionStatus.ToString()));
+
+  return { std::move(values[1]), std::move(stateSerialization), std::move(values[2]), std::move(values[3]) };
+}
+
+void state_snapshot_plugin::impl::compare_snapshot_plugins(const std::string& plugins_in_snapshot) const
+{
+  fc::variants plugins_in_snapshot_vector = fc::json::from_string(plugins_in_snapshot, fc::json::format_validation_mode::full).get_array();
+  std::set<std::string> current_plugins = _self.get_app().get_plugins_names();
+  bool snapshot_has_more_plugins = false;
+
+  for (const auto& plugin_from_snapshot_as_variant : plugins_in_snapshot_vector)
+  {
+    const std::string plugin_from_snapshot = plugin_from_snapshot_as_variant.as_string();
+    if (current_plugins.count(plugin_from_snapshot))
+      current_plugins.erase(plugin_from_snapshot);
+    else
+      snapshot_has_more_plugins = true;
+  }
+
+  if (snapshot_has_more_plugins)
+    wlog("Snapshot has more plugins than current hived configuration. Snapshot plugins: ${plugins_in_snapshot}, hived plugins: ${hived_plugins}", (plugins_in_snapshot)("hived_plugins", _self.get_app().get_plugins_names()));
+  else if (!current_plugins.empty())
+    wlog("Snapshot misses plugins: ${current_plugins}. Snapshot plugins: ${plugins_in_snapshot}, hived plugins: ${hived_plugins}", (current_plugins)(plugins_in_snapshot)("hived_plugins", _self.get_app().get_plugins_names()));
+}
+
+bfs::path state_snapshot_plugin::impl::get_snapshot_path(const std::string& snapshotName) const
+{
+  return (_storagePath / snapshotName).lexically_normal();
+}
+
+void state_snapshot_plugin::impl::verify_snapshot_is_loadable(const bfs::path& actualStoragePath)
+{
+  FC_ASSERT(bfs::exists(actualStoragePath), "Snapshot `${n}' does not exist in the snapshot directory: `${d}' or is inaccessible.",
+    ("n", actualStoragePath.filename().string())("d", _storagePath.string()));
+
+  ilog("Verifying that snapshot in the location: `${p}' can be loaded", ("p", actualStoragePath.string()));
+
+  const snapshot_compatibility_data snapshotData = load_snapshot_compatibility_data(actualStoragePath);
+
+  compare_snapshot_plugins(snapshotData.plugins);
+
+  // Snapshot data is (de)serialized field by field, so only its serialization has to match - not memory layout of the objects.
+  if(snapshotData.state_serialization)
+  {
+    // Descriptors produced by other rules are not comparable with the current ones.
+    const std::string currentDescriptorVersion = std::to_string(hive::chain::util::STATE_SERIALIZATION_DESCRIPTOR_VERSION);
+    FC_ASSERT(snapshotData.state_serialization->descriptor_version == currentDescriptorVersion,
+      "State serialization descriptor version mismatch - snapshot describes its state with version ${f}, this build with version ${c}. The snapshot must be regenerated.",
+      ("f", snapshotData.state_serialization->descriptor_version)("c", currentDescriptorVersion));
+    _mainDb.verify_match_of_state_objects_serialization(snapshotData.state_serialization->descriptors);
+  }
+  else
+    _mainDb.verify_match_of_state_objects_definitions(snapshotData.state_definitions);
+  wlog("Snapshot state definitions matches current app version.");
+
+  _mainDb.verify_match_of_blockchain_configuration(snapshotData.blockchain_configuration);
 }
 
 void state_snapshot_plugin::impl::load_snapshot_external_data(const plugin_external_data_index& idx)
@@ -1470,7 +1619,7 @@ void state_snapshot_plugin::impl::prepare_snapshot(const std::string& snapshotNa
   try
   {
   benchmark_dumper dumper;
-  dumper.initialize( "state_snapshot_dump.json" );
+  dumper.initialize();
 
   bfs::path actualStoragePath = _storagePath / snapshotName;
   actualStoragePath = actualStoragePath.lexically_normal();
@@ -1560,53 +1709,24 @@ void state_snapshot_plugin::impl::prepare_snapshot(const std::string& snapshotNa
 
 void state_snapshot_plugin::impl::load_snapshot_impl(const std::string& snapshotName, const hive::chain::open_args& openArgs)
   {
-  bfs::path actualStoragePath = _storagePath / snapshotName;
-  actualStoragePath = actualStoragePath.lexically_normal();
-
-  if(bfs::exists(actualStoragePath) == false)
-    {
-    elog("Snapshot `${n}' does not exist in the snapshot directory: `${d}' or is inaccessible.", ("n", snapshotName)("d", _storagePath.string()));
-    return;
-    }
+  const bfs::path actualStoragePath = get_snapshot_path(snapshotName);
 
   ilog("Trying to access snapshot in the location: `${p}'", ("p", actualStoragePath.string()));
 
   benchmark_dumper dumper;
-  dumper.initialize( "state_snapshot_load.json" );
+  dumper.initialize();
 
   std::shared_ptr<hive::chain::full_block_type> lib;
   auto snapshotManifest = load_snapshot_manifest(actualStoragePath, lib);
 
-  {
-    const std::string& plugins_in_snapshot = std::get<4>(snapshotManifest);
-    fc::variants plugins_in_snapshot_vector = fc::json::from_string(plugins_in_snapshot, fc::json::format_validation_mode::full).get_array();
-    std::set<std::string> current_plugins = _self.get_app().get_plugins_names();
-    bool snapshot_has_more_plugins = false;
+  const std::string& full_loaded_blockchain_configuration_json = std::get<2>(snapshotManifest);
 
-    for (const auto& plugin_from_snapshot_as_variant : plugins_in_snapshot_vector)
-    {
-      const std::string plugin_from_snapshot = plugin_from_snapshot_as_variant.as_string();
-      if (current_plugins.count(plugin_from_snapshot))
-        current_plugins.erase(plugin_from_snapshot);
-      else
-        snapshot_has_more_plugins = true;
-    }
-
-    if (snapshot_has_more_plugins)
-      wlog("Snapshot has more plugins than current hived configuration. Snapshot plugins: ${plugins_in_snapshot}, hived plugins: ${hived_plugins}", (plugins_in_snapshot)("hived_plugins", _self.get_app().get_plugins_names()));
-    else if (!current_plugins.empty())
-      wlog("Snapshot misses plugins: ${current_plugins}. Snapshot plugins: ${plugins_in_snapshot}, hived plugins: ${hived_plugins}", (current_plugins)(plugins_in_snapshot)("hived_plugins", _self.get_app().get_plugins_names()));
-  }
-
-  const std::string& loaded_decoded_type_data = std::get<2>(snapshotManifest);
-  const std::string& full_loaded_blockchain_configuration_json = std::get<3>(snapshotManifest);
-
-  wlog("Snapshot state definitions matches current app version - wiping DB.");
+  wlog("Wiping DB to load the snapshot.");
   _mainDb.close();
   _mainDb.wipe(openArgs.shared_mem_dir);
   _mainDb.pre_open(openArgs);
-  dlog("Updating DB decoded state objects data and blockchain config with data from snapshot.");
-  _mainDb.set_decoded_state_objects_data(loaded_decoded_type_data);
+  dlog("Updating DB blockchain config with data from snapshot.");
+  // Decoded state objects data is not taken from the snapshot: objects are built by this binary, so open() stamps the state with its own definitions.
   _mainDb.set_blockchain_config(full_loaded_blockchain_configuration_json);
   _mainDb.open(openArgs);
 
@@ -1649,7 +1769,9 @@ void state_snapshot_plugin::impl::load_snapshot_impl(const std::string& snapshot
     }
   }
 
-  auto last_irr_block = std::get<5>( snapshotManifest );
+  _mainDb.reset_singleton_cache();
+
+  auto last_irr_block = std::get<4>( snapshotManifest );
 
   _mainDb.set_last_irreversible_block_num( last_irr_block );
   if( lib )
@@ -1688,6 +1810,7 @@ void state_snapshot_plugin::impl::load_snapshot_impl(const std::string& snapshot
   ilog("Validate_invariants finished...");
 
   _mainDb.set_snapshot_loaded();
+  ilog("State snapshot loaded successfully.");
   }
 
 void state_snapshot_plugin::impl::load_snapshot(const std::string& snapshotName, const hive::chain::open_args& openArgs)
@@ -1709,14 +1832,44 @@ void state_snapshot_plugin::impl::process_explicit_snapshot_dump_requests(const 
     }
   }
 
-void state_snapshot_plugin::impl::process_explicit_snapshot_load_requests(const hive::chain::open_args& openArgs)
+void state_snapshot_plugin::impl::verify_snapshot_load_request(const std::string& snapshotName)
   {
-    if(_do_immediate_load)
-    {
-      _self.get_app().notify_status("loading snapshot");
-      load_snapshot(_snapshot_load_name, openArgs);
-      _self.get_app().notify_status("finished loading snapshot");
-    }
+    verify_snapshot_is_loadable(get_snapshot_path(snapshotName));
+  }
+
+void state_snapshot_plugin::impl::process_snapshot_load_request(const std::string& snapshotName, const hive::chain::open_args& openArgs)
+  {
+    _self.get_app().notify_status("loading snapshot");
+    load_snapshot(snapshotName, openArgs);
+    _self.get_app().notify_status("finished loading snapshot");
+  }
+
+std::optional<uint32_t> state_snapshot_plugin::impl::find_snapshot_irreversible_block_num(const std::string& snapshotName) const
+  {
+    const bfs::path manifestDbPath = get_snapshot_path(snapshotName) / "snapshot-manifest";
+    if(bfs::exists(manifestDbPath) == false)
+      return std::nullopt;
+
+    std::vector<::rocksdb::ColumnFamilyDescriptor> cfDescriptors;
+    cfDescriptors.emplace_back(::rocksdb::kDefaultColumnFamilyName, ::rocksdb::ColumnFamilyOptions());
+    cfDescriptors.emplace_back("IRREVERSIBLE_STATE", ::rocksdb::ColumnFamilyOptions());
+
+    std::vector<::rocksdb::ColumnFamilyHandle*> cfHandles;
+    std::unique_ptr<::rocksdb::DB> manifestDb;
+    auto status = ::rocksdb::DB::OpenForReadOnly(::rocksdb::Options(), manifestDbPath.string(), cfDescriptors, &cfHandles, &manifestDb);
+    FC_ASSERT(status.ok(), "Cannot open snapshot manifest-db at path: `${p}'. Error details: `${e}'.", ("p", manifestDbPath.string())("e", status.ToString()));
+
+    std::string value;
+    const ::rocksdb::Status getStatus = manifestDb->Get(ReadOptions(), cfHandles[1], "LAST_IRREVERSIBLE_BLOCK", &value);
+    for(auto* cfh : cfHandles)
+      manifestDb->DestroyColumnFamilyHandle(cfh);
+    manifestDb->Close();
+    FC_ASSERT(getStatus.ok(), "No entry for LAST_IRREVERSIBLE_BLOCK. Error details: `${e}'.", ("e", getStatus.ToString()));
+
+    // The block number is the first member of the serialized irreversible_block_data_type.
+    uint32_t libNum = 0;
+    chainbase::serialization::unpack_from_buffer(libNum, value);
+    return libNum;
   }
 
 state_snapshot_plugin::state_snapshot_plugin()
@@ -1738,6 +1891,10 @@ void state_snapshot_plugin::set_program_options(
   command_line_options.add_options()
     ("load-snapshot", bpo::value<std::string>(),
       "Allows to force immediate snapshot import at plugin startup. All data in state storage are overwritten")
+    ("load-snapshot-if-no-state", bpo::value<std::string>(),
+      std::string("Loads snapshot X unless a complete state already exists; an unfinished load counts as no state. "
+      "When hived refuses to start for a reason a restart cannot fix (snapshot refused, state it cannot open, "
+      "inconsistent state, invalid options) it exits with code " + std::to_string(hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE) + ".").c_str())
     ("dump-snapshot", bpo::value<std::string>(),
       "Allows to force immediate snapshot dump at plugin startup. All data in the snaphsot storage are overwritten")
     ("process-snapshot-threads-num", bpo::value<unsigned>(),

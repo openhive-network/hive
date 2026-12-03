@@ -1,0 +1,213 @@
+# Profile for hive/hive, written by `aidev project scaffold` (#13561).
+#
+# Schema reference: docs/architecture/project-profile.md
+# Onboarding procedure: the `onboard-external-project` skill.
+# Guide: docs/operations/onboarding-an-external-project.md
+#
+# The generator writes a starting point, not a governed answer: every
+# binding below is the command a maintainer said this project runs, and it
+# is reviewed and edited like any other declaration.
+version: 2
+project: hive
+
+gitlab:
+  host: "gitlab.syncad.com"
+  path: "hive/hive"
+  id: 198
+
+# AIDEV integrates into its own branch; people merge it into develop through
+# merge requests (as in hive/haf), so `stable` is omitted and `aidev release`
+# never moves develop or master.
+branches:
+  integration: "aidev/integration"
+  handoff: "develop"
+  # develop is fast-forward only and takes a linear history (doc/git-guidelines.md, #897): the hand-off MR
+  # carries a one-commit-per-change copy of integration (aidev#16344); drop this line for integration's own commits
+  handoff_history: "linear"
+
+# How this project's suites execute (#13892): one kind, stated once.
+environment:
+  kind: "container"
+  # The seed pin (read before a slot resolves); suites run in AIDEV's build of
+  # .aidev/runtime/Dockerfile on the followed base below (.aidev/README.md).
+  image: "registry.gitlab.syncad.com/hive/hive/aidev-tests@sha256:d7b08a2a52a97a8fa4b5e806c9fe2b856cf71db2b56ad1c5846767cb2d8c6c5a"
+  inputs: [".aidev/runtime/Dockerfile", ".aidev/runtime/Dockerfile.dockerignore",
+           "tests/python/hive-local-tools/pyproject.toml", "tests/python/hive-local-tools/poetry.lock",
+           "libraries/plugins/apis/api_generation/api_generation/pyproject.toml",
+           "libraries/plugins/apis/api_generation/api_generation/poetry.lock",
+           "libraries/plugins/apis/api_generation/python_api_package/pyproject.toml"]
+  # The checkout, of which Dockerfile.dockerignore admits only the files the Dockerfile copies.
+  build: {dockerfile: ".aidev/runtime/Dockerfile", context: "."}
+  # CI's build image at CI_BASE_IMAGE_TAG (scripts/ci-helpers/ci_image_tag_vars.yml)
+  base: {image: "registry.gitlab.syncad.com/hive/common-ci-configuration/ci-base-image:pypa_2_28-pg18-6", follow: true}
+
+issues:
+  intake_label: todo
+  taxonomy: ".aidev/labels.yaml"
+  decompose:
+    # `never` is where an external project starts: nothing marks work
+    # approved on this project's behalf until there is a track record.
+    auto_todo: never
+  # Reports about this project's work are filed against this project.
+  watcher_reports: self
+  # Issues live in both GitLab and aidev's internal tracker; a new one still
+  # goes to GitLab unless `--tracker internal` is chosen.
+  tracker:
+    mode: both
+    default: gitlab
+
+# Every check compiles the candidate (hived is C++; nothing runs without a
+# build), so each slot starts with `build`, which shares CI's sccache Redis
+# through this one-service stack. See .aidev/README.md.
+sandbox:
+  compose: ".aidev/sccache-relay.compose.yml"
+  services: [sccache]
+  resource_class: light
+  readiness_timeout: 60
+
+# Verification slots. Each binding is what this project genuinely runs for
+# that slot - never one selection repeated under seven names, which makes
+# seven gates report on the same evidence while claiming to check seven
+# different things.
+#
+# Unbound for now: `static` (CI's only static check is pre-commit over the
+# Python test tools), `system`, and the Python functional tests other than the
+# cli_wallet pattern tests (`full`'s `wallet_patterns`): the rest of test-tools,
+# the 5M block-log fixtures and the fork/colony jobs stay in GitLab CI.
+verification:
+  # quick, canary and coverage declare their memory, as `full` does: the build's
+  # ninja runs one job per HIVE_BUILD_JOB_MEMORY_MB the container leaves it
+  # (.aidev/build-jobs.sh), and a price learnt from the slot's own runs feeds on
+  # itself. A build capped at 2.5 GB runs one job and peaks near 2 GB, which keeps
+  # the cap there: quick built in ~580 s at a 99.8% cache hit rate (#998). Under
+  # 24 GB, 2 GB a job is ~12 jobs (76 s warm), but several heavy chain_test units at
+  # once then went over the cap and were OOM-killed (#1263's quick gate and canary,
+  # 2026-12-01); 2.5 GB a job is 9 jobs, and a cold build (no compiler cache) of the
+  # three slots' shared build step peaked at 19.6 GiB (cgroup memory.peak; 18.4 GiB
+  # anonymous) in 931 s (steem-3, 2026-12-01), so the 24 GB stands with that per-job
+  # figure. That cold build is over quick's 900 s timeout; quick fits it only with
+  # the shared compiler cache.
+  # After the build, chain-smoke and plugin-api run at the same time (one test
+  # process each), ~87 s rather than 19 + 86 s one after the other; the container's
+  # sampled peak stayed under 0.6 GB either way (steem-9, warm build, 2026-11-25).
+  # A list of one suite, as `baseline`'s, because only a suite entry declares `memory`.
+  quick:
+    suites:
+      - name: default
+        adapter: command
+        args: [".aidev/run-checks.sh", "quick", "p2p-load", "build", "chain-smoke,plugin-api"]
+        artifacts: ["test-results/quick/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
+        timeout: 900  # the quick cap; the slot takes ~3-5 min
+        memory: 24g
+  full:
+    suites:
+      # One build, then chain_test and plugin_test at the same time, each split
+      # into parallel processes sharing HIVE_TEST_JOBS (run-checks.sh); witness_tests
+      # (~15 min serially, aidev#15546) runs one process per case. Beside them,
+      # hiveio-api generates and tests the hiveio_api package (CI's
+      # hiveio_api_package, ~30 s) from the build's operations_description.json when
+      # the diff changes the openapi documentation or the generator, and is skipped
+      # otherwise; so is p2p-relay, the three-node large-transaction relay test
+      # (~1 min), unless the diff reaches p2p, the network code or the transaction
+      # size limits (.aidev/p2p-relay-select.sh, .aidev/README.md).
+      # 28g: warm runs peaked at 22-23.6 GB. Under a cap 1.25x above it (35 GiB),
+      # 2 GB a build job is 17 jobs and a cold build peaked at 29 GiB, over the 28g;
+      # 2.5 GB a job is 13 jobs, a cold build peaking at 23 GiB in ~580 s (steem-3,
+      # 2026-11-25), and fewer under a cap at the 28g itself. `baseline` keeps the
+      # same pair.
+      - name: default
+        adapter: command
+        args: [".aidev/run-checks.sh", "full", "build", "chain-tests,plugin-tests,hiveio-api,p2p-relay"]
+        artifacts: ["test-results/full/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}
+        timeout: 1500
+        memory: 28g
+      # The tests/integration scripts the diff selects (.aidev/integration.sh),
+      # beside `default`. Its select skips it, before AIDEV admits it into a
+      # docker slot, when the diff selects no script it can run here; see
+      # .aidev/README.md. The step ends itself by HIVE_INTEGRATION_BUDGET (this
+      # suite's timeout; keep the two equal) and by what is left of the activity's.
+      # The timeout is the most a suite gets: aidev's run_full_tests activity has
+      # 40 min (2400 s, its retry_policy.yaml), and a suite's wall stops 300 s
+      # short of it, so 2100 s. `default` (~10 min, capped at 1500 s) runs beside
+      # this one, not before it, so the slot takes the longer of the two, within
+      # the 2400 s. That fits one image and its scripts (mainnet 650-760 s and the
+      # exchange script's 600 s); when both images and every selected script do
+      # not fit, the plan defers the scripts that do not, by name.
+      - name: integration
+        adapter: command
+        args: [".aidev/run-checks.sh", "full-integration", "integration"]
+        artifacts: ["test-results/full-integration/"]
+        env: {HIVE_AIDEV_INTEGRATION: "1", HIVE_INTEGRATION_BUDGET: "2100"}
+        select: [".aidev/integration-select.sh"]
+        concurrent: true
+        docker: true
+        stack: false
+        timeout: 2100
+        memory: 12g
+      # CI's python_pattern_testnet_tests (the cli_wallet `help`/`gethelp` and output
+      # patterns), after `default`, when the diff changes the wallet's API surface or
+      # the patterns (.aidev/wallet-patterns-select.sh); see .aidev/README.md. A
+      # suite's container keeps no other suite's build, so it builds its own testnet
+      # hived, cli_wallet and get_dev_key: 795 of their 801 compiles are `default`'s,
+      # which its build has just put in the compiler cache, and the other 6 (the
+      # wallet library and the three programs' mains) take 65 s cold at 6 jobs,
+      # peaking at 7.4 GB. With 797 of 801 hits the build took 180 s and the step
+      # 251 s with its ~1 min of tests (steem-3, 2026-12-01); fully warm, ~150 s
+      # (steem-5, steem-2, 2026-11-25). It builds no shared_memory_file_util,
+      # which `default` never compiles: alone 602 s and 11.9 GB cold, it timed the
+      # suite out after a header change (#1269). That cache is reached through the
+      # stack's relay, so the suite cannot be `concurrent` (which takes
+      # `stack: false`), and its 900 s and `default`'s ~10 min (capped at 1500 s)
+      # come out of run_full_tests' 2400 s one after the other. Skipped, not failed,
+      # in an image without the test-tools environment (.aidev/runtime/Dockerfile).
+      - name: wallet_patterns
+        adapter: command
+        args: [".aidev/run-checks.sh", "full-wallet-patterns", "wallet-patterns"]
+        artifacts: ["test-results/full-wallet-patterns/"]
+        select: [".aidev/wallet-patterns-select.sh"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 6 jobs under 16g, as `default` prices them
+        timeout: 900
+        memory: 16g
+  baseline:
+    # The same suite as `full`, run on the base; this slot's wall is sized from
+    # its phase budget, so it takes no `timeout`. A list of one suite, under the
+    # single binding's own name, because only a suite entry declares `memory`.
+    suites:
+      - name: default
+        adapter: command
+        args: [".aidev/run-checks.sh", "baseline", "build", "chain-tests,plugin-tests,hiveio-api,p2p-relay"]
+        artifacts: ["test-results/baseline/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}
+        memory: 28g
+  # The promote gate: the merged candidate builds and its quick tests pass;
+  # every workflow's `full` already ran all of chain_test and plugin_test.
+  canary:
+    suites:
+      - name: default
+        adapter: command
+        args: [".aidev/run-checks.sh", "canary", "build", "chain-smoke,plugin-api"]
+        artifacts: ["test-results/canary/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
+        timeout: 1500
+        memory: 24g
+  # No C++ coverage build: AIDEV runs `coverage` only in the post-implementation
+  # scan, where it checks that the candidate builds and its quick tests pass.
+  coverage:
+    suites:
+      - name: default
+        adapter: command
+        args: [".aidev/run-checks.sh", "coverage", "build", "chain-smoke,plugin-api"]
+        artifacts: ["test-results/coverage/"]
+        env: {HIVE_BUILD_JOB_MEMORY_MB: "2560"}  # 9 jobs under 24g; see above
+        memory: 24g
+
+# Adaptive per-unit test timeouts (docs/operations/adaptive-timeouts.md in aidev):
+# aidev hands each suite AIDEV_TIMEOUTS_FILE and collects AIDEV_TIMEOUTS_OBSERVATIONS;
+# scripts/run_chain_tests_parallel.sh reads and writes them. See .aidev/README.md.
+timeouts:
+  enabled: true
+
+# Capability grants for target-side code. Empty until this project needs one.
+capabilities: []

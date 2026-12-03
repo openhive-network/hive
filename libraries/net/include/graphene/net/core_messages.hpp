@@ -70,6 +70,28 @@ namespace graphene { namespace net {
       }
   };
 
+  /**
+   * The hasher of every hashed container or index keyed by item ids (item_hash_t, item_id, block or transaction
+   * ids) in the p2p code.  Those ids come from peers, and std::hash<fc::ripemd160> is just an id's first 8 bytes,
+   * so a peer could send any number of ids that land in one bucket and make each lookup scan them all.  This is
+   * SipHash-1-3 over the whole id, keyed once per process with random bytes, so a peer can't choose ids that collide.
+   */
+  struct p2p_item_hash
+  {
+    size_t operator()(const item_hash_t& hash) const;
+    size_t operator()(const item_id& item) const;
+  };
+
+  /**
+   * The hasher of the peer database's endpoint index.  Peers tell us endpoints, and std::hash<fc::ip::endpoint> is
+   * computable from the endpoint alone; this is SipHash-1-3 over the address family, address and port under the
+   * per-process key of p2p_item_hash.  Bucket order is process-specific, so such an index is only searched.
+   */
+  struct p2p_endpoint_hash
+  {
+    size_t operator()(const fc::ip::endpoint& endpoint) const;
+  };
+
   enum core_message_type_enum
   {
     trx_message_type                                    = 1000,
@@ -98,6 +120,7 @@ namespace graphene { namespace net {
     address_message_type                                = 5020,
     check_firewall_message_type                         = 5021,
     check_firewall_reply_message_type                   = 5022,
+    item_busy_message_type                              = 5023,
     core_message_type_last                              = 5099
   };
 
@@ -225,6 +248,23 @@ namespace graphene { namespace net {
     {}
   };
 
+  /**
+   * The answer to a request for a transaction the peer has but won't queue now, because the replies already waiting
+   * for its send queue to us are at their limit: ask again later.  Sent only to a node that says in its hello that it
+   * understands it (GRAPHENE_NET_HELLO_UNDERSTANDS_ITEM_BUSY); others are answered item_not_available
+   */
+  struct item_busy_message
+  {
+    static const core_message_type_enum type;
+
+    item_id requested_item;
+
+    item_busy_message() {}
+    item_busy_message(const item_id& requested_item) :
+      requested_item(requested_item)
+    {}
+  };
+
   //////////////////////////////////////////////////////////////////////////////
   // Legacy message types (IPv4-only wire format, using legacy_address/legacy_endpoint)
   //////////////////////////////////////////////////////////////////////////////
@@ -313,7 +353,10 @@ namespace graphene { namespace net {
                                      not_accepting_connections,
                                      blocked,
                                      invalid_hello_message,
-                                     client_too_old };
+                                     client_too_old,
+                                     /// the node holds its limit of connections to the peer's host; the dialer counts it
+                                     /// as a failed attempt and backs off, as an older node does with any code it doesn't know
+                                     too_many_connections_from_host };
 
   struct legacy_connection_rejected_message
   {
@@ -545,6 +588,28 @@ namespace graphene { namespace net {
     std::vector<current_connection_data> current_connections;
   };
 
+  /**
+   * Checks the payload of a hello_message (@p legacy false) or legacy_hello_message (@p legacy true) without
+   * decoding it: at most GRAPHENE_NET_MAXIMUM_HELLO_MESSAGE_SIZE bytes, no string (user_agent, a user_data key or
+   * value) declaring more bytes than follow, and user_data with at most GRAPHENE_NET_MAXIMUM_HELLO_USER_DATA_ENTRIES
+   * entries whose values are all scalars.  Returns nullptr if the payload passes, otherwise what is wrong with it.
+   * Bytes after user_data are not looked at, as decoding ignores them too.
+   */
+  const char* find_hello_payload_problem(const std::vector<char>& payload, bool legacy);
+
+  /**
+   * Whether the length or element count @p payload starts with (fc's unsigned_int) is readable and no larger than
+   * the bytes after it could hold at @p minimum_element_size bytes an element
+   */
+  bool leading_count_fits(const std::vector<char>& payload, size_t minimum_element_size);
+
+  /**
+   * Reads the reason (its first GRAPHENE_NET_MAXIMUM_CLOSING_REASON_LENGTH bytes) and closing_due_to_error of a
+   * closing_connection_message payload, without decoding the exception that follows; error is left empty.  Empty if
+   * the reason or the flag can't be read.
+   */
+  fc::optional<closing_connection_message> read_closing_connection_message(const std::vector<char>& payload);
+
 } } // graphene::net
 
 FC_REFLECT_ENUM( graphene::net::core_message_type_enum,
@@ -574,6 +639,7 @@ FC_REFLECT_ENUM( graphene::net::core_message_type_enum,
                  (address_message_type)
                  (check_firewall_message_type)
                  (check_firewall_reply_message_type)
+                 (item_busy_message_type)
                  (core_message_type_last) )
 
 //FC_REFLECT( graphene::net::trx_message, (full_transaction) )        // explicit serialization
@@ -590,6 +656,7 @@ FC_REFLECT( graphene::net::fetch_blockchain_item_ids_message, (item_type)
 FC_REFLECT( graphene::net::fetch_items_message, (item_type)
                                            (items_to_fetch) )
 FC_REFLECT( graphene::net::item_not_available_message, (requested_item) )
+FC_REFLECT( graphene::net::item_busy_message, (requested_item) )
 
 // Legacy messages (IPv4-only wire format)
 FC_REFLECT( graphene::net::legacy_hello_message, (user_agent)
@@ -619,7 +686,8 @@ FC_REFLECT_ENUM(graphene::net::rejection_reason_code, (unspecified)
                                                  (not_accepting_connections)
                                                  (blocked)
                                                  (invalid_hello_message)
-                                                 (client_too_old))
+                                                 (client_too_old)
+                                                 (too_many_connections_from_host))
 
 FC_REFLECT( graphene::net::legacy_connection_rejected_message, (user_agent)
                                                           (core_protocol_version)
@@ -690,17 +758,3 @@ FC_REFLECT(graphene::net::get_current_connections_reply_message, (upload_rate_on
                                                             (download_rate_one_hour)
                                                             (current_connections))
 
-#include <unordered_map>
-#include <fc/crypto/city.hpp>
-#include <fc/crypto/sha224.hpp>
-namespace std
-{
-    template<>
-    struct hash<graphene::net::item_id>
-    {
-       size_t operator()(const graphene::net::item_id& item_to_hash) const
-       {
-          return fc::city_hash_size_t((char*)&item_to_hash, sizeof(item_to_hash));
-       }
-    };
-}

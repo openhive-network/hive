@@ -89,11 +89,21 @@ inline comment_object::comment_object( uint64_t _id, const comment_id_type& _par
 {
 }
 
-inline comment_object::author_and_permlink_hash_type comment_object::compute_author_and_permlink_hash(
-  account_id_type author_account_id, const std::string& permlink )
+/**
+  * The key is a ripemd160 of author id and permlink, but the author chooses the permlink, so it can be searched for keys
+  * that share their leading bytes. The whole key is therefore hashed again under a random seed of the hasher
+  * (see util::seeded_hash): bucket order differs between nodes, and an index using it may only be searched, never iterated.
+  */
+struct author_and_permlink_hash_hasher
 {
-  return fc::ripemd160::hash( permlink + "@" + std::to_string( author_account_id ) );
-}
+  size_t operator()( const comment_object::author_and_permlink_hash_type& key )const
+  {
+    return static_cast< size_t >( _hash( key._hash, sizeof( key._hash ) ) );
+  }
+
+private:
+  util::seeded_hash _hash;
+};
   
 /*
   Helper class related to `comment_object` - members needed for payout calculation.

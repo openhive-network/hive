@@ -21,6 +21,7 @@
 #include <fc/interprocess/signals.hpp>
 #include <fc/git_revision.hpp>
 #include <fc/stacktrace.hpp>
+#include <fc/locale.hpp>
 
 #include <boost/exception/diagnostic_information.hpp>
 #include <boost/program_options.hpp>
@@ -81,6 +82,9 @@ void info(const hive::protocol::chain_id_type& chainId)
 
 int main( int argc, char** argv )
 {
+  // First, before any thread starts. hived writes what it changed to its log once logging is configured.
+  const std::string locale_fallback = fc::sanitize_locale_environment( false );
+
   try
   {
     appbase::application theApp;
@@ -140,6 +144,9 @@ int main( int argc, char** argv )
 
     theApp.load_logging_config();
 
+    if( !locale_fallback.empty() )
+      wlog( "${message}", ( "message", locale_fallback ) );
+
     try
     {
       auto& chainPlugin = theApp.get_plugin<hive::plugins::chain::chain_plugin>();
@@ -164,7 +171,19 @@ int main( int argc, char** argv )
 
     if( theApp.is_interrupt_request() ) return 0;
 
-    theApp.startup();
+    try
+    {
+      theApp.startup();
+    }
+    catch( const fc::exception& e )
+    {
+      if( !theApp.get_plugin<hive::plugins::chain::chain_plugin>().startup_refused() )
+        throw;
+      elog( e.to_detail_string() );
+      elog( "hived refused to start; a restart will not change that. Exiting with code ${c}.",
+        ( "c", hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE ) );
+      return hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE;
+    }
     theApp.notify_status("chain API ready");
 
     if( theApp.is_interrupt_request() ) return 0;

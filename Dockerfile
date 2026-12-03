@@ -8,8 +8,8 @@ ARG BUILD_IMAGE_TAG
 ARG IMAGE_TAG_PREFIX
 # CI base image for build stage - must be at top level for FROM to see it.
 # Pinned to the published ci-base-image version tag that ships the aarch64 cross toolchain +
-# preinstalled aarch64 RocksDB (hive/common-ci-configuration!377).
-ARG CI_BASE_IMAGE=registry.gitlab.syncad.com/hive/common-ci-configuration/ci-base-image:pypa_2_28-pg18-5
+# preinstalled aarch64 RocksDB (hive/common-ci-configuration!377) and sccache 0.19.0.
+ARG CI_BASE_IMAGE=registry.gitlab.syncad.com/hive/common-ci-configuration/ci-base-image:pypa_2_28-pg18-6
 
 # Runtime base for the final `instance` image. Default: the pre-published, commit-tagged
 # minimal-runtime image (x86_64 fast path). Multiarch builds pass
@@ -76,6 +76,10 @@ ENV HIVE_CONVERTER_BUILD=${HIVE_CONVERTER_BUILD}
 ARG HIVE_LINT=OFF
 ENV HIVE_LINT=${HIVE_LINT}
 
+# ON builds the shared-library variant: thin executables in /home/hived/bin and their libraries in /home/hived/bin/lib.
+ARG HIVE_BUILD_SHARED_LIBS=OFF
+ENV HIVE_BUILD_SHARED_LIBS=${HIVE_BUILD_SHARED_LIBS}
+
 ARG HIVE_SUBDIR=.
 ENV HIVE_SUBDIR=${HIVE_SUBDIR}
 
@@ -98,6 +102,10 @@ RUN <<-EOF
     unset SCCACHE_REDIS
   fi
 
+  # Cache keys relative to the source and build roots, so this build shares the compiler cache
+  # with builds of the same sources at other paths (AIDEV's checks, hive built as a submodule).
+  export SCCACHE_BASEDIRS="$(realpath -e "/home/hived/source/${HIVE_SUBDIR}"):/home/hived/build"
+
   INSTALLATION_DIR="/home/hived/bin"
   sudo mkdir -p "${INSTALLATION_DIR}"
   sudo chown hived:users "${INSTALLATION_DIR}"
@@ -111,10 +119,21 @@ RUN <<-EOF
     CROSS_ARGS+=( --cross-root="${CROSS_ROOT}" )
   fi
 
+  # The shared-library variant links Boost's shared libraries, which ci-base-image does not ship.
+  if [ "${HIVE_BUILD_SHARED_LIBS}" = "ON" ]; then
+    ./source/${HIVE_SUBDIR}/scripts/install_shared_boost.sh
+  fi
+
+  # Precompiled headers are disabled: a fresh container has no sccache preprocessor-mode manifests, so sccache
+  # keys the PCH by preprocessed output and serves a stale .gch after a comment-only change in a #pragma once
+  # header it contains (e.g. fc/filesystem.hpp) - GCC then sees the changed header as a different file and
+  # includes it again, failing with "redefinition of class ..." in every hive_chain file that is not a cache hit.
   ./source/${HIVE_SUBDIR}/scripts/build.sh --source-dir="./source/${HIVE_SUBDIR}" --binary-dir="./build" \
   --cmake-arg="-DBUILD_HIVE_TESTNET=${BUILD_HIVE_TESTNET}" \
   --cmake-arg="-DHIVE_CONVERTER_BUILD=${HIVE_CONVERTER_BUILD}" \
   --cmake-arg="-DHIVE_LINT=${HIVE_LINT}" \
+  --cmake-arg="-DHIVE_BUILD_SHARED_LIBS=${HIVE_BUILD_SHARED_LIBS}" \
+  --cmake-arg="-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON" \
   "${CROSS_ARGS[@]}" \
   --flat-binary-directory="${INSTALLATION_DIR}" \
   --clean-after-build
@@ -178,10 +197,11 @@ RUN mkdir -p /home/hived/bin && \
     mkdir /home/hived/datadir && \
     chown -Rc hived:users /home/hived/
 
+# The directory, not /home/hived/bin/*: COPY would flatten the shared variant's lib/ into bin/.
 COPY --from=build --chown=hived:users \
-    /home/hived/bin/*  /home/hived/bin/
+    /home/hived/bin/  /home/hived/bin/
 
-COPY --from=build --chown=hived:users /home/hived/source/${HIVE_SUBDIR}/doc/example_config.ini /home/hived/datadir/example_config.ini
+COPY --from=build --chown=hived:users /home/hived/source/${HIVE_SUBDIR}/contrib/example-exchange-config.ini /home/hived/datadir/example-exchange-config.ini
 
 COPY --from=build --chown=hived:users /home/hived/source/${HIVE_SUBDIR}/scripts /home/hived/scripts
 

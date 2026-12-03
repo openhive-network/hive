@@ -4,8 +4,12 @@
 #include <hive/chain/block_log.hpp>
 #include <hive/chain/block_log_wrapper.hpp>
 #include <hive/chain/block_storage_interface.hpp>
+#include <hive/chain/database_exceptions.hpp>
+#include <hive/chain/recent_block_ids.hpp>
 #include <hive/plugins/state_snapshot/state_snapshot_plugin.hpp>
 #include <hive/plugins/block_api/block_api.hpp>
+
+#include <fc/bitutil.hpp>
 
 #include "../db_fixture/hived_fixture.hpp"
 
@@ -1367,6 +1371,59 @@ BOOST_AUTO_TEST_CASE( snapshot_replay_pruned_to_pruned )
   }
 }
 
+// Loads snapshot over 5 full parts of unpruned log, then makes the node create 6th part
+// and checks which part files are left on disk.
+void post_snapshot_rollover_prunes_parts( int target_block_storage, uint32_t lowest_kept_part_number )
+{
+  const uint32_t extended_block_count = 5*BLOCKS_IN_SPLIT_BLOCK_LOG_FILE;
+  const uint32_t head_part_number = 6;
+
+  auto no_processing = [](const fc::path& data_dir){};
+
+  auto post_load_processor = [&](hived_fixture& fixture){
+    BOOST_REQUIRE_EQUAL( extended_block_count, fixture.db->get_last_irreversible_block_num() );
+
+    // Push the log a few blocks into a new (6th) part.
+    for( int i = 0; i < 5; ++i )
+      fixture.generate_block();
+    BOOST_REQUIRE_EQUAL( extended_block_count +5, fixture.db->get_last_irreversible_block_num() );
+
+    fc::path data_dir = fixture.get_data_dir();
+    for( uint32_t part_number = 1; part_number <= head_part_number; ++part_number )
+    {
+      const bool expected = part_number >= lowest_kept_part_number;
+      BOOST_CHECK_MESSAGE( fc::exists( get_block_log_part_path( data_dir, part_number ) ) == expected,
+        "Part " << part_number << ( expected ? " missing" : " not pruned" ) );
+      BOOST_CHECK_MESSAGE( fc::exists( get_block_log_part_path( data_dir, part_number ) +
+        block_log_file_name_info::_artifacts_extension ) == expected,
+        "Artifacts of part " << part_number << ( expected ? " missing" : " not pruned" ) );
+    }
+    BOOST_REQUIRE( fixture.get_chain_plugin().block_reader().get_block_by_number( extended_block_count +5 ) );
+  };
+
+  post_snapshot_replay_block_storage_switch( MAX_FILES_OF_SPLIT_BLOCK_LOG /*initial_block_storage*/,
+                                             target_block_storage,
+                                             no_processing,
+                                             no_processing,
+                                             post_load_processor,
+                                             extended_block_count );
+}
+
+BOOST_AUTO_TEST_CASE( snapshot_rollover_prunes_parts_left_before_load )
+{
+  try {
+    ilog( "Verify that first part rollover after snapshot load prunes all parts older than configured." );
+
+    post_snapshot_rollover_prunes_parts( 1 /*target_block_storage*/, 5 /*lowest_kept_part_number*/ );
+    post_snapshot_rollover_prunes_parts( 2 /*target_block_storage*/, 4 /*lowest_kept_part_number*/ );
+    post_snapshot_rollover_prunes_parts( MAX_FILES_OF_SPLIT_BLOCK_LOG /*target_block_storage*/,
+                                         1 /*lowest_kept_part_number*/ );
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
 /**
  * Tests for the allow_artifacts_regeneration parameter added to block_log open chain.
  * See: https://gitlab.syncad.com/hive/hive/-/issues/817
@@ -1468,7 +1525,7 @@ BOOST_AUTO_TEST_CASE( allow_artifacts_regeneration_false_opens_existing_block_lo
 
     BOOST_REQUIRE( fc::exists( log_path ) );
 
-    // Reopen with allow_artifacts_regeneration=false, read_only=true — should succeed
+    // Reopen with allow_artifacts_regeneration=false, read_only=true - should succeed
     // on existing file with valid artifacts.
     {
       block_log log( app );
@@ -1566,7 +1623,7 @@ BOOST_AUTO_TEST_CASE( allow_artifacts_regeneration_false_suppresses_artifacts_au
     fc::remove( artifacts_path );
     BOOST_REQUIRE( !fc::exists( artifacts_path ) );
 
-    // Reopen with allow_artifacts_regeneration=false — should throw because artifacts are
+    // Reopen with allow_artifacts_regeneration=false - should throw because artifacts are
     // missing and auto-repair is suppressed.
     {
       block_log log( app );
@@ -1626,7 +1683,7 @@ BOOST_AUTO_TEST_CASE( allow_artifacts_regeneration_true_recreates_missing_artifa
     fc::remove( artifacts_path );
     BOOST_REQUIRE( !fc::exists( artifacts_path ) );
 
-    // Reopen with allow_artifacts_regeneration=true — should succeed and recreate artifacts.
+    // Reopen with allow_artifacts_regeneration=true - should succeed and recreate artifacts.
     {
       block_log log( app );
       log.open_and_init( log_path,
@@ -1648,6 +1705,195 @@ BOOST_AUTO_TEST_CASE( allow_artifacts_regeneration_true_recreates_missing_artifa
 
       log.close();
     }
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+/// Generates @p count blocks and returns the ids of all blocks by block number; once pruned, they
+/// can't be read. Timestamps of the generated blocks are put in @p times.
+std::map<uint32_t, block_id_type> generate_blocks_remembering_ids( hived_fixture& fixture, uint32_t count,
+  std::map<uint32_t, fc::time_point_sec>& times )
+{
+  std::map<uint32_t, block_id_type> ids;
+  for( uint32_t block_num = 1; block_num <= fixture.db->head_block_num(); ++block_num )
+    ids[ block_num ] = fixture.get_block_reader().find_block_id_for_num( block_num );
+  for( uint32_t i = 0; i < count; ++i )
+  {
+    fixture.generate_block();
+    ids[ fixture.db->head_block_num() ] = fixture.db->head_block_id();
+    times[ fixture.db->head_block_num() ] = fixture.db->head_block_time();
+  }
+  return ids;
+}
+
+/// Requires @p list to be the ids of all blocks from @p first_block_num up to the head block.
+void require_ids_up_to_head( const std::vector<block_id_type>& list, uint32_t first_block_num,
+                             const std::map<uint32_t, block_id_type>& ids, uint32_t head_block_num )
+{
+  BOOST_REQUIRE_EQUAL( list.size(), head_block_num - first_block_num + 1 );
+  for( uint32_t i = 0; i < list.size(); ++i )
+  {
+    BOOST_REQUIRE_EQUAL( hive::protocol::block_header::num_from_id( list[i] ), first_block_num + i );
+    BOOST_REQUIRE( list[i] == ids.at( first_block_num + i ) );
+  }
+}
+
+BOOST_AUTO_TEST_CASE( get_block_ids_with_pruned_block_log )
+{
+  try {
+    ilog( "Testing that the list of block ids for a peer never contains blocks that were pruned." );
+
+    // Split 1 keeps only the part before the head part, so the 1st and 2nd parts are gone by now.
+    const uint32_t block_count = 3 * BLOCKS_IN_SPLIT_BLOCK_LOG_FILE + 50;
+    const uint32_t limit = 10000;
+
+    for( int block_log_split : { LEGACY_SINGLE_FILE_BLOCK_LOG, 1, 0 } )
+    {
+      ilog( "block-log-split = ${block_log_split}", (block_log_split) );
+      hived_fixture fixture( true /*remove blockchain*/ );
+      INIT_FIXTURE_1( "block-log-split", std::to_string( block_log_split ) );
+
+      std::map<uint32_t, fc::time_point_sec> times;
+      const std::map<uint32_t, block_id_type> ids = generate_blocks_remembering_ids( fixture, block_count, times );
+      const uint32_t head_block_num = fixture.db->head_block_num();
+      const uint32_t lib = fixture.db->get_last_irreversible_block_num();
+      const block_read_i& block_reader = fixture.get_block_reader();
+      const uint32_t tail = block_reader.get_tail_block_num();
+
+      if( block_log_split == LEGACY_SINGLE_FILE_BLOCK_LOG )
+      {
+        BOOST_REQUIRE_EQUAL( tail, 1u );
+      }
+      else
+      {
+        if( block_log_split == 0 ) // only the last irreversible block is kept
+          BOOST_REQUIRE_EQUAL( tail, lib );
+        else // first block of the part before the one holding last irreversible block
+          BOOST_REQUIRE_EQUAL( tail, ( ( lib - 1 ) / BLOCKS_IN_SPLIT_BLOCK_LOG_FILE - 1 ) * BLOCKS_IN_SPLIT_BLOCK_LOG_FILE + 1 );
+        BOOST_REQUIRE( block_reader.get_block_by_number( tail ) );
+        BOOST_REQUIRE_THROW( block_reader.get_block_by_number( tail - 1 ), fc::assert_exception );
+      }
+
+      uint32_t remaining_item_count = 0;
+      // A peer without blocks needs the chain from block 1, which only a full block log has.
+      if( tail == 1 )
+      {
+        require_ids_up_to_head( block_reader.get_block_ids( {}, remaining_item_count, limit ), 1, ids, head_block_num );
+        BOOST_REQUIRE_EQUAL( remaining_item_count, 0u );
+      }
+      else
+      {
+        BOOST_REQUIRE_THROW( block_reader.get_block_ids( {}, remaining_item_count, limit ), internal_peer_needs_pruned_blocks );
+        // old nodes send a synopsis containing the empty id instead of an empty one
+        BOOST_REQUIRE_THROW( block_reader.get_block_ids( { block_id_type() }, remaining_item_count, limit ),
+                             internal_peer_needs_pruned_blocks );
+        // A peer whose newest blocks are older than our tail gets no list, as if it was on another
+        // fork; the p2p layer compares block numbers to decide (peer_needs_blocks_we_pruned).
+        BOOST_REQUIRE_THROW( block_reader.get_block_ids( { ids.at( tail / 2 ) }, remaining_item_count, limit ),
+                             internal_peer_is_on_an_unreachable_fork );
+        BOOST_REQUIRE_THROW( block_reader.get_block_ids( { ids.at( tail - 2 ) }, remaining_item_count, limit ),
+                             internal_peer_is_on_an_unreachable_fork );
+      }
+
+      // A peer that has the tail block can be served.
+      require_ids_up_to_head( block_reader.get_block_ids( { ids.at( tail ) }, remaining_item_count, limit ), tail,
+                              ids, head_block_num );
+      BOOST_REQUIRE_EQUAL( remaining_item_count, 0u );
+
+      // p2p also needs timestamps of the blocks it knows a peer has (see p2p_plugin_impl::get_block_time)
+      BOOST_REQUIRE( block_reader.fetch_block_time_by_id( ids.at( head_block_num ) ) == times.at( head_block_num ) );
+      BOOST_REQUIRE( block_reader.fetch_block_time_by_id( ids.at( lib ) ) == times.at( lib ) );
+
+      // The synopsis we send a peer may have to start at an irreversible block. A block log has
+      // them all, a node keeping only the last irreversible block remembers ids and timestamps of
+      // recent ones.
+      const block_id_type old_block_id = ids.at( lib / 2 );
+      block_id_type block_id_on_other_fork = old_block_id;
+      block_id_on_other_fork._hash[4] ^= 1; // same block number
+      if( block_log_split == 1 ) // the part with that block is gone
+      {
+        BOOST_REQUIRE( !block_reader.is_known_block( old_block_id ) );
+        BOOST_REQUIRE( !block_reader.fetch_block_time_by_id( old_block_id ) );
+        BOOST_REQUIRE_THROW( block_reader.find_block_id_for_num( lib / 2 ), fc::key_not_found_exception );
+        BOOST_REQUIRE_THROW( block_reader.get_blockchain_synopsis( old_block_id, 0 ),
+                             internal_synopsis_reference_point_pruned );
+        BOOST_REQUIRE_THROW( block_reader.get_blockchain_synopsis( block_id_on_other_fork, 0 ),
+                             internal_synopsis_reference_point_pruned );
+        BOOST_REQUIRE_THROW( block_reader.get_block_ids( { ids.at( tail - 1 ) }, remaining_item_count, limit ),
+                             internal_peer_is_on_an_unreachable_fork );
+      }
+      else
+      {
+        BOOST_REQUIRE( block_reader.is_known_block( old_block_id ) );
+        BOOST_REQUIRE( !block_reader.is_known_block( block_id_on_other_fork ) );
+        BOOST_REQUIRE( block_reader.fetch_block_time_by_id( old_block_id ) == times.at( lib / 2 ) );
+        BOOST_REQUIRE( !block_reader.fetch_block_time_by_id( block_id_on_other_fork ) );
+        BOOST_REQUIRE( block_reader.find_block_id_for_num( lib / 2 ) == old_block_id );
+        const std::vector<block_id_type> synopsis = block_reader.get_blockchain_synopsis( old_block_id, 0 );
+        BOOST_REQUIRE_EQUAL( synopsis.size(), 1u );
+        BOOST_REQUIRE( synopsis.front() == old_block_id );
+        BOOST_REQUIRE_THROW( block_reader.get_blockchain_synopsis( block_id_on_other_fork, 0 ),
+                             internal_peer_is_on_an_unreachable_fork );
+      }
+      if( block_log_split == 0 )
+      {
+        // A peer one block behind our tail only needs blocks we have.
+        require_ids_up_to_head( block_reader.get_block_ids( { ids.at( tail - 1 ) }, remaining_item_count, limit ),
+                                tail - 1, ids, head_block_num );
+        BOOST_REQUIRE_EQUAL( remaining_item_count, 0u );
+      }
+    }
+
+  } catch (fc::exception& e) {
+    edump((e.to_detail_string()));
+    throw;
+  }
+}
+
+BOOST_AUTO_TEST_CASE( recent_block_ids_keep_newest )
+{
+  try {
+    ilog( "Testing that only ids of the newest blocks are remembered." );
+
+    // the number of a block is in the first 4 bytes of its id (see block_header::num_from_id)
+    const auto make_id = []( uint32_t block_num )
+    {
+      block_id_type id;
+      id._hash[0] = fc::endian_reverse_u32( block_num );
+      id._hash[1] = 0x12345678;
+      return id;
+    };
+
+    const auto make_time = []( uint32_t block_num )
+    {
+      return fc::time_point_sec( HIVE_BLOCK_INTERVAL * block_num );
+    };
+
+    recent_block_ids recent( 4 );
+    BOOST_REQUIRE( !recent.find( 0 ) );
+    BOOST_REQUIRE( !recent.find( 1 ) );
+
+    for( uint32_t block_num = 1; block_num <= 6; ++block_num )
+      recent.remember( make_id( block_num ), make_time( block_num ) );
+    for( uint32_t block_num = 3; block_num <= 6; ++block_num )
+    {
+      const auto recent_block = recent.find( block_num );
+      BOOST_REQUIRE( recent_block );
+      BOOST_REQUIRE( recent_block->id == make_id( block_num ) );
+      BOOST_REQUIRE( recent_block->timestamp == make_time( block_num ) );
+    }
+    // overwritten by newer blocks
+    BOOST_REQUIRE( !recent.find( 1 ) );
+    BOOST_REQUIRE( !recent.find( 2 ) );
+    // not seen yet, although their places are taken
+    BOOST_REQUIRE( !recent.find( 7 ) );
+    BOOST_REQUIRE( !recent.find( 10 ) );
+    BOOST_REQUIRE( !recent.find( 0 ) );
+
+    recent.clear();
+    BOOST_REQUIRE( !recent.find( 6 ) );
   } catch (fc::exception& e) {
     edump((e.to_detail_string()));
     throw;

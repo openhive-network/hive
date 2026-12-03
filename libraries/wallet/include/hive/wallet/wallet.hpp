@@ -1401,7 +1401,8 @@ class wallet_api
     fc::signal<void(bool)> lock_changed;
 
     /**
-    *  Delegate Rc
+    *  Delegate Rc. Since HF29 the transaction contains delegate_rc_operation,
+    *  before HF29 the operation is embedded in custom_json_operation with id "rc".
     *
     *  @param from The source account
     *  @param delegatees The destination accounts
@@ -1411,7 +1412,7 @@ class wallet_api
     wallet_signed_transaction delegate_rc(
           const account_name_type& from,
           const flat_set<account_name_type>& delegatees,
-          int64_t max_rc,
+          fc::variant max_rc,
           bool broadcast );
 
 

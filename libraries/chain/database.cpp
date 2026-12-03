@@ -6,17 +6,20 @@
 #include <hive/protocol/hbd_interest.hpp>
 
 #include <hive/chain/external_storage/comments_handler.hpp>
+#include <hive/chain/external_storage/comment_lookup_path.hpp>
 #include <hive/chain/external_storage/fd_budget.hpp>
 #include <hive/chain/notifications.hpp>
 
 #include <hive/chain/detail/state/account_object_multiindex.hpp>
 #include <hive/chain/detail/state/block_summary_object_multiindex.hpp>
 #include <hive/chain/detail/state/global_property_object_multiindex.hpp>
+#include <hive/chain/detail/state/state_stamp_data_object_multiindex.hpp>
 #include <hive/chain/detail/state/witness_objects.hpp>
 #include <hive/chain/detail/state/hardfork_property_object.hpp>
 #include <hive/chain/block_write_interface.hpp>
 #include <hive/chain/compound.hpp>
 #include <hive/chain/database.hpp>
+#include <hive/chain/database_authority_getter.hpp>
 #include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/db_with.hpp>
 #include <hive/chain/irreversible_block_data.hpp>
@@ -42,6 +45,7 @@
 #include <hive/chain/util/impacted.hpp>
 
 #include <hive/chain/rc/rc_objects.hpp>
+#include <hive/chain/rc/rc_objects_multiindex.hpp>
 
 #include <fc/uint128.hpp>
 
@@ -57,6 +61,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <stdlib.h>
 
 long next_hf_time()
@@ -158,8 +163,23 @@ void database::pre_open( const open_args& args )
                                                 []( const std::string& message ){ wlog( message.c_str() ); }
                                               );
     ilog("Opening/creating shared memory from ${path}", ("path", args.shared_mem_dir.generic_string()));
-    chainbase::database::open( args.shared_mem_dir, args.chainbase_flags, args.shared_file_size, args.database_cfg, &environment_extension );
+    try
+    {
+      // open() completes the creation: until then, a start finds the state it leaves incomplete and refuses it
+      chainbase::database::open( args.shared_mem_dir, args.chainbase_flags | chainbase::database::track_creation,
+        args.shared_file_size, args.database_cfg, &environment_extension );
+    }
+    catch( const chainbase::incomplete_state& e )
+    {
+      FC_THROW_EXCEPTION( shm_state_definitions_mismatch_exception, "${what}", ( "what", e.what() ) );
+    }
+    reset_singleton_cache();
     initialize_irreversible_storage();
+  }
+  catch( const shm_state_definitions_mismatch_exception& )
+  {
+    // a state this build cannot use is refused by the caller, which reports it once (hived refuses to start)
+    throw;
   }
   FC_CAPTURE_LOG_AND_RETHROW( (args.data_dir)(args.shared_mem_dir)(args.shared_file_size) )
 }
@@ -173,6 +193,15 @@ void database::open( const open_args& args )
     _block_writer->on_state_independent_data_initialized();
     load_state_initial_data(args);
     verify_match_of_blockchain_configuration();
+    complete_creation();
+  }
+  catch( const shm_state_definitions_mismatch_exception& )
+  {
+    throw; // refused by the caller, as in pre_open
+  }
+  catch( const blockchain_config_mismatch_exception& )
+  {
+    throw; // refused by the caller, as in pre_open
   }
   FC_CAPTURE_LOG_AND_RETHROW( (args.data_dir)(args.shared_mem_dir)(args.shared_file_size) )
 }
@@ -182,8 +211,21 @@ void database::initialize_state_independent_data(const open_args& args)
   _my->create_new_decoded_types_data_storage();
   _my->_decoded_types_data_storage->register_new_type<irreversible_block_data_type>();
 
-  initialize_indexes();
-  get_comments_handler().open();
+  try
+  {
+    initialize_indexes();
+    set_may_have_removed_proposals();
+    get_comments_handler().open();
+  }
+  catch( const chainbase::container_layout_mismatch& e )
+  {
+    // refused like other state laid out by another build, which chain_plugin reports as a refused startup
+    FC_THROW_EXCEPTION( shm_state_definitions_mismatch_exception, "${what}", ( "what", e.what() ) );
+  }
+  catch( const chainbase::index_set_mismatch& e )
+  {
+    FC_THROW_EXCEPTION( shm_state_definitions_mismatch_exception, "${what}", ( "what", e.what() ) );
+  }
   verify_match_of_state_objects_definitions_from_shm();
   initialize_evaluators();
 
@@ -196,11 +238,6 @@ void database::initialize_state_independent_data(const open_args& args)
   }
 
   _benchmark_dumper.set_enabled(args.benchmark_is_enabled);
-  if( _benchmark_dumper.is_enabled() &&
-      ( !_my->_pre_apply_operation_signal.empty() || !_my->_post_apply_operation_signal.empty() ) )
-  {
-    wlog( "BENCHMARK will run into nested measurements - data on operations that emit vops will be lost!!!" );
-  }
 
   _shared_file_full_threshold = args.shared_file_full_threshold;
   _shared_file_scale_rate = args.shared_file_scale_rate;
@@ -285,6 +322,7 @@ void database::wipe(const fc::path& shared_mem_dir)
   notify_wipe();
 
   chainbase::database::wipe( shared_mem_dir );
+  reset_singleton_cache();
 }
 
 void database::close()
@@ -309,6 +347,7 @@ void database::close()
     ilog("Database flushed at last irreversible block: ${b}", ("b", lib));
 
     chainbase::database::close();
+    reset_singleton_cache();
 
     ilog( "Database is closed" );
   }
@@ -396,7 +435,7 @@ const account_object& database::get_account( const account_name_type& name )cons
 
 const account_object* database::find_account( const account_name_type& name )const
 {
-  return find< account_object, by_name >( name );
+  return find< account_object, by_name_hash >( name );
 }
 
 comment database::get_comment( const account_id_type& author, const shared_string& permlink )const
@@ -453,7 +492,12 @@ comment database::find_comment( const account_name_type& author, const string& p
 
 const dynamic_global_property_object&database::get_dynamic_global_properties() const
 { try {
-  return get< dynamic_global_property_object >();
+  return get_singleton( _singletons.dynamic_global_properties, [&]() -> const auto& { return get< dynamic_global_property_object >(); } );
+} FC_CAPTURE_AND_RETHROW() }
+
+const state_stamp_data_object& database::get_state_stamp_data() const
+{ try {
+  return get< state_stamp_data_object >();
 } FC_CAPTURE_AND_RETHROW() }
 
 int16_t database::get_remove_threshold() const
@@ -469,6 +513,23 @@ void database::set_remove_threshold( int16_t val )
   } );
 }
 
+bool database::may_have_removed_proposals() const
+{
+  // undo can restore proposals marked `removed` that were already swept
+  return !_no_removed_proposals_at_undo_count ||
+    *_no_removed_proposals_at_undo_count != get_undo_change_count< proposal_index >();
+}
+
+void database::set_may_have_removed_proposals()
+{
+  _no_removed_proposals_at_undo_count.reset();
+}
+
+void database::set_no_removed_proposals()
+{
+  _no_removed_proposals_at_undo_count = get_undo_change_count< proposal_index >();
+}
+
 uint32_t database::get_node_skip_flags() const
 {
   return _node_property_object.skip_flags;
@@ -481,7 +542,7 @@ void database::set_node_skip_flags( uint32_t skip_flags )
 
 const feed_history_object& database::get_feed_history()const
 { try {
-  return get< feed_history_object >();
+  return get_singleton( _singletons.feed_history, [&]() -> const auto& { return get< feed_history_object >(); } );
 } FC_CAPTURE_AND_RETHROW() }
 
 const HBD_price& database::get_hbd_price()const
@@ -520,7 +581,48 @@ const time_point_sec database::calculate_discussion_payout_time( const comment_o
 
 const reward_fund_object& database::get_reward_fund() const
 {
-  return get< reward_fund_object, by_name >( HIVE_POST_REWARD_FUND_NAME );
+  return get_singleton( _singletons.reward_fund,
+    [&]() -> const auto& { return get< reward_fund_object, by_name >( HIVE_POST_REWARD_FUND_NAME ); } );
+}
+
+const rc_resource_param_object& database::get_rc_resource_params() const
+{
+  return get_singleton( _singletons.rc_resource_params,
+    [&]() -> const auto& { return get< rc_resource_param_object, by_id >( rc_resource_param_id_type() ); } );
+}
+
+const rc_pool_object& database::get_rc_pool() const
+{
+  return get_singleton( _singletons.rc_pool, [&]() -> const auto& { return get< rc_pool_object, by_id >( rc_pool_id_type() ); } );
+}
+
+const rc_stats_object& database::get_rc_pending_stats() const
+{
+  return get_singleton( _singletons.rc_pending_stats, [&]() -> const auto& { return get< rc_stats_object >( RC_PENDING_STATS_ID ); } );
+}
+
+const rc_stats_object& database::get_rc_archive_stats() const
+{
+  return get_singleton( _singletons.rc_archive_stats, [&]() -> const auto& { return get< rc_stats_object >( RC_ARCHIVE_STATS_ID ); } );
+}
+
+void database::reset_singleton_cache()
+{
+  _singletons.dynamic_global_properties.store( nullptr, std::memory_order_relaxed );
+  _singletons.hardfork_properties.store( nullptr, std::memory_order_relaxed );
+  _singletons.feed_history.store( nullptr, std::memory_order_relaxed );
+  _singletons.witness_schedule.store( nullptr, std::memory_order_relaxed );
+  _singletons.future_witness_schedule.store( nullptr, std::memory_order_relaxed );
+  _singletons.reward_fund.store( nullptr, std::memory_order_relaxed );
+  _singletons.rc_resource_params.store( nullptr, std::memory_order_relaxed );
+  _singletons.rc_pool.store( nullptr, std::memory_order_relaxed );
+  _singletons.rc_pending_stats.store( nullptr, std::memory_order_relaxed );
+  _singletons.rc_archive_stats.store( nullptr, std::memory_order_relaxed );
+}
+
+void database::on_undo()
+{
+  reset_singleton_cache();
 }
 
 const comment_cashout_object* database::find_comment_cashout( const comment_object& comment ) const
@@ -557,6 +659,8 @@ bool database::is_fast_confirm_transaction(const std::shared_ptr<full_transactio
   */
 void database::process_non_fast_confirm_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip )
 {
+  // before any key is recovered, and outside the rethrow below, which captures the whole transaction
+  require_acceptable_pending_signature_count( *full_transaction );
   const signed_transaction& trx = full_transaction->get_transaction(); // just for the rethrow
   try
   {
@@ -579,6 +683,102 @@ void database::process_non_fast_confirm_transaction( const std::shared_ptr<full_
     });
   }
   FC_CAPTURE_AND_RETHROW((trx))
+}
+
+uint64_t database::relay_limit( uint64_t flood_pending_size, uint16_t flood_relay_percent )
+{
+  return flood_pending_size * flood_relay_percent / 100;
+}
+
+uint64_t database::get_relay_limit() const
+{
+  return relay_limit( resource_credits::flood_pending_size( get_dynamic_global_properties().get_maximum_block_size() ), _flood_relay_percent );
+}
+
+bool database::is_worth_relaying( const full_transaction_type& full_transaction ) const
+{
+  // checked whatever pending holds: the RC code marks a transaction privileged (full_transaction_type::check_privilege())
+  // only above the flood level, and puts it at the front of pending instead of the back
+  if( rc().is_privileged_transaction( full_transaction ) )
+    return true;
+  // a transaction that is not privileged was put at the back, and counted as relayed until relay_or_hold() holds it;
+  // for one larger than what is counted (should the two privilege checks ever differ) the subtraction saturates
+  // rather than wrapping, which would keep it from being relayed
+  const uint64_t size = full_transaction.get_transaction_size();
+  const uint64_t relayed_ahead = _pending_tx_relayed_size > size ? _pending_tx_relayed_size - size : 0;
+  return relayed_ahead <= get_relay_limit();
+}
+
+bool database::is_witness_updated_by_pending_transactions( const account_name_type& owner ) const
+{
+  for( const std::shared_ptr<full_transaction_type>& full_transaction : _pending_tx )
+    for( const operation& op : full_transaction->get_transaction().operations )
+    {
+      if( op.which() == operation::tag<witness_update_operation>::value )
+      {
+        if( op.get<witness_update_operation>().owner == owner )
+          return true;
+      }
+      else if( op.which() == operation::tag<witness_set_properties_operation>::value )
+      {
+        if( op.get<witness_set_properties_operation>().owner == owner )
+          return true;
+      }
+      // mining, valid only before hardfork 17, sets the signing key of the miner, which takes some decoding to tell
+      else if( op.which() == operation::tag<pow_operation>::value || op.which() == operation::tag<pow2_operation>::value )
+        return true;
+    }
+  return false;
+}
+
+bool database::relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction )
+{
+  // one _push_transaction() put in front of pending (full_transaction_type::check_privilege()) is relayed as privileged,
+  // and is not in _pending_tx_relayed_size to be held out of it
+  if( _pending_tx.empty() || _pending_tx.back() != full_transaction || is_worth_relaying( *full_transaction ) )
+    return true;
+  _held_tx.push_back( full_transaction );
+  _pending_tx_relayed_size -= full_transaction->get_transaction_size();
+  return false;
+}
+
+size_t database::release_held_transactions( size_t releasable )
+{
+  releasable = std::min( releasable, _held_tx.size() );
+  if( releasable == 0 )
+    return 0;
+  const uint64_t relay_limit = get_relay_limit();
+  size_t released = 0;
+  std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+  for( ; released < releasable && _pending_tx_relayed_size <= relay_limit; ++released )
+  {
+    _pending_tx_relayed_size += _held_tx.front()->get_transaction_size();
+    if( _transaction_release )
+      _transaction_release( _held_tx.front(), true );
+    _held_tx.pop_front();
+  }
+  return released;
+}
+
+void database::report_unreleased_held_transactions( const std::deque<std::shared_ptr<full_transaction_type>>& previously_held )
+{
+  std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+  if( !_transaction_release )
+    return;
+  auto kept = _held_tx.begin();
+  for( const std::shared_ptr<full_transaction_type>& full_transaction : previously_held )
+  {
+    if( kept != _held_tx.end() && *kept == full_transaction )
+      ++kept;
+    else
+      _transaction_release( full_transaction, false );
+  }
+}
+
+void database::set_transaction_release_callback( transaction_release_callback release )
+{
+  std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+  _transaction_release = std::move( release );
 }
 
 struct custom_op_visitor
@@ -634,7 +834,8 @@ void database::_push_transaction(const std::shared_ptr<full_transaction_type>& f
   try
   {
     // check if there is not too many custom operations added with current transaction
-    decltype( _pending_tx_custom_op_count ) _current_tx_custom_op_count;
+    // a copy of the pending map's hasher, since a default constructed one draws a new random key
+    decltype( _pending_tx_custom_op_count ) _current_tx_custom_op_count( 0, _pending_tx_custom_op_count.hash_function() );
     custom_op_visitor visitor( _pending_tx_custom_op_count, _current_tx_custom_op_count );
     for( const auto& op : full_transaction->get_transaction().operations )
       op.visit( visitor );
@@ -655,6 +856,7 @@ void database::_push_transaction(const std::shared_ptr<full_transaction_type>& f
     {
       _pending_tx.push_back( full_transaction );
       _pending_tx_size += full_transaction->get_transaction_size();
+      _pending_tx_relayed_size += full_transaction->get_transaction_size();
     }
 
     _pending_tx_index.emplace( trx_id );
@@ -738,6 +940,14 @@ void database::clear_pending()
     assert( _pending_tx.empty() || _pending_tx_session.has_value() );
     _pending_tx.clear();
     _pending_tx_size = 0;
+    _pending_tx_relayed_size = 0;
+    {
+      std::lock_guard<std::mutex> guard( _transaction_release_mutex );
+      if( _transaction_release )
+        for( const std::shared_ptr<full_transaction_type>& full_transaction : _held_tx )
+          _transaction_release( full_transaction, false );
+    }
+    _held_tx.clear();
     _pending_tx_session.reset();
     _pending_tx_index.clear();
     _pending_tx_custom_op_count.clear();
@@ -798,13 +1008,31 @@ void post_push_virtual_operation( database& db, const operation& op, const fc::o
   db.notify_post_apply_operation( note );
 }
 
+void push_interpreted_operation( database& db, const operation& op )
+{
+  FC_ASSERT( !is_virtual_operation( op ) && "on push interpreted" );
+  const operation_notification* carrier = db.get_current_applied_operation_info();
+  FC_ASSERT( carrier != nullptr && "interpreted operation needs carrier" );
+  operation_notification note( op );
+  note.trx_id       = carrier->trx_id;
+  note.block        = carrier->block;
+  note.timestamp    = carrier->timestamp;
+  note.trx_in_block = carrier->trx_in_block;
+  note.op_in_trx    = carrier->op_in_trx; // not _current_op_in_trx - carrier might have emitted virtual operations
+  note.virtual_op   = false;
+  db.notify_pre_apply_operation( note );
+  db.notify_post_apply_operation( note );
+}
+
 void database::notify_pre_apply_operation( const operation_notification& note )
 {
+  comments_handler::lookup_path_scope lookup_scope( comments_handler::lookup_path::operation_notification );
   HIVE_TRY_NOTIFY( _my->_pre_apply_operation_signal, note )
 }
 
 void database::notify_post_apply_operation( const operation_notification& note )
 {
+  comments_handler::lookup_path_scope lookup_scope( comments_handler::lookup_path::operation_notification );
   HIVE_TRY_NOTIFY( _my->_post_apply_operation_signal, note )
 }
 
@@ -1031,7 +1259,7 @@ VEST_asset database::adjust_account_vesting_balance(const account_object& to_acc
       else
       {
         if( has_hardfork( HIVE_HARDFORK_0_20 ) )
-          util::update_manabar( cprops, a, new_vesting.get_amount() );
+          util::update_manabar( cprops, a, new_vesting.get_amount(), has_hardfork( HIVE_HARDFORK_1_29_DOWNVOTE_MANA_OVERFLOW ) );
         a.access_vesting().transfer_from( new_vest_balance );
       }
     } );
@@ -2046,9 +2274,7 @@ block_id_type database::head_block_id()const
 
 uint32_t database::get_last_irreversible_block_num() const
 {
-  //ilog("getting irreversible_block_num irreversible is ${l}", ("l", last_irreversible_object->_irreversible_block_num));
-  //ilog("getting irreversible_block_num head is ${l}", ("l", head_block_num()));
-  return last_irreversible_object->_irreversible_block_num;
+  return _my->_last_irreversible_block_num.load( std::memory_order_acquire );
 }
 
 void database::set_last_irreversible_block_num(uint32_t block_num)
@@ -2058,6 +2284,7 @@ void database::set_last_irreversible_block_num(uint32_t block_num)
     ("o", last_irreversible_object->_irreversible_block_num)("n", block_num));
 
   last_irreversible_object->_irreversible_block_num = block_num;
+  _my->_last_irreversible_block_num.store( block_num, std::memory_order_release );
   //dlog("setting irreversible_block_num new ${l}", ("l", last_irreversible_object->irreversible_block_num));
 }
 
@@ -2075,7 +2302,7 @@ void database::set_last_irreversible_block_data(std::shared_ptr<full_block_type>
 
   libd = *new_block;
 
-  cached_lib = new_block;
+  cached_lib.store( new_block );
 
   //dlog("setting irreversible_block_num new ${l}", ("l", last_irreversible_object->irreversible_block_data));
 }
@@ -2084,7 +2311,7 @@ std::shared_ptr<full_block_type> database::get_last_irreversible_block_data() co
 {
   FC_ASSERT(last_irreversible_object && "Premature access to non-initialized irreversible object data.");
 
-  return cached_lib;
+  return cached_lib.load();
 }
 
 const irreversible_block_data_type* database::get_last_irreversible_object() const
@@ -2098,6 +2325,16 @@ const irreversible_block_data_type* database::get_last_irreversible_object() con
 void database::apply_block( const std::shared_ptr<full_block_type>& full_block, uint32_t skip, const block_flow_control* block_ctrl )
 { try {
   //fc::time_point begin_time = fc::time_point::now();
+
+  // Skipping the duplicate check (replay, blocks under a checkpoint) also skips the records the check relies on later,
+  // so a node that has just replayed or synced under a checkpoint would take a transaction that is already in a block
+  // while every live node refuses it until it expires.  Keep the check, and so the records, for blocks whose
+  // transactions can still be unexpired: a transaction expires at most HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION
+  // after its block (one more hour of margin for the clock).  Valid history never fails the check.
+  if( ( skip & skip_transaction_dupe_check ) &&
+      fc::time_point( full_block->get_block_header().timestamp ) >
+        fc::time_point::now() - fc::seconds( HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION + HIVE_MAX_TIME_UNTIL_EXPIRATION ) )
+    skip &= ~skip_transaction_dupe_check;
 
   detail::with_skip_flags( *this, skip, [&]()
   {
@@ -2162,12 +2399,18 @@ void database::check_free_memory( bool force_print, uint32_t current_block_num )
 {
   uint64_t free_mem = get_free_memory();
   uint64_t max_mem = get_max_memory();
+  const bool autoscale = _shared_file_full_threshold != 0 && _shared_file_scale_rate != 0;
+  const uint64_t reserve = fc::uint128_to_uint64( ( uint128_t( HIVE_100_PERCENT - _shared_file_full_threshold ) * max_mem ) / HIVE_100_PERCENT );
 
-  if( BOOST_UNLIKELY( _shared_file_full_threshold != 0 && _shared_file_scale_rate != 0 && free_mem < fc::uint128_to_uint64( ( uint128_t( HIVE_100_PERCENT - _shared_file_full_threshold ) * max_mem ) / HIVE_100_PERCENT ) ) )
+  // The reserve has to be one free block, not just free memory in total: freed pool blocks fragment the free memory into
+  // holes, and an index whose next pool block is bigger than every hole fails to allocate while plenty is free.
+  // Replay applies blocks without undo, so the file has to grow before such an allocation, not after it fails.
+  if( BOOST_UNLIKELY( autoscale && ( free_mem < reserve || !has_contiguous_free_memory( reserve ) ) ) )
   {
     uint64_t new_max = fc::uint128_to_uint64( uint128_t( max_mem * _shared_file_scale_rate ) / HIVE_100_PERCENT ) + max_mem;
 
-    wlog( "Memory is almost full, increasing to ${mem}M", ("mem", new_max / (1024*1024)) );
+    wlog( "Memory is almost full, increasing to ${mem}M (${free}M free, no free block of ${reserve}M)",
+      ("mem", new_max / (1024*1024))("free", free_mem / (1024*1024))("reserve", reserve / (1024*1024)) );
 
     resize( new_max );
 
@@ -2253,8 +2496,8 @@ void database::_apply_block( const std::shared_ptr<full_block_type>& full_block,
 
   if( !( skip & skip_merkle_check ) )
   {
-    if( _benchmark_dumper.is_enabled() )
-      _benchmark_dumper.begin();
+    static const util::advanced_benchmark_dumper::counter merkle_check_counter( "block", "merkle check" );
+    util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
     auto merkle_root = full_block->get_merkle_root();
 
@@ -2274,8 +2517,7 @@ void database::_apply_block( const std::shared_ptr<full_block_type>& full_block,
       }
     }
 
-    if( _benchmark_dumper.is_enabled() )
-      _benchmark_dumper.end( "block", "merkle check" );
+    benchmark.stop( merkle_check_counter );
   }
 
   const witness_object& signing_witness = validate_block_header(skip, full_block);
@@ -2294,7 +2536,7 @@ void database::_apply_block( const std::shared_ptr<full_block_type>& full_block,
     dgp.set_current_witness( block.witness );
   });
 
-  /// parse witness version reporting
+  /// parse witness version reporting and, since HF29, validate/reset the state stamp extension
   process_header_extensions( block );
 
   if( has_hardfork( HIVE_HARDFORK_0_5__54 ) ) // Cannot remove after hardfork
@@ -2571,8 +2813,8 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
 
     if (!(skip & skip_tapos_check))
     {
-      if (_benchmark_dumper.is_enabled())
-        _benchmark_dumper.begin();
+      static const util::advanced_benchmark_dumper::counter tapos_check_counter( "transaction", "tapos check" );
+      util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
       block_summary_object::id_type bsid(trx.ref_block_num);
       const auto& tapos_block_summary = get<block_summary_object>(bsid);
@@ -2580,8 +2822,7 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
       HIVE_ASSERT(trx.ref_block_prefix == tapos_block_summary.block_id._hash[1], transaction_tapos_exception,
                   "", (trx.ref_block_prefix)("tapos_block_summary", tapos_block_summary.block_id._hash[1]));
 
-      if (_benchmark_dumper.is_enabled())
-        _benchmark_dumper.end("transaction", "tapos check");
+      benchmark.stop( tapos_check_counter );
     }
   }
 
@@ -2589,16 +2830,17 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
   {
     if (_benchmark_dumper.is_enabled())
     {
-      std::string name;
+      // NOTE: callback is not called when result of validation was already computed by blockchain_worker_thread_pool
+      std::optional< util::advanced_benchmark_dumper::measurement > benchmark;
       full_transaction->validate([&](const operation& op, bool post) {
         if (!post)
         {
-          name = _my->_evaluator_registry.get_evaluator(op).get_name(op);
-          _benchmark_dumper.begin();
+          benchmark.emplace( _benchmark_dumper );
         }
-        else
+        else if( benchmark )
         {
-          _benchmark_dumper.end("validate", name);
+          benchmark->stop( _my->_validate_benchmark_counters, op );
+          benchmark.reset();
         }
       });
     }
@@ -2610,15 +2852,12 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
 
   if (!(skip & (skip_transaction_signatures | skip_authority_check)))
   {
-    auto get_active  =    [&]( const string& name ) { return get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-    auto get_owner   =    [&]( const string& name ) { return get< account_authority_object, by_account >( name ).get_owner().to_authority();  };
-    auto get_posting =    [&]( const string& name ) { return get< account_authority_object, by_account >( name ).get_posting().to_authority();  };
-    auto get_witness_key = [&]( const string& name ) { try { return get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW((name)) };
+    database_authority_getter authority_getters( *this );
 
     try
     {
-      if( _benchmark_dumper.is_enabled() )
-        _benchmark_dumper.begin();
+      static const util::advanced_benchmark_dumper::counter verify_authority_counter( "transaction", "verify_authority" );
+      util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
       const flat_set<public_key_type>& signature_keys = full_transaction->get_signature_keys();
       const required_authorities_type& required_authorities = full_transaction->get_required_authorities();
@@ -2627,10 +2866,7 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
                                        has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
                                        required_authorities,
                                        signature_keys,
-                                       get_active,
-                                       get_owner,
-                                       get_posting,
-                                       get_witness_key,
+                                       authority_getters,
                                        HIVE_MAX_SIG_CHECK_DEPTH,
                                        has_hardfork(HIVE_HARDFORK_0_20) ? HIVE_MAX_AUTHORITY_MEMBERSHIP : 0,
                                        has_hardfork(HIVE_HARDFORK_0_20) ? HIVE_MAX_SIG_CHECK_ACCOUNTS : 0,
@@ -2639,8 +2875,7 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
                                        flat_set<account_name_type>(),
                                        flat_set<account_name_type>());
 
-      if (_benchmark_dumper.is_enabled())
-        _benchmark_dumper.end("transaction", "verify_authority", trx.signatures.size());
+      benchmark.stop( verify_authority_counter, trx.signatures.size() );
     }
     catch( protocol::tx_missing_active_auth& e )
     {
@@ -2689,8 +2924,8 @@ void database::_apply_transaction(const std::shared_ptr<full_transaction_type>& 
   //Insert transaction into unique transactions database.
   if( !(skip & skip_transaction_dupe_check) )
   {
-    if( _benchmark_dumper.is_enabled() )
-      _benchmark_dumper.begin();
+    static const util::advanced_benchmark_dumper::counter dupe_check_counter( "transaction", "dupe check" );
+    util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
     create<transaction_object>([&](transaction_object& transaction) {
       transaction.trx_id = trx_id;
@@ -2698,12 +2933,11 @@ void database::_apply_transaction(const std::shared_ptr<full_transaction_type>& 
       transaction.expiration = trx.expiration;
     });
 
-    if( _benchmark_dumper.is_enabled() )
-      _benchmark_dumper.end( "transaction", "dupe check" );
+    benchmark.stop( dupe_check_counter );
   }
 
   notify_pre_apply_transaction( note );
-  rc().reset_tx_info( trx );
+  rc().reset_tx_info( *full_transaction );
 
   //Finally process the operations
   _current_op_in_trx = 0;
@@ -2744,20 +2978,18 @@ void database_impl::apply_operation(const operation& op)
 
   _self.notify_pre_apply_operation( note );
 
-  std::string name;
-  if( _self._benchmark_dumper.is_enabled() )
-  {
-    name = _evaluator_registry.get_evaluator( op ).get_name( op );
-    _self._benchmark_dumper.begin();
-  }
+  // reactions to notifications on virtual operations emitted by evaluator are measured separately
+  util::advanced_benchmark_dumper::measurement benchmark( _self._benchmark_dumper );
 
   if( _self.has_hardfork( HIVE_HARDFORK_0_20 ) )
     _self.rc().handle_operation_discount< operation >( op );
 
-  _evaluator_registry.get_evaluator( op ).apply( op );
+  {
+    comments_handler::lookup_path_scope lookup_scope( get_evaluator_lookup_path( op ) );
+    _evaluator_registry.get_evaluator( op ).apply( op );
+  }
 
-  if( _self._benchmark_dumper.is_enabled() )
-    _self._benchmark_dumper.end( name );
+  benchmark.stop( _evaluator_benchmark_counters, op );
 
   _self.notify_post_apply_operation( note );
 }
@@ -2933,27 +3165,21 @@ const witness_schedule_object& database::get_witness_schedule_object_for_irrever
     return get_witness_schedule_object();
 }
 
-void database::process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
+bool database::process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction,
   switch_forks_t sf)
 { try {
+  // what needs neither a copy of the transaction nor a key comes first; the checks below are this node's own (a
+  // fast-confirm never enters a block), so another node may decide differently without a split
+  require_acceptable_fast_confirm_shape(*full_transaction);
   FC_ASSERT(has_hardfork(HIVE_HARDFORK_1_26_FAST_CONFIRMATION), "Fast confirmation transactions not valid until HF26");
+  FC_ASSERT( is_fast_confirm_transaction(full_transaction), "Use chain_plugin::push_transaction for a transaction that is not a fast-confirm" );
 
-  signed_transaction trx = full_transaction->get_transaction();
-
-  FC_ASSERT( is_fast_confirm_transaction(full_transaction),
-             "Use chain_plugin::push_transaction for transaction ${trx}", (trx) );
-
-  // fast-confirm transactions are processed outside of the normal transaction processing flow,
-  // so we need to explicitly call validation here.
-  // Skip the tapos check for these transactions -- a witness could be on a different fork from
-  // ours (so their tapos would reference a block not in our chain), but we still want to know.
-  // If we have that block in our fork database and a supermajority of witnesses approve it, we
-  // want to try to switch to it.
-  validate_transaction(full_transaction, skip_tapos_check);
-
-  const witness_block_approve_operation& block_approve_op = trx.operations.front().get<witness_block_approve_operation>();
+  const witness_block_approve_operation& block_approve_op =
+    full_transaction->get_transaction().operations.front().get<witness_block_approve_operation>();
   // dlog("Processing fast-confirm transaction from witness ${witness}", ("witness", block_approve_op.witness));
 
+  // An approval that can't change anything is ignored before its signature is checked: one from a witness off the
+  // schedule, one for a block already irreversible, or one not newer than the approval recorded for its witness
   const witness_schedule_object& wso_for_irreversibility = get_witness_schedule_object_for_irreversibility();
   bool witness_is_scheduled = std::any_of(wso_for_irreversibility.current_shuffled_witnesses.begin(),
                                           wso_for_irreversibility.current_shuffled_witnesses.begin() + wso_for_irreversibility.num_scheduled_witnesses,
@@ -2963,10 +3189,26 @@ void database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
   if (!witness_is_scheduled)
   {
     ilog("Received a fast-confirm from witness ${witness} who is not on the schedule, ignoring", ("witness", block_approve_op.witness));
-    return;
+    return false;
   }
 
   const uint32_t new_approved_block_number = block_header::num_from_id( block_approve_op.block_id );
+  if (new_approved_block_number <= get_last_irreversible_block_num())
+  {
+    dlog("Received a fast-confirm from witness ${witness} for block #${new_approved_block_number}, which is already irreversible, ignoring",
+         ("witness", block_approve_op.witness)(new_approved_block_number));
+    return false;
+  }
+  // An approval is counted only for a block this node holds.  One for a block it doesn't hold is kept only if the
+  // block can be just about to arrive (a few blocks above our head); any other is refused, so it is neither stored,
+  // where it would stand for the witness's vote until the last irreversible block passes its number, nor relayed.
+  constexpr uint32_t max_blocks_ahead_of_unknown_approved_block = 3;
+  if (new_approved_block_number > head_block_num() + max_blocks_ahead_of_unknown_approved_block)
+    FC_ASSERT(_block_writer->get_block_reader().is_known_block(block_approve_op.block_id),
+              "Fast-confirm from witness ${witness} for block #${new_approved_block_number}, which this node doesn't have, "
+              "more than ${max_blocks_ahead_of_unknown_approved_block} blocks above its head #${head}",
+              ("witness", block_approve_op.witness)(new_approved_block_number)(max_blocks_ahead_of_unknown_approved_block)
+              ("head", head_block_num()));
   if (auto iter = _my->_last_fast_approved_block_by_witness.find(block_approve_op.witness);
       iter != _my->_last_fast_approved_block_by_witness.end())
   {
@@ -2977,9 +3219,18 @@ void database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
            "but we already have a fast-confirm for a block #${previous_approved_block_number} which is at least as new, ignoring",
            ("witness", block_approve_op.witness)
            (previous_approved_block_number)(new_approved_block_number));
-      return;
+      return false;
     }
   }
+
+  // fast-confirm transactions are processed outside of the normal transaction processing flow,
+  // so we need to explicitly call validation here.
+  // Skip the tapos check for these transactions -- a witness could be on a different fork from
+  // ours (so their tapos would reference a block not in our chain), but we still want to know.
+  // If we have that block in our fork database and a supermajority of witnesses approve it, we
+  // want to try to switch to it.
+  validate_transaction(full_transaction, skip_tapos_check);
+
   _my->_last_fast_approved_block_by_witness[block_approve_op.witness] = block_approve_op.block_id;
   dlog("Accepted fast-confirm from witness ${witness} for block #${new_approved_block_number} (${id})", ("witness", block_approve_op.witness)
        (new_approved_block_number)("id", block_approve_op.block_id));
@@ -2988,7 +3239,13 @@ void database::process_fast_confirm_transaction(const std::shared_ptr<full_trans
   uint32_t old_last_irreversible_block = update_last_irreversible_block( std::optional<switch_forks_t>( sf ) );
 
   migrate_irreversible_state(old_last_irreversible_block);
+  return true;
 } FC_CAPTURE_AND_RETHROW() }
+
+void database::validate_ignored_fast_confirm(const std::shared_ptr<full_transaction_type>& full_transaction)
+{
+  validate_transaction(full_transaction, skip_tapos_check);
+}
 
 uint32_t database::update_last_irreversible_block( std::optional<switch_forks_t> sf )
 { try {
@@ -3163,7 +3420,7 @@ void database::clear_expired_delegations()
     modify( delegator, [&]( account_object& a )
     {
       if( has_hardfork( HIVE_HARDFORK_0_20 ) )
-        util::update_manabar( gpo, a, itr->get_vesting().amount.value );
+        util::update_manabar( gpo, a, itr->get_vesting().amount.value, has_hardfork( HIVE_HARDFORK_1_29_DOWNVOTE_MANA_OVERFLOW ) );
       a.access_delegated_vesting() -= itr->get_vesting();
     } );
     if( has_hardfork( HIVE_HARDFORK_0_20 ) )
@@ -3201,7 +3458,7 @@ void database::adjust_balance( const account_object& a, temp_HIVE_balance& hive_
 {
   if( delta.amount < 0 )
   {
-    FC_ASSERT( a.get_hive_balance() >= -delta,
+    HIVE_CHAIN_BALANCE_ASSERT( a.get_hive_balance() >= -delta, a.get_name(),
       "Account ${acc} does not have sufficient funds for balance adjustment. Required: ${r}, Available: ${a}",
         ("acc", a.get_name())("r", delta)("a", a.get_hive_balance()) );
   }
@@ -3228,7 +3485,7 @@ void database::adjust_balance( const account_object& a, temp_HBD_balance& hbd_ba
 {
   if( delta.amount < 0 )
   {
-    FC_ASSERT( a.get_hbd_balance() >= -delta,
+    HIVE_CHAIN_BALANCE_ASSERT( a.get_hbd_balance() >= -delta, a.get_name(),
       "Account ${acc} does not have sufficient funds for balance adjustment. Required: ${r}, Available: ${a}",
         ("acc", a.get_name())("r", delta)("a", a.get_hbd_balance()) );
   }

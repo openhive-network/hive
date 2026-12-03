@@ -8,6 +8,7 @@
 
 #include <hive/chain/detail/state/block_summary_object.hpp>
 #include <hive/chain/database.hpp>
+#include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/detail/state/convert_request_object.hpp>
 #include <hive/chain/detail/state/collateralized_convert_request_object.hpp>
 #include <hive/chain/detail/state/escrow_object.hpp>
@@ -49,7 +50,13 @@
 #include <hive/chain/detail/state/hardfork_property_object.hpp>
 #include <hive/chain/detail/state/global_property_object.hpp>
 
+#include <hive/chain/external_storage/comments_handler.hpp>
+#include <hive/chain/external_storage/memory_comment_archive.hpp>
+
+#include <chainbase/container_layout.hpp>
+
 #include <fc/crypto/digest.hpp>
+#include <fc/io/json.hpp>
 
 #include "../db_fixture/clean_database_fixture.hpp"
 
@@ -417,6 +424,155 @@ BOOST_FIXTURE_TEST_CASE( fork_reverts_cashout, empty_fixture )
   fork_reverts_cashout_scanario( "ROCKSDB", true, true, "!comment_is_required" );
 }
 
+hive::utilities::benchmark_dumper::comment_lookup_path_counters_t lookups_since(
+  const hive::utilities::benchmark_dumper::comment_archive_details_t& before, hive::utilities::benchmark_dumper::comment_lookup_path path )
+{
+  auto delta = [&]( hive::utilities::benchmark_dumper::counter_t hive::utilities::benchmark_dumper::comment_lookup_path_counters_t::* counter )
+  {
+    return ( comments_handler::stats.lookups_by_path[ static_cast<size_t>( path ) ].*counter ).count -
+      ( before.lookups_by_path[ static_cast<size_t>( path ) ].*counter ).count;
+  };
+  hive::utilities::benchmark_dumper::comment_lookup_path_counters_t result;
+  result.path = path;
+  result.from_index.count = delta( &hive::utilities::benchmark_dumper::comment_lookup_path_counters_t::from_index );
+  result.archive_read.count = delta( &hive::utilities::benchmark_dumper::comment_lookup_path_counters_t::archive_read );
+  result.not_found.count = delta( &hive::utilities::benchmark_dumper::comment_lookup_path_counters_t::not_found );
+  return result;
+}
+
+BOOST_FIXTURE_TEST_CASE( lookups_of_archived_comments, empty_fixture )
+{
+  try
+  {
+    configuration_data = configuration(); // start with fresh configuration
+    configuration_data.set_cashout_related_values( 0, 9, 9 * 2, 9 * 7, 3 );
+    autoscope( []() { configuration_data.reset_cashout_values(); } );
+
+    hived_fixture test;
+    test.postponed_init( { hived_fixture::config_line_t( { "comment-archive", { "ROCKSDB" } } ) } );
+    test.generate_block();
+    test.db->set_hardfork( HIVE_BLOCKCHAIN_VERSION.minor_v() );
+    test.generate_block();
+
+    test.vest( HIVE_INIT_MINER_NAME, HIVE_asset( 10'000 ) );
+    // with a full witness schedule LIB lags behind head, so a block can be popped
+    for( int i = HIVE_NUM_INIT_MINERS; i < HIVE_MAX_WITNESSES; i++ )
+    {
+      test.account_create( HIVE_INIT_MINER_NAME + fc::to_string( i ), test.init_account_pub_key );
+      test.fund( HIVE_INIT_MINER_NAME + fc::to_string( i ), HIVE_MIN_PRODUCER_REWARD );
+      test.witness_create( HIVE_INIT_MINER_NAME + fc::to_string( i ), test.init_account_priv_key, "foo.bar", test.init_account_pub_key, HIVE_MIN_PRODUCER_REWARD );
+    }
+    test.witness_plugin->disable_fast_confirm();
+
+    fc::ecc::private_key alice_post_key = test.generate_private_key( "alice_post" );
+    fc::ecc::private_key bob_post_key = test.generate_private_key( "bob_post" );
+    test.account_create( "alice", test.generate_private_key( "alice" ).get_public_key(), alice_post_key.get_public_key(), DEFAULT_VESTING );
+    test.account_create( "bob", test.generate_private_key( "bob" ).get_public_key(), bob_post_key.get_public_key(), DEFAULT_VESTING );
+    test.generate_block();
+
+    auto is_archived = [&]( const std::string& author, const std::string& permlink )
+    {
+      auto hash = comment_object::compute_author_and_permlink_hash( test.db->get_account( author ).get_id(), permlink );
+      return test.db->find< comment_object, by_permlink >( hash ) == nullptr;
+    };
+    auto archive = [&]( const std::string& author, const std::string& permlink )
+    {
+      test.generate_blocks( test.db->find_comment_cashout( *test.get_comment( author, permlink ) )->get_cashout_time(), false );
+      test.generate_until_irreversible_block( test.db->head_block_num() );
+      BOOST_REQUIRE( is_archived( author, permlink ) );
+    };
+    auto describe = [&]( const std::string& author, const std::string& permlink )
+    {
+      const auto c = test.get_comment( author, permlink );
+      return author + "/" + permlink + ":" + std::to_string( c->get_id().get_value() ) + "," +
+        std::to_string( c->get_parent_id().get_value() ) + "," + std::to_string( c->get_depth() );
+    };
+
+    test.post_comment( "alice", "old", "old", "archived before it is voted on", "test", alice_post_key );
+    test.post_comment_to_comment( "bob", "old-reply", "re", "archived reply", "alice", "old", bob_post_key );
+    test.generate_block();
+    const std::string old_before_archiving = describe( "alice", "old" );
+    const std::string old_reply_before_archiving = describe( "bob", "old-reply" );
+    archive( "alice", "old" );
+    BOOST_REQUIRE( is_archived( "bob", "old-reply" ) );
+
+    test.post_comment( "alice", "late", "late", "archived after the others", "test", alice_post_key );
+    test.generate_block();
+
+    BOOST_REQUIRE_EQUAL( describe( "alice", "old" ), old_before_archiving );
+    BOOST_REQUIRE_EQUAL( describe( "bob", "old-reply" ), old_reply_before_archiving );
+
+    const auto stats_before = comments_handler::stats;
+
+    BOOST_TEST_MESSAGE( "Votes and a reply referencing archived comments, applied across a fork switch" );
+    signed_transaction tx;
+    tx.set_expiration( test.db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    vote_operation vote;
+    vote.voter = "bob";
+    vote.author = "alice";
+    vote.permlink = "old";
+    vote.weight = HIVE_100_PERCENT;
+    tx.operations.push_back( vote );
+    vote.voter = "alice";
+    vote.author = "bob";
+    vote.permlink = "old-reply";
+    tx.operations.push_back( vote );
+    comment_operation reply;
+    reply.author = "bob";
+    reply.permlink = "new-reply";
+    reply.parent_author = "alice";
+    reply.parent_permlink = "old";
+    reply.title = "re";
+    reply.body = "reply to an archived comment";
+    tx.operations.push_back( reply );
+    test.get_chain_plugin().push_transaction(
+      test.build_transaction( tx, std::vector< fc::ecc::private_key >{ alice_post_key, bob_post_key } ), 0 );
+    test.generate_block();
+    test.db->pop_block();
+    test.generate_block( database::skip_nothing, HIVE_INIT_PRIVATE_KEY, 1 );
+    test.generate_block();
+    // read back from the archive, the comments are the same as before they were archived
+    BOOST_REQUIRE_EQUAL( describe( "alice", "old" ), old_before_archiving );
+    BOOST_REQUIRE_EQUAL( describe( "bob", "old-reply" ), old_reply_before_archiving );
+    BOOST_REQUIRE( !is_archived( "bob", "new-reply" ) );
+    BOOST_REQUIRE_EQUAL( test.get_comment( "bob", "new-reply" )->get_parent_id().get_value(), test.get_comment( "alice", "old" )->get_id().get_value() );
+
+    // the votes look up archived comments only, the reply also checks that its own permlink is not taken yet
+    const auto vote_lookups = lookups_since( stats_before, comments_handler::lookup_path::vote_evaluator );
+    const auto comment_lookups = lookups_since( stats_before, comments_handler::lookup_path::comment_evaluator );
+    BOOST_CHECK_GE( vote_lookups.archive_read.count, 2u );
+    BOOST_CHECK_EQUAL( vote_lookups.from_index.count, 0u );
+    BOOST_CHECK_EQUAL( vote_lookups.not_found.count, 0u );
+    BOOST_CHECK_GE( comment_lookups.archive_read.count, 1u );
+    BOOST_CHECK_GE( comment_lookups.not_found.count, 1u );
+
+    BOOST_TEST_MESSAGE( "A vote on a comment that was in state when the votes above were applied and is archived now" );
+    BOOST_REQUIRE( !is_archived( "alice", "late" ) );
+    const std::string late_before_archiving = describe( "alice", "late" );
+    archive( "alice", "late" );
+    const auto stats_late = comments_handler::stats;
+    signed_transaction late_tx;
+    late_tx.set_expiration( test.db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    vote.voter = "bob";
+    vote.author = "alice";
+    vote.permlink = "late";
+    late_tx.operations.push_back( vote );
+    test.get_chain_plugin().push_transaction( test.build_transaction( late_tx, std::vector< fc::ecc::private_key >{ bob_post_key } ), 0 );
+    test.generate_block();
+    BOOST_CHECK_GE( lookups_since( stats_late, comments_handler::lookup_path::vote_evaluator ).archive_read.count, 1u );
+    BOOST_CHECK_EQUAL( lookups_since( stats_late, comments_handler::lookup_path::vote_evaluator ).not_found.count, 0u );
+
+    // a lookup made outside of any operation is counted under "other"
+    const auto stats_describe = comments_handler::stats;
+    BOOST_REQUIRE_EQUAL( describe( "alice", "late" ), late_before_archiving );
+    const auto other_lookups = lookups_since( stats_describe, comments_handler::lookup_path::other );
+    BOOST_CHECK_EQUAL( other_lookups.archive_read.count, 1u );
+    BOOST_CHECK_EQUAL( other_lookups.from_index.count, 0u );
+    BOOST_CHECK_EQUAL( other_lookups.not_found.count, 0u );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_FIXTURE_TEST_CASE( inconsistent_comment_archive, empty_fixture )
 {
   try
@@ -477,6 +633,53 @@ BOOST_FIXTURE_TEST_CASE( inconsistent_comment_archive, empty_fixture )
       fixture.vote( "bob", "test", "alice", 50 * HIVE_1_PERCENT, fixture.init_account_priv_key );
       fixture.post_comment_to_comment( "bob", "reply", "reply", "I'm replying", "alice", "test", fixture.init_account_priv_key );
       fixture.generate_block();
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( memory_comment_archive_laid_out_differently_is_refused, empty_fixture )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "The memory comment archive is reopened by the build that laid it out, and refused when its container differs" );
+    const hived_fixture::config_arg_override_t memory_archive{ hived_fixture::config_line_t( { "comment-archive", { "MEMORY" } } ) };
+    fc::path state_dir;
+    {
+      hived_fixture fixture( true );
+      fixture.postponed_init( memory_archive );
+      state_dir = fixture.get_data_dir() / "blockchain";
+      fixture.generate_block();
+    }
+    {
+      hived_fixture fixture( false );
+      BOOST_REQUIRE_NO_THROW( fixture.postponed_init( memory_archive ) );
+      fixture.generate_block();
+    }
+
+    // the archive as a build whose pool takes another number of nodes per chunk leaves it: the same size, another type
+    using archive_with_other_pool = boost::multi_index::multi_index_container<
+      comment_object,
+      memory_comment_archive::archived_comment_index::index_specifier_type_list,
+      boost::interprocess::adaptive_pool< comment_object, boost::interprocess::managed_mapped_file::segment_manager, 64*1024 >
+    >;
+    static_assert( sizeof( archive_with_other_pool ) == sizeof( memory_comment_archive::archived_comment_index ) );
+    {
+      chainbase::database storage;
+      storage.open( state_dir );
+      chainbase::record_container_layout< memory_comment_archive::archive_object_type, archive_with_other_pool >(
+        *storage.get_segment_manager(), "memory_comment_archive" );
+      storage.close();
+    }
+    {
+      hived_fixture fixture( false );
+      BOOST_CHECK_EXCEPTION( fixture.postponed_init( memory_archive ), shm_state_definitions_mismatch_exception, []( const fc::exception& e )
+      {
+        const std::string details = e.to_detail_string();
+        return details.find( "The layout of memory_comment_archive" ) != std::string::npos &&
+          details.find( "A replay (or a snapshot load) is needed" ) != std::string::npos;
+      } );
+      BOOST_CHECK( fixture.get_chain_plugin().startup_refused() );
     }
   }
   FC_LOG_AND_RETHROW()

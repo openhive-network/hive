@@ -1,21 +1,14 @@
 #pragma once
 
-#include <hive/protocol/base.hpp>
+#include <hive/protocol/hive_operations.hpp>
 #include <fc/static_variant.hpp>
 
 namespace hive { namespace protocol {
 
-struct delegate_rc_operation : public base_operation
-{
-  account_name_type             from;
-  flat_set< account_name_type > delegatees;
-  int64_t                       max_rc = 0;
-  extensions_type               extensions;
-
-  void validate()const;
-  void get_required_posting_authorities( flat_set<account_name_type>& a )const { a.insert( from ); }
-};
-
+/**
+  * Operations that can be embedded in custom_json_operation with id HIVE_RC_CUSTOM_OPERATION_ID.
+  * Note: since HF29 delegate_rc_operation can also be used directly as regular operation.
+  */
 typedef fc::static_variant<
   delegate_rc_operation
 > rc_custom_operation;
@@ -23,13 +16,5 @@ typedef fc::static_variant<
 #define HIVE_RC_CUSTOM_OPERATION_ID "rc"
 
 } } // hive::protocol
-
-
-FC_REFLECT( hive::protocol::delegate_rc_operation,
-  (from)
-  (delegatees)
-  (max_rc)
-  (extensions)
-  )
 
 FC_REFLECT_TYPENAME( hive::protocol::rc_custom_operation )

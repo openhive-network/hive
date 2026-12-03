@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 from typing import TYPE_CHECKING
+
+from hiveio_api import Asset
+from hiveio_api.operations import FillVestingWithdrawOperation
 
 import test_tools as tt
 from hive_local_tools.constants import VESTING_WITHDRAW_INTERVALS
@@ -12,7 +15,6 @@ from hive_local_tools.functional.python.operation import (
     get_vesting_price,
     get_virtual_operations,
 )
-from schemas.operations.virtual import FillVestingWithdrawOperation
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -21,7 +23,7 @@ if TYPE_CHECKING:
 class PowerDown(Operation):
     _update_timestamp: datetime = None
 
-    def __init__(self, node, wallet, account_name, vesting_shares, update: bool = False):
+    def __init__(self, node, wallet, account_name, vesting_shares, update: bool = False) -> None:
         super().__init__(node, wallet)
         self._name = account_name
         self._total_power_down_vesting_shares = vesting_shares
@@ -46,7 +48,7 @@ class PowerDown(Operation):
             else self.__get_tranche_schedule(self._timestamp)
         )
         self._virtual_operation_counter = 0
-        self._weekly_hive_income = tt.Asset.TestT(
+        self._weekly_hive_income = Asset.hive.satoshi(
             amount=int(int(self._weekly_vest_reduction.amount) / get_vesting_price(self._node))
         )
 
@@ -76,7 +78,7 @@ class PowerDown(Operation):
 
     @staticmethod
     def convert_to_vest(node, hive: tt.Asset.TestT) -> tt.Asset.VestT:
-        return tt.Asset.VestT(amount=int(hive.amount) * get_vesting_price(node))
+        return Asset.vests.satoshi(amount=int(hive.amount) * get_vesting_price(node))
 
     @staticmethod
     def __get_tranche_schedule(operation_timestamp: datetime) -> list[datetime]:
@@ -88,11 +90,11 @@ class PowerDown(Operation):
         self._wallet.api.withdraw_vesting(self._name, tt.Asset.Vest(0))
         self._node.wait_for_irreversible_block()
 
-    def update(self, vesting_shares: tt.Asset.VestT):
+    def update(self, vesting_shares: tt.Asset.VestT) -> None:
         self.__init__(self._node, self._wallet, self._name, vesting_shares, update=True)
 
     def execute_next_withdraw(self) -> None:
-        actual_head_block_time = self._node.get_head_block_time().replace(tzinfo=timezone.utc)
+        actual_head_block_time = self._node.get_head_block_time().replace(tzinfo=UTC)
         for num, t in enumerate(self._tranche_schedule):
             if t > actual_head_block_time:
                 self._node.restart(time_control=tt.StartTimeControl(start_time=self._tranche_schedule[num]))
@@ -104,15 +106,15 @@ class PowerDown(Operation):
         self._node.restart(time_control=tt.StartTimeControl(start_time=self._tranche_schedule[-1]))
         self._remaining_executions = 0
         self._node.wait_for_irreversible_block()
-        assert self._node.get_head_block_time().replace(tzinfo=timezone.utc) >= self._tranche_schedule[-1]
+        assert self._node.get_head_block_time().replace(tzinfo=UTC) >= self._tranche_schedule[-1]
 
     def assert_virtual_operation_fill_vesting_withdraw_operation_was_generated(
         self, start_block: int | None = None
     ) -> None:
         week = 13 - self._remaining_executions
-        assert (
-            len(get_virtual_operations(self._node, FillVestingWithdrawOperation, start_block=start_block)) == week
-        ), "The virtual operation: fill_vesting_withdraw_operation is not generated."
+        assert len(get_virtual_operations(self._node, FillVestingWithdrawOperation, start_block=start_block)) == week, (
+            "The virtual operation: fill_vesting_withdraw_operation is not generated."
+        )
 
 
 class PowerDownAccount(Account):

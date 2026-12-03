@@ -30,10 +30,12 @@ set( SOURCES
              database_dhf.cpp
              database_rc_core.cpp
              database_rc_delegation.cpp
+             database_state_stamp.cpp
 
              full_block.cpp
              full_transaction.cpp
              blockchain_worker_thread_pool.cpp
+             applied_block_releaser.cpp
 
              dhf_evaluator.cpp
 
@@ -46,6 +48,7 @@ set( SOURCES
 
              witness_schedule.cpp
              fork_database.cpp
+             fork_block_check.cpp
 
              shared_authority.cpp
              block_compression_dictionaries.cpp
@@ -73,10 +76,12 @@ set( SOURCES
              util/dhf_processor.cpp
              util/dhf_helper.cpp
              util/delayed_voting.cpp
+             util/manabar.cpp
              util/owner_update_limit_mgr.cpp
              util/operation_extractor.cpp
              util/data_filter.cpp
              util/state_checker_tools.cpp
+             util/seeded_hash.cpp
 
              rc/rc_curve.cpp
              rc/rc_objects.cpp
@@ -90,9 +95,12 @@ set( SOURCES
              external_storage/rocksdb_storage_provider.cpp
              external_storage/rocksdb_comment_storage_provider.cpp
              external_storage/rocksdb_comment_archive.cpp
+             external_storage/comment_lookup_path.cpp
              external_storage/rocksdb_snapshot.cpp
              external_storage/types.cpp
              external_storage/fd_budget.cpp
+             external_storage/rocksdb_format.cpp
+             external_storage/rocksdb_trace.cpp
 
              ${HEADERS}
            )
@@ -102,7 +110,7 @@ add_library( hive_chain
   ${SOURCES}
 )
 
-target_link_libraries( hive_chain rocksdb hive_jsonball hive_protocol fc chainbase hive_schema appbase libzstd_static ${COMPRESSION_DICTIONARY_LIBRARIES}
+target_link_libraries( hive_chain ${HIVE_ROCKSDB_LIBRARY} hive_siphash hive_jsonball hive_protocol fc chainbase hive_schema appbase ${HIVE_ZSTD_LIBRARY} ${COMPRESSION_DICTIONARY_LIBRARIES}
                        ${PATCH_MERGE_LIB} ${BROTLI_LIBRARIES} ${ZLIB_LIBRARIES})
 target_include_directories( hive_chain
                             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${BROTLI_INCLUDE_DIRS}" "${ZLIB_INCLUDE_DIRS}"

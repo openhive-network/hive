@@ -198,11 +198,19 @@ install( TARGETS
    ARCHIVE DESTINATION lib
 )
 
-add_executable( shared_memory_file_util shared_memory_file_util.cpp )
+add_executable( shared_memory_file_util
+                shared_memory_file_util.cpp
+                shared_memory_file_util_indices_account.cpp
+                shared_memory_file_util_indices_comment.cpp
+                shared_memory_file_util_indices_global_and_market.cpp
+                shared_memory_file_util_indices_vesting_and_transfer.cpp
+                shared_memory_file_util_indices_transaction_and_witness.cpp
+                shared_memory_file_util_indices_rc_and_volatile.cpp
+                shared_memory_file_util_indices_plugin.cpp )
 target_link_libraries( shared_memory_file_util
                        PRIVATE hive_chain hive_plugins fc ${CMAKE_DL_LIBS} ${PLATFORM_SPECIFIC_LIBS} )
 
-set_target_properties( shared_memory_file_util test_sqrt decoded_types_data_storage_tester block_log_test dump_hive_schema explain_op schema_test sign_digest test_block_log test_fixed_string test_shared_mem inflation_model PROPERTIES
+set_target_properties( test_sqrt decoded_types_data_storage_tester block_log_test dump_hive_schema explain_op schema_test sign_digest test_block_log test_fixed_string test_shared_mem inflation_model PROPERTIES
    EXCLUDE_FROM_ALL TRUE
 )
 
@@ -213,3 +221,27 @@ install( TARGETS
    LIBRARY DESTINATION lib
    ARCHIVE DESTINATION lib
 )
+
+# RocksDB's sst_dump for the SST files hived writes, knowing hive's comparators. Images ship it
+# (scripts/build.sh). The target is not named sst_dump: RocksDB's core tools (testnet) add one.
+add_executable( hive_sst_dump sst_dump.cpp )
+target_link_libraries( hive_sst_dump
+                       PRIVATE hive_chain fc ${CMAKE_DL_LIBS} ${PLATFORM_SPECIFIC_LIBS} )
+set_target_properties( hive_sst_dump PROPERTIES OUTPUT_NAME sst_dump )
+install( TARGETS
+   hive_sst_dump
+
+   RUNTIME DESTINATION bin
+)
+
+# RocksDB's db_bench for hived's RocksDB databases (libraries/vendor: HIVE_BUILD_DB_BENCH).
+if( HIVE_BUILD_DB_BENCH )
+  add_executable( hive_db_bench hive_db_bench.cpp )
+  target_link_libraries( hive_db_bench
+                         PRIVATE rocksdb_db_bench_tool hive_chain fc ${CMAKE_DL_LIBS} ${PLATFORM_SPECIFIC_LIBS} )
+  install( TARGETS
+     hive_db_bench
+
+     RUNTIME DESTINATION bin
+  )
+endif()

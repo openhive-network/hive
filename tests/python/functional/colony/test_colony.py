@@ -69,6 +69,7 @@ def test_colony_on_basic_network_structure(
     for witness in WITNESSES:
         witness_node.config.private_key.append(tt.Account(witness).private_key)
     witness_node.config.private_key.append(tt.Account("initminer").private_key)
+    enable_production_on_replayed_head(witness_node)
 
     colony_node = tt.ApiNode()
     nodes.append(colony_node)
@@ -99,9 +100,7 @@ def test_colony_on_basic_network_structure(
 
     assert witness_node.is_running(), "Witness node didn't work"
     assert colony_node.is_running(), "Colony node didn't work"
-    # Use lower transaction threshold and longer timeout for basic network test -
-    # network coordination overhead means colony may not reach full 5000 txn/block target under CI load
-    wait_for_start_colony(witness_node, min_trx_in_block=2500, timeout=420)
+    wait_for_start_colony(witness_node, min_trx_in_block=5000)
 
 
 @pytest.mark.testnet
@@ -168,6 +167,7 @@ def test_multiple_colony_nodes_communication_with_single_witness_node(
     witness_node.config.shared_file_size = "4G"
     witness_node.config.witness.append("initminer")
     witness_node.config.private_key.append(tt.PrivateKey("initminer"))
+    enable_production_on_replayed_head(witness_node)
 
     witness_node_p2p_endpoint = ttcn.generate_free_addresses(1)
     witness_node.config.p2p_endpoint = witness_node_p2p_endpoint[0]
@@ -199,9 +199,73 @@ def test_multiple_colony_nodes_communication_with_single_witness_node(
     )
 
     assert all(node.is_running() for node in nodes), "At least one node is not working"
-    # Use lower transaction threshold for multi-node test - network coordination
-    # overhead means colony may not reach full 5000 txn/block target under CI load
-    wait_for_start_colony(witness_node, min_trx_in_block=2500, timeout=420)
+    wait_for_start_colony(witness_node, min_trx_in_block=5000)
+
+
+@pytest.mark.testnet
+def test_colony_sustained_load_across_inventory_limit(
+    block_log_single_sign: tt.BlockLog, alternate_chain_spec: tt.AlternateChainSpecs
+) -> None:
+    """
+    ColonyNode ●───────────● WitnessNode ●───────────● ObserverNode
+        ●─────────────────────────────────────────────────●
+
+    The witness is seeded with the colony and the observer with the witness; peer exchange then also links the colony
+    to the observer, so the three nodes form a full mesh and each link carries the whole transaction stream.
+
+    5000 transactions per block cross the per-peer inventory limit (60,000 advertisements per minute) after about
+    12 blocks. Over-limit advertisements used to be dropped for good, which stalled the colony; they must reach the
+    witness instead, so blocks stay full.
+    """
+    witness_node = tt.WitnessNode(witnesses=["initminer", *WITNESSES])
+    witness_node.config.shared_file_size = "4G"
+    for witness in WITNESSES:
+        witness_node.config.private_key.append(tt.Account(witness).private_key)
+    witness_node.config.private_key.append(tt.Account("initminer").private_key)
+    enable_production_on_replayed_head(witness_node)
+
+    colony_node = tt.ApiNode()
+    colony_node.config.shared_file_size = "4G"
+    prepare_colony_config(colony_node)
+    colony_node.config.colony_start_at_block = block_log_single_sign.get_head_block_number()
+
+    observer_node = tt.ApiNode()
+    observer_node.config.shared_file_size = "4G"
+
+    colony_node.config.p2p_endpoint, witness_node.config.p2p_endpoint = ttcn.generate_free_addresses(2)
+    witness_node.config.p2p_seed_node = colony_node.config.p2p_endpoint
+    observer_node.config.p2p_seed_node = witness_node.config.p2p_endpoint
+
+    nodes = [witness_node, colony_node, observer_node]
+    for node in nodes:
+        node.run(
+            replay_from=block_log_single_sign,
+            timeout=180,
+            alternate_chain_specs=alternate_chain_spec,
+            exit_before_synchronization=True,
+        )
+
+    simultaneous_node_startup(
+        nodes,
+        timeout=180,
+        alternate_chain_specs=alternate_chain_spec,
+        wait_for_live=True,
+        time_control=tt.StartTimeControl(start_time=block_log_single_sign.get_head_block_time()),
+    )
+
+    min_trx_in_block = 5000 * 90 // 100
+    wait_for_start_colony(observer_node, min_trx_in_block=min_trx_in_block, timeout=420)
+
+    saturated_at = observer_node.get_last_block_number()
+    underfilled = {}
+    for block_num in range(saturated_at + 1, saturated_at + 26):
+        observer_node.wait_for_block_with_number(block_num)
+        trx_count = len(observer_node.api.block.get_block(block_num=block_num).block.transactions)
+        tt.logger.info(f"block {block_num}: {trx_count} transactions")
+        if trx_count < min_trx_in_block:
+            underfilled[block_num] = trx_count
+
+    assert not underfilled, f"Blocks with fewer than {min_trx_in_block} transactions after saturation: {underfilled}"
 
 
 def test_colony_with_unknown_colony_signer(
@@ -252,7 +316,15 @@ def prepare_colony_config(node: tt.ApiNode | tt.InitNode) -> None:
     node.config.colony_transactions_per_block = "5000"
 
 
-def wait_for_start_colony(node: tt.InitNode | tt.ApiNode, min_trx_in_block: int = 500, timeout: int = 300) -> None:
+def enable_production_on_replayed_head(witness_node: tt.WitnessNode) -> None:
+    """Let the network's only witness produce on its replayed head, even if it starts after the head's next slot."""
+    # The nodes start under faked time at the head block time. Opening a 4G state the replay has just written can take
+    # longer than one block interval on a disk-backed host; the witness then sees its head as stale and, being the
+    # only producer, never receives a recent block that would enable production.
+    witness_node.config.enable_stale_production = True
+
+
+def wait_for_start_colony(node: tt.InitNode | tt.ApiNode, min_trx_in_block: int = 500, timeout: int = 240) -> None:
     def is_colony_started() -> bool:
         return (
             len(node.api.block.get_block(block_num=node.get_last_block_number()).block.transactions) >= min_trx_in_block

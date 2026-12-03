@@ -2,6 +2,7 @@
 
 #include <hive/chain/database.hpp>
 #include <hive/chain/irreversible_block_data.hpp>
+#include <hive/chain/external_storage/comments_handler.hpp>
 #include <hive/chain/notifications.hpp>
 #include <hive/chain/rc/rc_utility.hpp>
 #include <hive/chain/hive_evaluator.hpp>
@@ -14,6 +15,7 @@
 #include <hive/chain/detail/state/block_summary_object_multiindex.hpp>
 #include <hive/chain/detail/state/feed_history_object_multiindex.hpp>
 #include <hive/chain/detail/state/reward_fund_object_multiindex.hpp>
+#include <hive/chain/detail/state/state_stamp_data_object_multiindex.hpp>
 #include <hive/chain/detail/state/witness_objects_multiindex.hpp>
 
 #include <hive/chain/util/rd_setup.hpp>
@@ -22,6 +24,8 @@
 #include <hive/protocol/get_config.hpp>
 
 #include <appbase/plugin.hpp>
+
+#include <boost/scope_exit.hpp>
 
 #include "database_impl.hpp"
 
@@ -34,6 +38,7 @@ void database::initialize_evaluators()
   register_account_evaluators( _my->_evaluator_registry );
   register_witness_evaluators( _my->_evaluator_registry );
   register_dhf_evaluators( _my->_evaluator_registry );
+  register_rc_evaluators( _my->_evaluator_registry );
 
   rc().initialize_evaluators();
 }
@@ -69,8 +74,20 @@ void database::initialize_irreversible_storage()
   last_irreversible_object = s->find_or_construct<irreversible_block_data_type>( "irreversible" )(
     allocator< irreversible_block_data_type >( s )
   );
+  _my->_last_irreversible_block_num.store( last_irreversible_object->_irreversible_block_num, std::memory_order_release );
 
-  cached_lib = last_irreversible_object->_irreversible_block_data.create_full_block();
+  cached_lib.store( last_irreversible_object->_irreversible_block_data.create_full_block() );
+}
+
+void database::on_segment_remapped()
+{
+  reset_singleton_cache();
+  // the hint is an undo change count of proposal_index, and the rebuilt index wrapper counts from zero again
+  set_may_have_removed_proposals();
+  last_irreversible_object = get_segment_manager()->find<irreversible_block_data_type>( "irreversible" ).first;
+  FC_ASSERT( last_irreversible_object != nullptr, "Irreversible block data is missing from the remapped storage" );
+  if( _comments_handler )
+    _comments_handler->on_segment_remapped();
 }
 
 void database::verify_match_of_state_objects_definitions_from_shm()
@@ -86,18 +103,65 @@ void database::verify_match_of_state_objects_definitions_from_shm()
   _my->delete_decoded_types_data_storage();
 }
 
+std::unique_ptr<util::decoded_types_data_storage> database::collect_current_state_definitions()
+{
+  FC_ASSERT( !_my->_decoded_types_data_storage, "State definitions are being collected already" );
+
+  _my->create_new_decoded_types_data_storage();
+  _collecting_state_definitions_only = true;
+  BOOST_SCOPE_EXIT( this_ )
+  {
+    this_->_collecting_state_definitions_only = false;
+    this_->_my->_decoded_types_data_storage.reset();
+  } BOOST_SCOPE_EXIT_END
+
+  _my->_decoded_types_data_storage->register_new_type<irreversible_block_data_type>();
+  initialize_indexes();
+  return std::move( _my->_decoded_types_data_storage );
+}
+
+void database::verify_match_of_state_objects_definitions( const std::string& decoded_state_objects_data )
+{
+  util::verify_match_of_state_definitions( *collect_current_state_definitions(), decoded_state_objects_data );
+}
+
+void database::verify_match_of_state_objects_serialization( const std::string& serialized_state_objects_data )
+{
+  util::verify_match_of_state_serialization( *collect_current_state_definitions(), serialized_state_objects_data );
+}
+
+std::string database::get_current_state_objects_serialization_data()
+{
+  return collect_current_state_definitions()->generate_serialized_types_data_json_string();
+}
+
 void database::verify_match_of_blockchain_configuration()
 {
-  fc::mutable_variant_object current_blockchain_config = protocol::get_config(get_treasury_name(), get_chain_id());
-  fc::variant full_current_blockchain_config_as_variant;
-  fc::to_variant(current_blockchain_config, full_current_blockchain_config_as_variant);
-  const std::string full_current_blockchain_config_as_json_string = fc::json::to_string(full_current_blockchain_config_as_variant);
-
   const std::string full_stored_blockchain_config_json = get_blockchain_config_from_shm();
 
   if (full_stored_blockchain_config_json.empty())
-    set_blockchain_config(full_current_blockchain_config_as_json_string);
-  else if (full_stored_blockchain_config_json != full_current_blockchain_config_as_json_string)
+  {
+    fc::variant full_current_blockchain_config_as_variant;
+    fc::to_variant(protocol::get_config(get_treasury_name(), get_chain_id()), full_current_blockchain_config_as_variant);
+    set_blockchain_config(fc::json::to_string(full_current_blockchain_config_as_variant));
+  }
+  else
+    verify_match_of_blockchain_configuration(get_treasury_name(), full_stored_blockchain_config_json);
+}
+
+void database::verify_match_of_blockchain_configuration( const std::string& stored_blockchain_config_json ) const
+{
+  // newly created state is at hardfork 0; the treasury name is excluded from the comparison anyway
+  verify_match_of_blockchain_configuration( get_treasury_name( 0 ), stored_blockchain_config_json );
+}
+
+void database::verify_match_of_blockchain_configuration( const std::string& treasury_name, const std::string& full_stored_blockchain_config_json ) const
+{
+  fc::mutable_variant_object current_blockchain_config = protocol::get_config(treasury_name, get_chain_id());
+  fc::variant full_current_blockchain_config_as_variant;
+  fc::to_variant(current_blockchain_config, full_current_blockchain_config_as_variant);
+
+  if (full_stored_blockchain_config_json != fc::json::to_string(full_current_blockchain_config_as_variant))
     util::verify_match_of_blockchain_configuration(current_blockchain_config, full_current_blockchain_config_as_variant, full_stored_blockchain_config_json);
 }
 
@@ -330,6 +394,10 @@ void database::init_genesis()
       util::rd_setup_dynamics_params( account_subsidy_user_params, account_subsidy_system_params, wso.account_subsidy_rd );
       util::rd_setup_dynamics_params( account_subsidy_per_witness_user_params, account_subsidy_system_params, wso.account_subsidy_witness_rd );
     } );
+
+    // Create collector of state stamps - stamps can be published from the start, but blocks can only
+    // carry them since HF29, so the first block after HF29 commits everything published before it
+    create< state_stamp_data_object >();
   }
   FC_CAPTURE_AND_RETHROW()
 }
@@ -357,24 +425,22 @@ struct fcall<TResult(TArgs...)>
   fcall() = default;
   fcall(const TNotification& func, util::advanced_benchmark_dumper& dumper,
     const abstract_plugin& plugin, const std::string& context, const std::string& item_name)
-    : _func(func), _benchmark_dumper(dumper), _context(context), _name(item_name) {}
+    : _func(func), _benchmark_dumper(dumper),
+      _benchmark_counter( util::advanced_benchmark_dumper::register_counter( context, item_name ) ) {}
 
   void operator () (TArgs&&... args)
   {
-    if (_benchmark_dumper.is_enabled())
-      _benchmark_dumper.begin();
+    util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
     _func(std::forward<TArgs>(args)...);
 
-    if (_benchmark_dumper.is_enabled())
-      _benchmark_dumper.end( _context, _name );
+    benchmark.stop( _benchmark_counter );
   }
 
 private:
-  TNotification                    _func;
-  util::advanced_benchmark_dumper& _benchmark_dumper;
-  std::string                      _context;
-  std::string                      _name;
+  TNotification                                     _func;
+  util::advanced_benchmark_dumper&                  _benchmark_dumper;
+  util::advanced_benchmark_dumper::counter_id_type  _benchmark_counter;
 };
 
 template <typename TResult, typename... TArgs>
@@ -397,50 +463,36 @@ database::signal_connection_ptr connect_signal_impl( TSignal& signal, const TNot
   return hive::utilities::make_signal_connection_ptr( signal.connect(group, fcall_wrapper) );
 }
 
-database::signal_connection_ptr database::add_pre_apply_operation_handler( const apply_operation_handler_t& func,
-  const abstract_plugin& plugin, int32_t group )
+// Local helper function for connecting operation handlers with benchmarking support (separate counter for each operation)
+template <bool IS_PRE_OPERATION, typename TSignal>
+database::signal_connection_ptr connect_operation_signal_impl( TSignal& signal, const database::apply_operation_handler_t& func,
+  util::advanced_benchmark_dumper& benchmark_dumper, const abstract_plugin& plugin, int32_t group )
 {
-  std::string context = util::advanced_benchmark_dumper::generate_context_desc< true >( plugin.get_name() );
-  auto complex_func = [this, func, context]( const operation_notification& o )
+  // shared by all copies of the handler (counters are registered on first use)
+  auto benchmark_counters = std::make_shared< util::advanced_benchmark_dumper::variant_counters< operation > >(
+    util::advanced_benchmark_dumper::generate_context_desc< IS_PRE_OPERATION >( plugin.get_name() ) );
+  auto complex_func = [&benchmark_dumper, func, benchmark_counters]( const operation_notification& o )
   {
-    std::string name;
-
-    if (_benchmark_dumper.is_enabled())
-    {
-      name = o.op.get_stored_type_name();
-      _benchmark_dumper.begin();
-    }
+    util::advanced_benchmark_dumper::measurement benchmark( benchmark_dumper );
 
     func( o );
 
-    if (_benchmark_dumper.is_enabled())
-      _benchmark_dumper.end( context, name );
+    benchmark.stop( *benchmark_counters, o.op );
   };
 
-  return hive::utilities::make_signal_connection_ptr( _my->_pre_apply_operation_signal.connect(group, complex_func) );
+  return hive::utilities::make_signal_connection_ptr( signal.connect( group, complex_func ) );
+}
+
+database::signal_connection_ptr database::add_pre_apply_operation_handler( const apply_operation_handler_t& func,
+  const abstract_plugin& plugin, int32_t group )
+{
+  return connect_operation_signal_impl<true>( _my->_pre_apply_operation_signal, func, _benchmark_dumper, plugin, group );
 }
 
 database::signal_connection_ptr database::add_post_apply_operation_handler( const apply_operation_handler_t& func,
   const abstract_plugin& plugin, int32_t group )
 {
-  std::string context = util::advanced_benchmark_dumper::generate_context_desc< false >( plugin.get_name() );
-  auto complex_func = [this, func, context]( const operation_notification& o )
-  {
-    std::string name;
-
-    if (_benchmark_dumper.is_enabled())
-    {
-      name = o.op.get_stored_type_name();
-      _benchmark_dumper.begin();
-    }
-
-    func( o );
-
-    if (_benchmark_dumper.is_enabled())
-      _benchmark_dumper.end( context, name );
-  };
-
-  return hive::utilities::make_signal_connection_ptr( _my->_post_apply_operation_signal.connect(group, complex_func) );
+  return connect_operation_signal_impl<false>( _my->_post_apply_operation_signal, func, _benchmark_dumper, plugin, group );
 }
 
 database::signal_connection_ptr database::add_pre_apply_transaction_handler( const apply_transaction_handler_t& func,

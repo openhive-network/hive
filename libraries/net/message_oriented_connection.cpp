@@ -33,7 +33,11 @@
 #include <graphene/net/config.hpp>
 #include <graphene/net/core_messages.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <limits>
+#include <memory>
 
 #ifdef DEFAULT_LOGGER
 # undef DEFAULT_LOGGER
@@ -62,14 +66,21 @@ namespace graphene { namespace net {
       fc::time_point _connected_time;
       fc::time_point _last_message_received_time;
       fc::time_point _last_message_sent_time;
+      std::optional<message_in_progress> _message_in_progress;
 
       bool _send_message_in_progress;
+      /// set once we close the socket ourselves, after which the read loop failing is expected
+      bool _closed_locally;
+      /// see allow_full_size_messages()
+      size_t _buffer_size = GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE;
+      uint32_t _maximum_message_size = GRAPHENE_NET_MAXIMUM_HANDSHAKE_MESSAGE_SIZE;
 #ifndef NDEBUG
       fc::thread* _thread;
 #endif
 
       void read_loop();
       void start_read_loop();
+      void send_padded_messages(const message_to_write* messages_to_send, size_t message_count);
     public:
       fc::tcp_socket& get_socket();
       void accept();
@@ -81,14 +92,18 @@ namespace graphene { namespace net {
       ~message_oriented_connection_impl();
 
       void send_message(const message& message_to_send);
+      void send_messages(const std::vector<message_to_write>& messages_to_send);
       void close_connection();
       void destroy_connection(const char* caller);
+      void allow_full_size_messages();
 
       uint64_t get_total_bytes_sent() const;
       uint64_t get_total_bytes_received() const;
 
       fc::time_point get_last_message_sent_time() const;
       fc::time_point get_last_message_received_time() const;
+      fc::time_point get_last_write_progress_time() const { return _sock.get_last_write_time(); }
+      const std::optional<message_in_progress>& get_message_in_progress() const { return _message_in_progress; }
       fc::time_point get_connection_time() const { return _connected_time; }
       fc::sha512 get_shared_secret() const;
     };
@@ -99,7 +114,8 @@ namespace graphene { namespace net {
       _delegate(delegate),
       _bytes_received(0),
       _bytes_sent(0),
-      _send_message_in_progress(false)
+      _send_message_in_progress(false),
+      _closed_locally(false)
 #ifndef NDEBUG
       ,_thread(&fc::thread::current())
 #endif
@@ -142,44 +158,122 @@ namespace graphene { namespace net {
     void message_oriented_connection_impl::read_loop()
     {
       VERIFY_CORRECT_THREAD();
-      const int BUFFER_SIZE = 16;
-      const int LEFTOVER = BUFFER_SIZE - sizeof(message_header);
-      static_assert(BUFFER_SIZE >= sizeof(message_header), "insufficient buffer");
+      // every async read reschedules this task, which on a busy p2p thread waits behind every other peer's
+      // tasks; so each read takes whatever the kernel holds, up to the buffer's size (_buffer_size), and every
+      // complete message in it is handled before the next read.  At most this many messages are handled before
+      // other tasks get to run: a read whose bytes are already there may return without letting them run, so
+      // the count goes on across reads until the loop yields
+      const size_t messages_between_yields = 256;
+      // The loop yields by waiting for a task it posts: fc runs tasks and ready contexts in the order they became
+      // ready (it doesn't apply a task's priority), so every task ready when the loop yields runs before it goes on.
+      // fc::yield() switches to the most urgent ready context only and lowers that one's priority for good, so a task
+      // ready behind it can lose to the rescheduled loop for another run of messages.  The task asks for the lowest
+      // priority; a scheduler that applied it would run it only once no other task were ready, so the wait ends after
+      // GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS at the latest and the loop goes on in its turn
+      const auto let_ready_tasks_run = []() {
+        try
+        {
+          fc::async([](){}, "message_oriented_connection yield", fc::priority(std::numeric_limits<int>::min()))
+            .wait(fc::milliseconds(GRAPHENE_NET_READ_LOOP_YIELD_MAX_WAIT_MS));
+        }
+        catch (const fc::timeout_exception&)
+        {
+          // the other tasks had that long
+        }
+      };
+      static_assert(GRAPHENE_NET_HANDSHAKE_BUFFER_SIZE % 16 == 0 && GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0,
+                    "reads must be whole AES blocks");
+      static_assert(sizeof(message_header) <= 16, "a message header must fit in the first AES block");
 
       _connected_time = fc::time_point::now();
+      // a message handler may close the socket, after which asking it for the endpoint fails
+      fc::optional<fc::ip::endpoint> remote_endpoint;
 
       fc::oexception exception_to_rethrow;
       bool call_on_connection_closed = false;
 
       try
       {
+        remote_endpoint = get_socket().remote_endpoint();
+        // decrypted bytes not yet handed out are [buffer_begin, buffer_end); every message takes a whole
+        // number of AES blocks, so both stay multiples of 16
+        size_t read_buffer_size = _buffer_size;
+        std::unique_ptr<char[]> buffer(new char[read_buffer_size]);
+        size_t buffer_begin = 0;
+        size_t buffer_end = 0;
+        size_t messages_since_last_yield = 0;
+        // when the last read returned; a message's header came with the last read when the header is parsed
+        fc::time_point last_read_time;
+        auto read_into = [&](char* destination, size_t max_bytes) {
+          const size_t bytes = _sock.readsome(destination, max_bytes);
+          last_read_time = fc::time_point::now();
+          if (_message_in_progress)
+          {
+            _message_in_progress->bytes_read = std::min(_message_in_progress->bytes_read + bytes, _message_in_progress->bytes_total);
+            _message_in_progress->last_progress = last_read_time;
+          }
+          return bytes;
+        };
+        auto grow_buffer = [&]() {
+          std::unique_ptr<char[]> grown(new char[_buffer_size]);
+          memcpy(grown.get(), buffer.get() + buffer_begin, buffer_end - buffer_begin);
+          buffer = std::move(grown);
+          buffer_end -= buffer_begin;
+          buffer_begin = 0;
+          read_buffer_size = _buffer_size;
+        };
+        auto buffer_at_least = [&](size_t byte_count) {
+          if (buffer_end - buffer_begin >= byte_count)
+            return;
+          memmove(buffer.get(), buffer.get() + buffer_begin, buffer_end - buffer_begin);
+          buffer_end -= buffer_begin;
+          buffer_begin = 0;
+          while (buffer_end < byte_count)
+            buffer_end += read_into(buffer.get() + buffer_end, read_buffer_size - buffer_end);
+        };
+
         message m;
         while( true )
         {
-          char buffer[BUFFER_SIZE];
-          _sock.read(buffer, BUFFER_SIZE);
-          _bytes_received += BUFFER_SIZE;
-          memcpy((char*)&m, buffer, sizeof(message_header));
+          if (read_buffer_size != _buffer_size)
+            grow_buffer();
+          buffer_at_least(16);
+          memcpy((char*)&m, buffer.get() + buffer_begin, sizeof(message_header));
 
+          // checked before anything is allocated for the message
+          FC_ASSERT( m.size <= _maximum_message_size, "", ("m.size",m.size)("maximum_message_size",_maximum_message_size) );
 
-          FC_ASSERT( m.size <= MAX_MESSAGE_SIZE, "", ("m.size",m.size)("MAX_MESSAGE_SIZE",MAX_MESSAGE_SIZE) );
-
-          size_t remaining_bytes_with_padding = 16 * ((m.size - LEFTOVER + 15) / 16);
-          fc::time_point read_first_bytes_time = fc::time_point::now();
-          dlog("begun reading message of type ${type} from ${peer}, with ${remaining_bytes_with_padding} bytes left to read", 
-               ("type", (core_message_type_enum)m.msg_type)("peer", get_socket().remote_endpoint())(remaining_bytes_with_padding));
-          m.data.resize(LEFTOVER + remaining_bytes_with_padding); //give extra 16 bytes to allow for padding added in send call
-          std::copy(buffer + sizeof(message_header), buffer + sizeof(buffer), m.data.begin());
-          if (remaining_bytes_with_padding)
+          const size_t size_with_padding = 16 * ((sizeof(message_header) + m.size + 15) / 16);
+          // the bytes buffered past the header may already hold part of the message, or all of it
+          const uint64_t bytes_with_header = std::min<uint64_t>(buffer_end - buffer_begin, size_with_padding);
+          _message_in_progress = message_in_progress{m.msg_type, bytes_with_header, bytes_with_header, size_with_padding,
+                                                     last_read_time, last_read_time};
+          if (size_with_padding <= read_buffer_size)
           {
-            _sock.read(&m.data[LEFTOVER], remaining_bytes_with_padding);
-            _bytes_received += remaining_bytes_with_padding;
+            buffer_at_least(size_with_padding);
+            const char* payload = buffer.get() + buffer_begin + sizeof(message_header);
+            m.data.assign(payload, payload + m.size);
+            buffer_begin += size_with_padding;
           }
-          fc::time_point read_last_bytes_time = fc::time_point::now();
-          fc::microseconds read_duration = read_last_bytes_time - read_first_bytes_time;
-          dlog("read complete ${type} message from ${peer} in ${read_duration}μs, decoding and passing to node", 
-               ("type", (core_message_type_enum)m.msg_type)(read_duration)("peer", get_socket().remote_endpoint()));
-          m.data.resize(m.size); // truncate off the padding bytes
+          else
+          {
+            // too big for the buffer: take what it holds, then read the rest straight into the message
+            const size_t buffered_bytes = buffer_end - buffer_begin;
+            m.data.resize(size_with_padding - sizeof(message_header));
+            std::copy(buffer.get() + buffer_begin + sizeof(message_header), buffer.get() + buffer_end, m.data.begin());
+            buffer_begin = buffer_end = 0;
+            fc::time_point read_first_bytes_time = fc::time_point::now();
+            // read as it comes, so the progress of a large message (a block on a slow link) can be seen
+            for (size_t read_bytes = buffered_bytes; read_bytes < size_with_padding; )
+              read_bytes += read_into(&m.data[read_bytes - sizeof(message_header)], size_with_padding - read_bytes);
+            dlog("read the last ${bytes} bytes of a ${type} message from ${peer} in ${read_duration}us",
+                 ("bytes", size_with_padding - buffered_bytes)("type", (core_message_type_enum)m.msg_type)
+                 ("peer", remote_endpoint)("read_duration", fc::time_point::now() - read_first_bytes_time));
+            m.data.resize(m.size); // truncate off the padding bytes
+          }
+          _bytes_received += size_with_padding;
+          dlog("read complete ${type} message from ${peer}, decoding and passing to node",
+               ("type", (core_message_type_enum)m.msg_type)("peer", remote_endpoint));
 
           _last_message_received_time = fc::time_point::now();
 
@@ -187,7 +281,7 @@ namespace graphene { namespace net {
           {
             // message handling errors are warnings...
             _delegate->on_message(_self, m);
-            dlog("node is done handling message from ${peer}", ("peer", get_socket().remote_endpoint()));
+            dlog("node is done handling message from ${peer}", ("peer", remote_endpoint));
           }
           /// Dedicated catches needed to distinguish from general fc::exception
           catch ( const fc::canceled_exception& e ) { throw e; }
@@ -195,9 +289,21 @@ namespace graphene { namespace net {
           catch ( const fc::exception& e)
           {
             /// Here loop should be continued so exception should be just caught locally.
-            wlog( "message transmission failed ${er}", ("er", e.to_detail_string() ) );
+            if (!_closed_locally)
+              wlog( "message transmission failed ${er}", ("er", e.to_detail_string() ) );
             throw;
           }
+          _message_in_progress.reset();
+
+          if (!_closed_locally && ++messages_since_last_yield >= messages_between_yields)
+          {
+            let_ready_tasks_run();
+            messages_since_last_yield = 0;
+          }
+          // a connection closed by the handler, or by another task while this one yielded, gets no more
+          // of its messages; the next read ends the loop
+          if (_closed_locally)
+            buffer_begin = buffer_end;
         }
       }
       catch ( const fc::canceled_exception& e )
@@ -212,9 +318,16 @@ namespace graphene { namespace net {
       }
       catch ( const fc::exception& e )
       {
-        elog( "disconnected ${er}", ("er", e.to_detail_string() ) );
         call_on_connection_closed = true;
-        exception_to_rethrow = fc::unhandled_exception(FC_LOG_MESSAGE(warn, "disconnected: ${e}", ("e", e.to_detail_string())));
+        // reading from a socket we closed ourselves (e.g. after rejecting the peer's hello) fails
+        // with "Bad file descriptor" or "Operation canceled"; that is the normal end of the connection
+        if (_closed_locally)
+          dlog( "read loop for ${peer} ended after the connection was closed locally: ${er}", ("peer", remote_endpoint)("er", e.to_string() ) );
+        else
+        {
+          elog( "disconnected ${er}", ("er", e.to_detail_string() ) );
+          exception_to_rethrow = fc::unhandled_exception(FC_LOG_MESSAGE(warn, "disconnected: ${e}", ("e", e.to_detail_string())));
+        }
       }
       catch ( const std::exception& e )
       {
@@ -229,6 +342,7 @@ namespace graphene { namespace net {
         exception_to_rethrow = fc::unhandled_exception(FC_LOG_MESSAGE(warn, "disconnected: ${e}", ("e", fc::except_str())));
       }
 
+      _message_in_progress.reset();
       if (call_on_connection_closed)
         _delegate->on_connection_closed(_self);
 
@@ -239,18 +353,20 @@ namespace graphene { namespace net {
     void message_oriented_connection_impl::send_message(const message& message_to_send)
     {
       VERIFY_CORRECT_THREAD();
-#if 0 // this gets too verbose
-#ifndef NDEBUG
-      fc::optional<fc::ip::endpoint> remote_endpoint;
-      if (_sock.get_socket().is_open())
-        remote_endpoint = _sock.get_socket().remote_endpoint();
-      struct scope_logger {
-        const fc::optional<fc::ip::endpoint>& endpoint;
-        scope_logger(const fc::optional<fc::ip::endpoint>& endpoint) : endpoint(endpoint) { dlog("entering message_oriented_connection::send_message() for peer ${endpoint}", ("endpoint", endpoint)); }
-        ~scope_logger() { dlog("leaving message_oriented_connection::send_message() for peer ${endpoint}", ("endpoint", endpoint)); }
-      } send_message_scope_logger(remote_endpoint);
-#endif
-#endif
+      const message_to_write bytes_to_send{message_to_send, message_to_send.data.data()};
+      send_padded_messages(&bytes_to_send, 1);
+    }
+
+    void message_oriented_connection_impl::send_messages(const std::vector<message_to_write>& messages_to_send)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (!messages_to_send.empty())
+        send_padded_messages(messages_to_send.data(), messages_to_send.size());
+    }
+
+    void message_oriented_connection_impl::send_padded_messages(const message_to_write* messages_to_send, size_t message_count)
+    {
+      VERIFY_CORRECT_THREAD();
       struct verify_no_send_in_progress {
         bool& var;
         verify_no_send_in_progress(bool& var) : var(var)
@@ -265,22 +381,52 @@ namespace graphene { namespace net {
 
       try
       {
-        size_t size_of_message_and_header = sizeof(message_header) + message_to_send.size;
-        if( message_to_send.size > MAX_MESSAGE_SIZE )
-           elog("Trying to send a message larger than MAX_MESSAGE_SIZE. This probably won't work...");
-        //pad the message we send to a multiple of 16 bytes
-        size_t size_with_padding = 16 * ((size_of_message_and_header + 15) / 16);
-        std::unique_ptr<char[]> padded_message(new char[size_with_padding]);
-
-        memcpy(padded_message.get(), (char*)&message_to_send, sizeof(message_header));
-        memcpy(padded_message.get() + sizeof(message_header), message_to_send.data.data(), message_to_send.size );
-        char* paddingSpace = padded_message.get() + sizeof(message_header) + message_to_send.size;
-        size_t toClean = size_with_padding - size_of_message_and_header;
-        memset(paddingSpace, 0, toClean);
-
-        _sock.write(padded_message.get(), size_with_padding);
+        // each message is padded to a multiple of 16 bytes on its own, so a batch puts on the wire
+        // exactly the bytes the same messages sent one by one would
+        size_t total_size_with_padding = 0;
+        for (size_t i = 0; i < message_count; ++i)
+        {
+          if( messages_to_send[i].header.size > MAX_MESSAGE_SIZE )
+             elog("Trying to send a message larger than MAX_MESSAGE_SIZE. This probably won't work...");
+          total_size_with_padding += 16 * ((sizeof(message_header) + messages_to_send[i].header.size + 15) / 16);
+        }
+        // the batch is staged through a buffer of at most one connection buffer, the most stcp_socket encrypts and
+        // writes at a time anyway, rather than copied whole: a message as large as MAX_MESSAGE_SIZE being written to a
+        // peer that reads slowly holds no private copy of itself.  Every write but the last takes a full staging
+        // buffer, and the batch is whole AES blocks, so each write is too
+        static_assert(GRAPHENE_NET_CONNECTION_BUFFER_SIZE % 16 == 0, "stcp_socket writes whole AES blocks");
+        const size_t staging_size = std::min<size_t>(total_size_with_padding, GRAPHENE_NET_CONNECTION_BUFFER_SIZE);
+        std::unique_ptr<char[]> staging(new char[staging_size]);
+        size_t staged = 0;
+        const auto stage = [&](const char* bytes, size_t byte_count) {
+          while (byte_count > 0)
+          {
+            const size_t taken = std::min(byte_count, staging_size - staged);
+            memcpy(staging.get() + staged, bytes, taken);
+            staged += taken;
+            bytes += taken;
+            byte_count -= taken;
+            if (staged == staging_size)
+            {
+              _sock.write(staging.get(), staged);
+              staged = 0;
+            }
+          }
+        };
+        static const char padding[16] = {};
+        for (size_t i = 0; i < message_count; ++i)
+        {
+          const message_to_write& message_to_send = messages_to_send[i];
+          size_t size_of_message_and_header = sizeof(message_header) + message_to_send.header.size;
+          size_t size_with_padding = 16 * ((size_of_message_and_header + 15) / 16);
+          stage((const char*)&message_to_send.header, sizeof(message_header));
+          stage(message_to_send.payload, message_to_send.header.size);
+          stage(padding, size_with_padding - size_of_message_and_header);
+        }
+        if (staged > 0)
+          _sock.write(staging.get(), staged);
         _sock.flush();
-        _bytes_sent += size_with_padding;
+        _bytes_sent += total_size_with_padding;
         _last_message_sent_time = fc::time_point::now();
       } FC_RETHROW_EXCEPTIONS( warn, "unable to send message" );
     }
@@ -288,7 +434,16 @@ namespace graphene { namespace net {
     void message_oriented_connection_impl::close_connection()
     {
       VERIFY_CORRECT_THREAD();
+      _closed_locally = true;
       _sock.close();
+    }
+
+    void message_oriented_connection_impl::allow_full_size_messages()
+    {
+      VERIFY_CORRECT_THREAD();
+      _maximum_message_size = MAX_MESSAGE_SIZE;
+      _buffer_size = GRAPHENE_NET_CONNECTION_BUFFER_SIZE;
+      _sock.set_buffer_size(GRAPHENE_NET_CONNECTION_BUFFER_SIZE);
     }
 
     void message_oriented_connection_impl::destroy_connection(const char* caller)
@@ -386,6 +541,11 @@ namespace graphene { namespace net {
     my->send_message(message_to_send);
   }
 
+  void message_oriented_connection::send_messages(const std::vector<message_to_write>& messages_to_send)
+  {
+    my->send_messages(messages_to_send);
+  }
+
   void message_oriented_connection::close_connection()
   {
     my->close_connection();
@@ -394,6 +554,11 @@ namespace graphene { namespace net {
   void message_oriented_connection::destroy_connection(const char* caller)
   {
     my->destroy_connection(caller);
+  }
+
+  void message_oriented_connection::allow_full_size_messages()
+  {
+    my->allow_full_size_messages();
   }
 
   uint64_t message_oriented_connection::get_total_bytes_sent() const
@@ -414,6 +579,14 @@ namespace graphene { namespace net {
   fc::time_point message_oriented_connection::get_last_message_received_time() const
   {
     return my->get_last_message_received_time();
+  }
+  fc::time_point message_oriented_connection::get_last_write_progress_time() const
+  {
+    return my->get_last_write_progress_time();
+  }
+  const std::optional<message_in_progress>& message_oriented_connection::get_message_in_progress() const
+  {
+    return my->get_message_in_progress();
   }
   fc::time_point message_oriented_connection::get_connection_time() const
   {

@@ -9,10 +9,6 @@ stages:
 variables:
   PYTEST_NUMBER_OF_PROCESSES: 8
 
-  # Docker image tags from common-ci-configuration with util-linux for NFS flock support
-  DOCKER_BUILDER_TAG: "3dd346380da7f28cdaf3ef3955559c905d94bd1c"
-  DOCKER_DIND_TAG: "3dd346380da7f28cdaf3ef3955559c905d94bd1c"
-
   # Fetch strategy reuses workspace between jobs, reducing GitLab server load.
   # Full clone (depth 0) enables efficient incremental fetches - shallow clones
   # don't reduce server CPU and make fetch less effective.
@@ -34,7 +30,7 @@ variables:
   BLOCK_LOG_SOURCE_DIR_5M: /blockchain/block_log_5m
 
   # sccache distributed compiler cache (Redis backend on builder-10)
-  SCCACHE_REDIS: "redis://192.168.50.109:6379"
+  SCCACHE_REDIS: "redis://sccache.syncad.com:6379"
   SCCACHE_CACHE_SIZE: "50G"
   BLOCK_LOG_SOURCE_DIR_MIRRORNET_5M: /blockchain/block_log_5m_mirrornet
 
@@ -54,9 +50,34 @@ variables:
   # Python 3.14 compatibility - allow PyO3-based packages to build
   PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
 
+  # Set to "ON" by hand (Run pipeline) to build and test the shared-library variant (CMake's HIVE_BUILD_SHARED_LIBS)
+  # instead of the static one: the build jobs publish <commit>-shared images (built for the commit, never taken from
+  # the static images' cache, never re-tagged latest/stable/<tag>), and the test jobs run against them. Change
+  # detection, the static linking check and the multiarch (cross) builds stand down; nothing else changes.
+  HIVE_BUILD_SHARED_LIBS: "OFF"
+
   # Set to "true" to run poetry update and test with latest dependency versions
   TEST_WITH_LATEST_DEPENDENCIES: "false"
   STATIC_ANALYSIS_WITH_LATEST_DEPENDENCIES: "false"
+
+# AIDEV's own gates verify ai/* and session/* work, so pushes to AIDEV branches
+# don't run CI and keep them off the shared runners. ai/* never runs CI.
+# session/* and aidev/integration run CI only when started from the web or the
+# API: a session pipeline on request (`aidev ci run`) when a lead wants CI
+# evidence for a session tip, an aidev/integration one to qualify an
+# aidev/integration -> develop MR. See .aidev/README.md. The first matching rule
+# wins, so the `never` rules stay first.
+# This replaces the workflow: rules of the Branch-Pipelines template below.
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^ai\//
+      when: never
+    - if: $CI_COMMIT_BRANCH =~ /^session\// && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
+      when: never
+    - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
+      when: never
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH
 
 include:
   - template: Workflows/Branch-Pipelines.gitlab-ci.yml
@@ -89,8 +110,11 @@ prepare_hived_image:
     HIVE_NETWORK_TYPE: mainnet
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for mainnet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -127,6 +151,7 @@ prepare_hived_data:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 cleanup_hived_cache_manual:
   extends: .cleanup_cache_manual_template
@@ -136,6 +161,7 @@ cleanup_hived_cache_manual:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 cleanup_cache_on_hived_builders:
   extends: .cleanup_cache_manual_template
@@ -144,6 +170,7 @@ cleanup_cache_on_hived_builders:
     CLEANUP_PATH_PATTERN: "$DATA_CACHE_HIVE_CLEANUP_PATTERN"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 cleanup_old_hived_cache:
   extends: .cleanup_old_cache_template
@@ -153,6 +180,7 @@ cleanup_old_hived_cache:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 
 testnet_node_build:
@@ -173,8 +201,11 @@ testnet_node_build:
       - "$BINARY_CACHE_PATH"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for testnet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -211,6 +242,7 @@ generate-wax-spec:
     API_TYPE: "jsonrpc"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 mirrornet_node_build:
   stage: build
@@ -227,8 +259,11 @@ mirrornet_node_build:
     HIVE_NETWORK_TYPE: mirrornet
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
+      # A shared-library pipeline (HIVE_BUILD_SHARED_LIBS) publishes only its <commit>-shared image
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then exit 0; fi
       source docker_image_name.env
       echo "Adding latest/stable/version tags for mirrornet image..."
       # Pull image to local daemon (may not be loaded when using cached builds)
@@ -266,6 +301,9 @@ mirrornet_node_build:
     # IMAGE_PATH: "" for mainnet, "/mirrornet" for mirrornet (set per job)
     IMAGE_PATH: ""
   rules:
+    # The shared-library variant has no cross build (scripts/build.sh)
+    - if: '$HIVE_BUILD_SHARED_LIBS == "ON"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_COMMIT_BRANCH == "master"'
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -274,6 +312,7 @@ mirrornet_node_build:
     - when: never
   tags:
     - bigjob
+    - $RUNNER_TRUST
   script:
     - |
       set -euo pipefail
@@ -358,6 +397,7 @@ extended_block_log_creation:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 mirrornet_replay_test:
   extends:
@@ -428,7 +468,7 @@ mirrornet_replay_test:
     - |
       # Fetch cache-manager from common-ci-configuration
       CACHE_MANAGER="/tmp/cache-manager.sh"
-      curl -fsSL "https://gitlab.syncad.com/hive/common-ci-configuration/-/raw/develop/scripts/cache-manager.sh" -o "$CACHE_MANAGER"
+      curl -fsSL "https://gitlab.syncad.com/hive/common-ci-configuration/-/raw/${COMMON_CI_REF}/scripts/cache-manager.sh" -o "$CACHE_MANAGER"
       chmod +x "$CACHE_MANAGER"
       "$CACHE_MANAGER" put hive block_log_5m_mirrornet "$MIRRORNET_BLOCKCHAIN_DATA_DIR/blockchain" || echo "Warning: cache-manager put failed"
     - ls -lAh /nfs/ci-cache/hive/
@@ -438,6 +478,7 @@ mirrornet_replay_test:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 .unit_tests_base:
   extends:
@@ -457,6 +498,7 @@ mirrornet_replay_test:
     FF_NETWORK_PER_BUILD: "true"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 chain_test:
   extends: .unit_tests_base
@@ -475,21 +517,41 @@ chain_test:
     when: always
     expire_in: 1 week
 
-# Split plugin_test into two parallel jobs:
-# - witness_tests uses real-time block production (slow, ~15 min)
+# Split plugin_test into parallel jobs:
+# - witness_tests uses real-time block production (slow, ~22 min serially), so it runs
+#   as shards by case group (scripts/ci-helpers/witness_test_units.sh), each case as its
+#   own process with its own timeout, junit report and log
 # - other suites use debug_generate_blocks (fast, ~5 min)
 
 plugin_test_witness:
   extends: .unit_tests_base
+  parallel:
+    matrix:
+      # UNIT_TIMEOUT: seconds before one case is killed (and reported failed), about 1.6x
+      # the longest case of the shard (colony_basic_test 444 s; 132 s in the others)
+      - SHARD: colony_basic
+        UNIT_TIMEOUT: "720"
+      - SHARD: [ colony, rest ]
+        UNIT_TIMEOUT: "300"
   script:
-    # -k: if plugin_test ignores/misses SIGTERM (e.g. stuck on a lock held by a wedged thread),
-    # send SIGKILL 1m later instead of running until GitLab's own 1h job timeout with no artifacts.
-    - timeout -k 1m 20m ./hived-testnet-binaries/plugin_test --run_test=witness_tests --log_format=JUNIT --log_sink=plugin_test_witness_results.xml --log_level=error > plugin_test_witness.log 2>&1
+    - curl -fsSL "${CI_SERVER_URL}/${CI_PROJECT_PATH}/-/raw/${CI_COMMIT_SHA}/scripts/run_chain_tests_parallel.sh" -o run_chain_tests_parallel.sh
+    - curl -fsSL "${CI_SERVER_URL}/${CI_PROJECT_PATH}/-/raw/${CI_COMMIT_SHA}/scripts/ci-helpers/witness_test_units.sh" -o witness_test_units.sh
+    - chmod +x run_chain_tests_parallel.sh witness_test_units.sh
+    - ./witness_test_units.sh ./hived-testnet-binaries/plugin_test "$SHARD" > witness_units.txt
+    # One case at a time: the cases time block production against the wall clock. The
+    # longest shard takes ~8 min (rest, 474 s serially); 15m leaves it ~45% headroom and
+    # still lets one wedged case reach its own UNIT_TIMEOUT and junit report. -k: if
+    # plugin_test ignores/misses SIGTERM, send SIGKILL 1m later instead of running until
+    # GitLab's own 1h job timeout with no artifacts.
+    - timeout -k 1m 15m ./run_chain_tests_parallel.sh ./hived-testnet-binaries/plugin_test 1 witness_units.txt "$UNIT_TIMEOUT"
   artifacts:
     reports:
-      junit: plugin_test_witness_results.xml
+      junit: hived-testnet-binaries/plugin_test_results.xml
     paths:
-      - plugin_test_witness.log
+      - witness_units.txt
+      - hived-testnet-binaries/plugin_test.log
+      - hived-testnet-binaries/plugin_test_parallel.log
+      - hived-testnet-binaries/plugin_test_logs/
     when: always
     expire_in: 1 week
 
@@ -507,6 +569,64 @@ plugin_test_api:
     when: always
     expire_in: 1 week
 
+# One-to-one p2p protocol scenarios (tests/unit/plugin_tests/p2p_protocol_tests.cpp): a node
+# under test and scripted in-process peers. The suite is disabled by default, so plugin_test_api
+# leaves it out; this job names it. It runs on develop, master and tags, and on branches whose
+# changes touch the p2p code or the suite; elsewhere it is manual. Each case is its own process,
+# one at a time: several cases wait for the node's timeouts against the wall clock. The cases are
+# split between two shards by their place in the list, every other case each.
+plugin_test_p2p_protocol:
+  extends: .unit_tests_base
+  parallel:
+    matrix:
+      - SHARD: [ "1", "2" ]
+  rules:
+    - if: $FORCE_FULL_PIPELINE == "true"
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_TAG
+    - if: $DOCS_ONLY == "true"
+      when: never
+    - if: $CI_COMMIT_BRANCH
+      changes: &p2p_protocol_changes
+        paths:
+          - libraries/net/**/*
+          - libraries/plugins/p2p/**/*
+          - tests/unit/plugin_tests/p2p_protocol_tests.cpp
+          - tests/unit/db_fixture/p2p_test_peer.hpp
+        compare_to: refs/heads/develop
+    - when: manual
+      allow_failure: true
+  variables:
+    # seconds before one case is killed (and reported failed): about 1.8x the longest case
+    # (stalled_head_restarts_sync_test, ~130 s on an idle host; it waits for the hard-coded 60 s
+    # stalled-head interval and then for one more interval, as stalled_head_resync_test and
+    # disconnect_breakers_test wait for one)
+    UNIT_TIMEOUT: "240"
+  script:
+    - curl -fsSL "${CI_SERVER_URL}/${CI_PROJECT_PATH}/-/raw/${CI_COMMIT_SHA}/scripts/run_chain_tests_parallel.sh" -o run_chain_tests_parallel.sh
+    - chmod +x run_chain_tests_parallel.sh
+    - |
+      ./hived-testnet-binaries/plugin_test --list_content 2>&1 | awk '
+        /^[^ ]/ { suite = $1; sub(/[*:].*/, "", suite); next }
+        suite == "p2p_protocol_tests" && /^    [^ ]/ { name = $1; sub(/[*:].*/, "", name); print "p2p_protocol_tests/" name }' |
+        awk -v shard="$SHARD" 'NR % 2 == shard % 2' > p2p_protocol_units.txt
+      test -s p2p_protocol_units.txt
+    # The 62 cases take ~9 min as separate processes on an idle host, ~5.2 min for shard 1 and
+    # ~4.1 min for shard 2; 12m leaves room for a loaded runner and still lets a wedged case reach
+    # its own UNIT_TIMEOUT.
+    # -k: as in plugin_test_witness, SIGKILL 1m after a missed SIGTERM.
+    - timeout -k 1m 12m ./run_chain_tests_parallel.sh ./hived-testnet-binaries/plugin_test 1 p2p_protocol_units.txt "$UNIT_TIMEOUT"
+  artifacts:
+    reports:
+      junit: hived-testnet-binaries/plugin_test_results.xml
+    paths:
+      - p2p_protocol_units.txt
+      - hived-testnet-binaries/plugin_test.log
+      - hived-testnet-binaries/plugin_test_parallel.log
+      - hived-testnet-binaries/plugin_test_logs/
+    when: always
+    expire_in: 1 week
+
 # Verify binaries are statically linked (except for expected glibc dependencies)
 # This ensures binaries are portable across Linux distributions
 static_linking_check:
@@ -514,6 +634,11 @@ static_linking_check:
     - .job-defaults
     - .skip_test_on_docs_only
   stage: test
+  rules:
+    # The shared-library variant links dynamically by design
+    - if: $HIVE_BUILD_SHARED_LIBS == "ON"
+      when: never
+    - !reference [.skip_test_on_docs_only, rules]
   needs:
     - job: prepare_hived_image
       artifacts: true
@@ -544,6 +669,7 @@ static_linking_check:
       $CI_PROJECT_DIR/scripts/check-static-linking.sh "${EXISTING_BINARIES[@]}"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .hived-service: &hived-service
   - name: $HIVED_IMAGE_NAME
@@ -560,16 +686,20 @@ static_linking_check:
     - |
       HIVED_ENDPOINT="${NODE_ADDRESS:-hived-instance:8091}"
       echo "Waiting for hived at ${HIVED_ENDPOINT} to be ready..."
+      # Leave the loop with `break`, never `exit 0`: this snippet is pulled into the job's own
+      # script via !reference, so exiting would end the job before its tests run.
       for i in $(seq 1 60); do
         if curl -sI "${HIVED_ENDPOINT}" >/dev/null 2>&1; then
           echo "Connected to hived on attempt $i"
-          exit 0
+          break
+        fi
+        if [ "$i" -eq 60 ]; then
+          echo "ERROR: hived not ready after 60 retries (2 minutes)"
+          exit 1
         fi
         echo "Waiting for hived... attempt $i/60"
         sleep 2
       done
-      echo "ERROR: hived not ready after 60 retries (2 minutes)"
-      exit 1
 
 .test-block-log-service:
   variables:
@@ -577,6 +707,16 @@ static_linking_check:
   services:
     - name: $TEST_BLOCK_LOG_LATEST_VERSION_IMAGE
       alias: test-block-log-server
+
+# Installs the pytest family at the versions of common-ci-configuration's python-test-tools
+# image (PYTHON_TEST_TOOLS_TAG) over whatever the project install brought: the python test
+# jobs need ci-base-image's compiler and 7z, so they cannot run in python-test-tools itself.
+# Reads PYTHON_TEST_TOOLS_CONSTRAINTS, written by .python_test_tools_constraints, which fails
+# the job when the constraints cannot be obtained.
+.install_python_test_tools:
+  script:
+    - python3 -m pip install -c "$PYTHON_TEST_TOOLS_CONSTRAINTS" pytest pytest-xdist pytest-timeout pytest-asyncio pytest-rerunfailures
+    - python3 -m pip list | grep -E '^pytest( |-)'
 
 .python_based:
   image: "$CI_BASE_IMAGE"
@@ -586,6 +726,8 @@ static_linking_check:
     - cd $CI_PROJECT_DIR/tests/python/hive-local-tools
     - !reference [.project_develop_configuration_template, before_script]
     - cd $CI_PROJECT_DIR
+    - !reference [.python_test_tools_constraints, script]
+    - !reference [.install_python_test_tools, script]
 
 .python_static_analysis_configuration:
   extends: .python_based
@@ -603,14 +745,22 @@ static_linking_check:
     - cd $CI_PROJECT_DIR/tests/python/hive-local-tools
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
+# The ruff hooks are `language: system`: they run python-test-tools' ruff, so only
+# the static-analysis group (pre-commit) is installed next to it.
 pre_commit_checks:
   stage: static_code_analysis
-  variables:
-    POETRY_INSTALL_ARGS: --only pre-commit
+  image: "${PYTHON_TEST_TOOLS_IMAGE}"
   extends:
     - .pre_commit_checks_template
     - .python_static_analysis_configuration
+  before_script:
+    - !reference [.configuration_template, before_script]
+    - !reference [.update_deps_for_static_analysis, script]
+    - poetry -C "${PYPROJECT_DIR}" install --only static-analysis --no-root
+    - ruff --version
+    - cd $CI_PROJECT_DIR/tests/python/hive-local-tools
   artifacts:
     paths:
       - tests/python/hive-local-tools/poetry.lock
@@ -621,6 +771,7 @@ detect_changes:
   extends: .detect_changes
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Quick Test Setup - retrieves cached binaries from previous successful pipeline
 # Runs when QUICK_TEST=true (manual) or TESTS_ONLY=true (auto-detected)
@@ -677,7 +828,7 @@ quick_test_setup:
     GIT_SUBMODULE_STRATEGY: none  # Don't use bundled submodule fetch
   before_script:
     # Fetch submodules script from common-ci-configuration
-    - curl -fsSL "${CI_SERVER_URL}/hive/common-ci-configuration/-/raw/develop/scripts/fetch-submodules.sh" -o /tmp/fetch-submodules.sh
+    - curl -fsSL "${CI_SERVER_URL}/hive/common-ci-configuration/-/raw/${COMMON_CI_REF}/scripts/fetch-submodules.sh" -o /tmp/fetch-submodules.sh
     - chmod +x /tmp/fetch-submodules.sh
     - /tmp/fetch-submodules.sh --parallel tests/python/hive-local-tools/tests_api
     # Then run the standard Python setup from .python_based
@@ -723,6 +874,7 @@ quick_test_setup:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .beem_tests_base:
   stage: test
@@ -733,14 +885,17 @@ quick_test_setup:
     - cd beem
     - python3 -m pip install .[tests]
     - python3 -m pip install .
-    # Reinstall pytest 8.3.5 for Python 3.14 compatibility (beem installs pytest 7.2.2)
-    - pip3 install pytest==8.3.5
+    # beem[tests] installs pytest 7.2.2, which does not run on Python 3.14: put back
+    # hive-local-tools' locked dependencies and python-test-tools' pytest family
+    - poetry -C "${PYPROJECT_DIR}" install
+    - !reference [.install_python_test_tools, script]
     - cd ..
     - mkdir -p build/tests/hive-node-data
     - cd tests/python/functional/beem_tests
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 beem_testnet_tests:
   extends: .beem_tests_base
@@ -800,6 +955,7 @@ hived_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 cli_wallet_extended_tests:
   extends: .simple_pytest_job
@@ -818,6 +974,7 @@ cli_wallet_extended_tests:
     - !reference [.run-pytest, script]
   tags:
     - bigjob
+    - $RUNNER_TRUST
   artifacts:
     expire_in: 2 days
 
@@ -930,13 +1087,14 @@ test_tools_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 rc_direct_delegations_tests:
   extends: .simple_pytest_job
   variables:
     PYTEST_DIR: tests/python/functional/direct_rc_delegations_tests
     PYTEST_TIMEOUT_MINUTES: 12
-    HELPY_COMMUNICATION_MAX_RETRIES: "20"
+    HIVEIO_COMMUNICATION_TIMEOUT_SECS: "20"
 
 message_format_testnet_tests:
   stage: test
@@ -966,6 +1124,7 @@ message_format_testnet_tests:
                wallet_bridge_api_tests ]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 datagen_api_tests:
   stage: test
@@ -991,6 +1150,7 @@ datagen_api_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 patterns_tests:
   stage: test
@@ -1002,8 +1162,9 @@ patterns_tests:
     FF_NETWORK_PER_BUILD: 1
     TEST_SUITE: "(condenser_api_patterns and (get_block or get_block_header) ) or block_api_patterns or (not get_transaction_hex and (get_transaction or get_account_history or enum_virtual_ops or get_ops_in_block))"
     HIVED_COMMIT: $HIVED_COMMIT # HIVED_COMMIT must be in this section to be passed to service
-    COMMON_CI_REF: "92aba08c85b62bccfe83ef5b9b4c6f82d8cb3d9d" # TEMPORARY pin: last-good common-ci commit before !378. Its cache-script rewrite (staging/swap + flock) stalls the shared mainnet_5m datadir restore, so the hived service never opens its ports (300s timeout). Revert to '$COMMON_CI_REF' once common-ci-configuration is fixed.
   needs:
+    - job: hiveio_api_package
+      artifacts: true  # provides WHEEL_BUILD_VERSION via dotenv, installed by the .test_tools_based before_script
     - job: prepare_hived_data
       artifacts: true  # Blocked until prepare_hived_data completes
 
@@ -1031,6 +1192,7 @@ patterns_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 transaction_serialization_testnet_tests:
   stage: test
@@ -1046,6 +1208,7 @@ transaction_serialization_testnet_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 python_pattern_mainnet_tests:
   stage: test
@@ -1059,7 +1222,6 @@ python_pattern_mainnet_tests:
     PYTEST_JUNIT_REPORT: $CI_PROJECT_DIR/tests/python/api_tests/python_patterns_tests/report.xml
     BINARY_CACHE_PATH: "hived-binaries"
     HIVED_COMMIT: $HIVED_COMMIT
-    COMMON_CI_REF: "92aba08c85b62bccfe83ef5b9b4c6f82d8cb3d9d" # TEMPORARY pin: last-good common-ci commit before !378. Its cache-script rewrite (staging/swap + flock) stalls the shared mainnet_5m datadir restore, so the hived service never opens its ports (300s timeout). Revert to '$COMMON_CI_REF' once common-ci-configuration is fixed.
   needs:
     - job: hiveio_api_package
       artifacts: true
@@ -1078,7 +1240,9 @@ python_pattern_mainnet_tests:
   script:
     # run pattern tests
     - cd $CI_PROJECT_DIR/tests/python/api_tests/python_patterns_tests
-    - export PYTEST_ARGS=(-m mainnet_5m --http-endpoint hived-instance:8091 --ws-endpoint hived-instance:8090 --wallet-path $CI_PROJECT_DIR/$BINARY_CACHE_PATH/cli_wallet)
+    # Use the --option=value form: with "--wallet-path <existing file>" pytest takes the file as a test
+    # path, loads conftest.py from its directory instead of this one, and rejects the options defined here.
+    - export PYTEST_ARGS=(-m mainnet_5m --http-endpoint=hived-instance:8091 --ws-endpoint=hived-instance:8090 --wallet-path=$CI_PROJECT_DIR/$BINARY_CACHE_PATH/cli_wallet)
     - !reference [.run-pytest, script]
 
   artifacts:
@@ -1096,6 +1260,7 @@ python_pattern_mainnet_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 python_pattern_testnet_tests:
   stage: test
@@ -1109,6 +1274,7 @@ python_pattern_testnet_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .message_format_tests:
   stage: test
@@ -1136,6 +1302,7 @@ python_pattern_testnet_tests:
                wallet_bridge_api_tests ]
   tags:
     - bigjob
+    - $RUNNER_TRUST
 
 message_format_mainnet_5m_tests:
   extends:
@@ -1153,7 +1320,6 @@ message_format_mainnet_5m_tests:
     NODE_ADDRESS: "hived-instance:8091"
     NODE_TYPE: "mainnet_5m"
     HIVED_COMMIT: $HIVED_COMMIT
-    COMMON_CI_REF: "92aba08c85b62bccfe83ef5b9b4c6f82d8cb3d9d" # TEMPORARY pin: last-good common-ci commit before !378. Its cache-script rewrite (staging/swap + flock) stalls the shared mainnet_5m datadir restore, so the hived service never opens its ports (300s timeout). Revert to '$COMMON_CI_REF' once common-ci-configuration is fixed.
   before_script:
     - !reference [.wait-for-hived, script]
     - !reference [.message_format_tests, before_script]
@@ -1173,6 +1339,7 @@ message_format_mainnet_5m_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 message_format_live_mainnet_tests:
   extends: .message_format_tests
@@ -1206,6 +1373,7 @@ foundation_layer_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 witness_tests:
   stage: test
@@ -1224,7 +1392,6 @@ witness_tests:
     PYTEST_TIMEOUT_MINUTES: 5
     PYTEST_JUNIT_REPORT: $CI_PROJECT_DIR/tests/python/functional/witness_tests/report.xml
     HIVED_COMMIT: $HIVED_COMMIT
-    COMMON_CI_REF: "92aba08c85b62bccfe83ef5b9b4c6f82d8cb3d9d" # TEMPORARY pin: last-good common-ci commit before !378. Its cache-script rewrite (staging/swap + flock) stalls the shared mainnet_5m datadir restore, so the hived service never opens its ports (300s timeout). Revert to '$COMMON_CI_REF' once common-ci-configuration is fixed.
   script:
     - !reference [.wait-for-hived, script]
     - cd tests/python/functional/witness_tests
@@ -1233,13 +1400,14 @@ witness_tests:
   tags:
     - public-runner-docker
     - data-cache-storage
+    - $RUNNER_TRUST
 
 hf28_tests:
   extends: .simple_pytest_job
   variables:
     PYTEST_DIR: tests/python/functional/hf28_tests
     PYTEST_TIMEOUT_MINUTES: 20
-    HELPY_COMMUNICATION_MAX_RETRIES: "20"
+    HIVEIO_COMMUNICATION_TIMEOUT_SECS: "20"
 
 functional_api_tests:
   extends: .simple_pytest_job
@@ -1283,6 +1451,57 @@ several_node_restarts_tests:
       - $CI_PROJECT_DIR/data_generated_during_hive_replay/datadir/docker_entrypoint.log
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
+
+# Compares the number of objects in every index, dumped every 100k blocks of the 5M replay made by prepare_hived_data
+# (hived --dump-memory-details), with the pattern
+memory_details_mainnet_5m_tests:
+  extends:
+    - .job-defaults
+    - .manual_on_feature_branches  # Manual on feature branches (requires mainnet_5m data)
+  stage: test
+  image: "$CI_BASE_IMAGE"
+  needs:
+    - job: prepare_hived_data
+      artifacts: true  # replay_benchmark.jsonl
+  variables:
+    GIT_SUBMODULE_STRATEGY: "none"  # only the comparison script and the pattern are needed
+  script:
+    - python3 tests/integration/dump_memory_details/compare_memory_details.py
+      tests/integration/dump_memory_details/mainnet_5m.pat.json replay_benchmark.jsonl
+  artifacts:
+    paths:
+      - replay_benchmark.jsonl
+    when: always
+    expire_in: 1 week
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
+
+# Compares the number of measurements of every item (evaluators, automatic processing, plugin reactions to
+# notifications) collected during the 5M replay made by prepare_hived_data (hived --advanced-benchmark) with the pattern
+advanced_benchmark_mainnet_5m_tests:
+  extends:
+    - .job-defaults
+    - .manual_on_feature_branches  # Manual on feature branches (requires mainnet_5m data)
+  stage: test
+  image: "$CI_BASE_IMAGE"
+  needs:
+    - job: prepare_hived_data
+      artifacts: true  # advanced_benchmark.json
+  variables:
+    GIT_SUBMODULE_STRATEGY: "none"  # only the comparison script and the pattern are needed
+  script:
+    - python3 tests/integration/advanced_benchmark/compare_advanced_benchmark.py
+      tests/integration/advanced_benchmark/mainnet_5m.pat.json advanced_benchmark.json
+  artifacts:
+    paths:
+      - advanced_benchmark.json
+    when: always
+    expire_in: 1 week
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
 
 artifacts_generation_tests:
   extends:
@@ -1301,6 +1520,7 @@ artifacts_generation_tests:
     - ./test_artifacts_generation.sh "$CI_PROJECT_DIR/$BINARY_CACHE_PATH/hived" "$CI_PROJECT_DIR/$BINARY_CACHE_PATH/block_log_util"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 block_log_util_split_and_merge_block_log_tests:
   extends:
@@ -1319,6 +1539,7 @@ block_log_util_split_and_merge_block_log_tests:
     - ./test_block_log_util_split_and_merge_block_log.sh "$BLOCK_LOG_UTIL_TESTNET_PATH"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 recovery_tests:
   extends: .simple_pytest_job
@@ -1338,7 +1559,8 @@ operation_tests:
     - !reference [.run-pytest, script]
   parallel:
     matrix:
-      - OPERATION: [ account_update_tests,
+      - OPERATION: [ account_create_tests,
+                     account_update_tests,
                      account_witness_proxy_tests,
                      account_witness_vote_tests,
                      cancel_transfer_from_savings,
@@ -1360,6 +1582,7 @@ operation_tests:
                      witness_ops_tests ]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 comment_cashout_tests:
   stage: test
@@ -1383,9 +1606,12 @@ comment_cashout_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 test-wax-spec-package:
   extends: .node_based_job_base
+  # TypeScript (tsc) comes with node-test-tools, not with the emsdk image
+  image: "${NODE_TEST_TOOLS_IMAGE}"
   stage: test
   rules:
     # Run in QUICK_TEST mode if requested in QUICK_TEST_JOBS
@@ -1433,16 +1659,24 @@ test-wax-spec-package:
       }
       if (lastError) throw lastError;
       EOT
-    - tsc -t esnext -m esnext --moduleResolution bundler index.ts # Test if it compiles
+    # Not strict, the default before TypeScript 6: @hiveio/wax's declarations import the untyped 'events' package
+    - tsc -t esnext -m esnext --moduleResolution bundler --strict false index.ts # Test if it compiles
     - node index.js # Test if it runs without errors
   needs:
     - job: generate-wax-spec
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 Trigger-full-mirrornet-conversion:
   stage: deploy
+
+  # Global variables reach a child pipeline as pipeline variables, which outrank the protected
+  # instance variable RUNNER_TRUST=trusted: ccc's global RUNNER_TRUST="untrusted" default would
+  # send the child's protected jobs to untrusted runners. The child defines its own variables.
+  inherit:
+    variables: false
 
   variables:
     MIRRORNET_IMAGE: "$HIVED_IMAGE_NAME"
@@ -1496,12 +1730,12 @@ deploy-wax-spec-dev-package:
       artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 deploy-wax-spec-production-public-npm:
   extends: .registry_npmjs_org_deploy_package_template
   stage: publish
   variables:
-    NPM_PUBLISH_TOKEN: "$INTERNAL_HIDDEN_PUBLISH_TOKEN"
     NPM_PACKAGE_NAME: "wax-api-jsonrpc"
     SOURCE_DIR: "${PACKAGE_SOURCE_DIR}"
     PACKAGE_TGZ_PATH: "${BUILT_PACKAGE_PATH}"
@@ -1527,6 +1761,7 @@ deploy-wax-spec-production-public-npm:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 authority_tests:
   extends: .simple_pytest_job
@@ -1534,26 +1769,19 @@ authority_tests:
     PYTEST_DIR: tests/python/functional/authority
     PYTEST_TIMEOUT_MINUTES: 6
 
-generate_hived_flattened_openapi_definition:
-  extends: .node_based_job_base
-  needs: []
-  stage: build
-  script:
-    - npm install @apidevtools/json-schema-ref-parser@14.2.1 json-schema-merge-allof@0.8.1
-    - touch "${CI_PROJECT_DIR}/libraries/plugins/apis/documentation/flattened.json"
-    - node "${CI_PROJECT_DIR}/libraries/plugins/apis/api_generation/flatten_swagger.js" "${CI_PROJECT_DIR}/libraries/plugins/apis/documentation/openapi.json" > "${CI_PROJECT_DIR}/libraries/plugins/apis/documentation/openapi_flattened.json"
-  artifacts:
-    paths:
-      - "${CI_PROJECT_DIR}/libraries/plugins/apis/documentation/openapi_flattened.json"
-  tags:
-    - public-runner-docker
-
 # Unified hiveio-api package: generate, build, test (via examples), and deploy to GitLab
 hiveio_api_package:
   needs:
-    - job: generate_hived_flattened_openapi_definition
+    # description of operations generated by the build of hived (exported with the binaries)
+    - job: testnet_node_build
       artifacts: true
+      optional: true
+    - job: quick_test_setup
+      artifacts: true
+      optional: true
   extends: .hiveio_api_package_template
+  variables:
+    OPERATIONS_DESCRIPTION: "${CI_PROJECT_DIR}/hived-testnet-binaries/operations_description.json"
 
 # Deploy hiveio-api wheel to PyPI
 deploy_hiveio_api_to_pypi:
@@ -1566,6 +1794,7 @@ deploy_hiveio_api_to_pypi:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 generate_testing_block_logs:
   stage: build
@@ -1622,6 +1851,7 @@ generate_testing_block_logs:
       - $TESTING_BLOCK_LOGS_DIR/checksums/
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 build_combined_testing_block_logs_image:
   stage: build
@@ -1634,6 +1864,15 @@ build_combined_testing_block_logs_image:
     - job: generate_testing_block_logs
       optional: false
   script:
+    # GitLab can start this job before the generate_testing_block_logs jobs have succeeded (seen when it
+    # enqueued a whole pipeline at creation, ignoring needs), and then hands it no checksum artifacts.
+    - |
+      if ! ls $CI_PROJECT_DIR/testing_block_logs/checksums/*.env >/dev/null 2>&1; then
+        echo "No checksum env files from generate_testing_block_logs in $CI_PROJECT_DIR/testing_block_logs/checksums/." >&2
+        echo "This job ran without the artifacts of successful generate_testing_block_logs jobs." >&2
+        echo "Retry it once every generate_testing_block_logs job of this pipeline has succeeded." >&2
+        exit 1
+      fi
     - echo "Listing all checksum env files:"
     - ls -la $CI_PROJECT_DIR/testing_block_logs/checksums/
     - cat $CI_PROJECT_DIR/testing_block_logs/checksums/*.env > $CI_PROJECT_DIR/testing_block_logs/combined_checksums.env
@@ -1646,6 +1885,7 @@ build_combined_testing_block_logs_image:
       dotenv: testing_block_log_latest_version.env
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 universal_block_log_tests:
   stage: test
@@ -1668,8 +1908,59 @@ universal_block_log_tests:
     - !reference [.run-pytest, script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
-colony_tests:
+# The colony_tests nodes load the builder they run on enough to starve the cases of
+# plugin_test_witness and plugin_test_p2p_protocol that time block production and peer timeouts
+# against the wall clock, so colony_tests wait for this job, which waits for those shards. It runs
+# (when: always) once they end, whatever their result: a job that needs a failed job is skipped,
+# and colony_tests should still run. A plugin_test_p2p_protocol left manual is not waited for: a
+# need on an unplayed manual job counts as skipped at once, which would start this job before
+# plugin_test_witness ends. So the rules follow those of colony_tests, and the ones that add
+# plugin_test_p2p_protocol to the needs follow its automatic rules. rules:needs takes no
+# parallel:matrix, so the shards are named in full; a renamed shard fails pipeline creation.
+colony_tests_after_real_time_unit_tests:
+  stage: test
+  image: alpine:latest
+  variables:
+    GIT_STRATEGY: none
+  needs:
+    - job: "plugin_test_witness: [colony_basic, 720]"
+      artifacts: false
+    - job: "plugin_test_witness: [colony, 300]"
+      artifacts: false
+    - job: "plugin_test_witness: [rest, 300]"
+      artifacts: false
+  rules:
+    - if: $QUICK_TEST == "true"
+      when: never
+    - if: $FORCE_FULL_PIPELINE == "true" || $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master" || $CI_COMMIT_TAG
+      needs: &colony_tests_after_witness_and_p2p
+        - job: "plugin_test_witness: [colony_basic, 720]"
+          artifacts: false
+        - job: "plugin_test_witness: [colony, 300]"
+          artifacts: false
+        - job: "plugin_test_witness: [rest, 300]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [1]"
+          artifacts: false
+        - job: "plugin_test_p2p_protocol: [2]"
+          artifacts: false
+      when: always
+    - if: $DOCS_ONLY == "true"
+      when: never
+    - if: $CI_COMMIT_BRANCH
+      changes: *p2p_protocol_changes
+      needs: *colony_tests_after_witness_and_p2p
+      when: always
+    - when: always
+  script:
+    - echo "The plugin_test_witness shards, and plugin_test_p2p_protocol where it runs on its own, have ended"
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
+
+.colony_tests:
   stage: test
   extends:
     - .test_tools_based
@@ -1678,6 +1969,8 @@ colony_tests:
     - !reference [.test_tools_based, needs]
     - job: build_combined_testing_block_logs_image
       artifacts: true
+    - job: colony_tests_after_real_time_unit_tests
+      artifacts: false
   variables:
     PYTEST_TIMEOUT_MINUTES: 10
     PYTEST_NUMBER_OF_PROCESSES: 1
@@ -1690,6 +1983,12 @@ colony_tests:
     - !reference [.fetch_test_block_logs, script]
     - cd $CI_PROJECT_DIR/tests/python/functional/colony
     - !reference [.run-pytest, script]
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
+
+colony_tests:
+  extends: .colony_tests
   parallel:
     matrix:
       - TEST_NAME: test_start_colony_plugin
@@ -1698,8 +1997,72 @@ colony_tests:
       - TEST_NAME: test_colony_on_complex_network
       - TEST_NAME: test_multiple_colony_nodes_communication_with_single_witness_node
       - TEST_NAME: test_colony_with_unknown_colony_signer
+
+# test_colony_sustained_load_across_inventory_limit and test_block_time_offset time their nodes
+# against the wall clock and fail when other colony cases load the same builder, so they run one
+# after the other once the colony_tests matrix ends, each behind a gate. A gate runs (when: always)
+# whatever the result of the jobs it needs, so a failed colony case does not skip the cases after
+# it. Its rules follow those of colony_tests. A renamed matrix case fails pipeline creation here.
+.colony_tests_gate:
+  stage: test
+  image: alpine:latest
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: $QUICK_TEST == "true"
+      when: never
+    - if: $FORCE_FULL_PIPELINE == "true" || $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master" || $CI_COMMIT_TAG
+      when: always
+    - if: $DOCS_ONLY == "true"
+      when: never
+    - when: always
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
+
+colony_tests_after_parallel_cases:
+  extends: .colony_tests_gate
+  needs:
+    - job: "colony_tests: [test_start_colony_plugin]"
+      artifacts: false
+    - job: "colony_tests: [test_start_colony_from_block_log]"
+      artifacts: false
+    - job: "colony_tests: [test_colony_on_basic_network_structure]"
+      artifacts: false
+    - job: "colony_tests: [test_colony_on_complex_network]"
+      artifacts: false
+    - job: "colony_tests: [test_multiple_colony_nodes_communication_with_single_witness_node]"
+      artifacts: false
+    - job: "colony_tests: [test_colony_with_unknown_colony_signer]"
+      artifacts: false
+  script:
+    - echo "The colony_tests matrix cases have ended"
+
+colony_tests_sustained_load:
+  extends: .colony_tests
+  needs:
+    - !reference [.colony_tests, needs]
+    - job: colony_tests_after_parallel_cases
+      artifacts: false
+  variables:
+    TEST_NAME: test_colony_sustained_load_across_inventory_limit
+
+colony_tests_after_sustained_load:
+  extends: .colony_tests_gate
+  needs:
+    - job: colony_tests_sustained_load
+      artifacts: false
+  script:
+    - echo "colony_tests_sustained_load has ended"
+
+colony_tests_block_time_offset:
+  extends: .colony_tests
+  needs:
+    - !reference [.colony_tests, needs]
+    - job: colony_tests_after_sustained_load
+      artifacts: false
+  variables:
+    TEST_NAME: test_block_time_offset
 
 # Build and push OpenAPI spec Docker image
 build_openapi_spec_image:
@@ -1781,6 +2144,7 @@ build_openapi_spec_image:
       fi
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 exchange_node_block_log_pruning_test:
   extends: .docker_image_builder_job
@@ -1805,3 +2169,34 @@ exchange_node_block_log_pruning_test:
   - when: on_success
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
+
+# The docker entrypoint's snapshot bootstrap, its refusals (exit code 78) and
+# shared_memory_file_util, run against the testnet image.
+snapshot_bootstrap_tests:
+  extends:
+    - .docker_image_builder_job
+    - .skip_test_on_docs_only_with_quick_test
+  stage: test
+  timeout: 40m
+  needs:
+    - job: testnet_node_build
+      artifacts: true
+      optional: true  # Not run when only tests changed
+    - job: quick_test_setup
+      artifacts: true
+      optional: true  # Gives the cached testnet image when only tests changed
+  variables:
+    WORK_DIR: "$CI_PROJECT_DIR/data_generated_during_snapshot_bootstrap_test"
+  script:
+    - test -n "$HIVED_IMAGE_NAME"
+    - docker pull "$HIVED_IMAGE_NAME"
+    - timeout 35m ./tests/integration/test_snapshot_bootstrap.sh "$HIVED_IMAGE_NAME" "$WORK_DIR"
+  artifacts:
+    paths:
+      - $CI_PROJECT_DIR/data_generated_during_snapshot_bootstrap_test/*.log
+    when: always
+    expire_in: 1 week
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST

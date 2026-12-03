@@ -90,6 +90,10 @@ namespace hive { namespace chain {
   FC_DECLARE_DERIVED_EXCEPTION( shm_state_definitions_mismatch_exception,      hive::chain::chain_exception, 4130000, "State objects definitions from shared memory file mismatch current version of app." )
   FC_DECLARE_DERIVED_EXCEPTION( blockchain_config_mismatch_exception, hive::chain::chain_exception, 4130100, "Blockchain config from shared memory file mismatch current version of app." )
 
+  // the block's transactions do not hash to the transaction_merkle_root its header (and therefore its id) commits to:
+  // the id may be genuine, only this copy of the body is wrong, so a correct copy may still arrive from elsewhere
+  FC_DECLARE_DERIVED_EXCEPTION( block_body_mismatch_exception,     hive::chain::block_validate_exception, 4020100, "block body does not match its header" )
+
   FC_DECLARE_DERIVED_EXCEPTION( transaction_expiration_exception,  hive::chain::transaction_check_exception, 4030100, "transaction expiration exception" )
   FC_DECLARE_DERIVED_EXCEPTION( transaction_tapos_exception,       hive::chain::transaction_check_exception, 4030200, "transaction tapos exception" )
 
@@ -115,6 +119,8 @@ namespace hive { namespace chain {
   HIVE_DECLARE_INTERNAL_EXCEPTION( verify_auth_max_auth_exceeded, 1,  "Exceeds max authority fan-out" )
   HIVE_DECLARE_INTERNAL_EXCEPTION( verify_auth_account_not_found, 2,  "Auth account not found" )
   HIVE_DECLARE_INTERNAL_EXCEPTION( peer_is_on_an_unreachable_fork, 3, "Peer is on an unreachable fork" )
+  HIVE_DECLARE_INTERNAL_EXCEPTION( peer_needs_pruned_blocks, 4, "Peer needs blocks that have been pruned" )
+  HIVE_DECLARE_INTERNAL_EXCEPTION( synopsis_reference_point_pruned, 5, "Block a synopsis would start from has been pruned" )
 
 } } // hive::chain
 

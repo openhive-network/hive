@@ -2,35 +2,30 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from beekeepy.exceptions import ErrorInResponseError
+from hiveio_api import Asset
+from hiveio_api.common.voting_manabar import VotingManabar as Manabar
 from hiveio_api.database_api.database_api_description import Account as AccountItemFundament
+from hiveio_api.operations import (
+    AccountCreatedOperation,
+    FillTransferFromSavingsOperation,
+)
+from hiveio_api.operations.binary_filters import virtual_operation_binary_filter
 
 import test_tools as tt
 import wax
 from hive_local_tools.constants import (
     HIVE_DELAYED_VOTING_TOTAL_INTERVAL_SECONDS,
 )
-from schemas.fields.compound import Manabar
-from schemas.filter import (
-    build_vop_filter,
-)
-from schemas.operations.virtual.account_created_operation import AccountCreatedOperation
-from schemas.operations.virtual.fill_transfer_from_savings_operation import FillTransferFromSavingsOperation
-from schemas.operations.virtual.transfer_to_vesting_completed_operation import (
-    TransferToVestingCompletedOperation as TransferToVestingCompletedOperation,
-)
 
 if TYPE_CHECKING:
     from hiveio_api.account_history_api.account_history_api_description import EnumVirtualOpsResponse
-
-    from schemas.fields.hive_int import HiveInt
-    from schemas.operations import Hf26Operations
-    from schemas.virtual_operation import (
-        VirtualOperation as SchemaVirtualOperation,
-    )
+    from hiveio_api.fields.public import HiveInt
+    from hiveio_api.operations import Hf26OperationValue as Hf26Operations
+    from hiveio_api.operations import VirtualOperationBase as SchemaVirtualOperation
 
 
 @dataclass
@@ -83,7 +78,7 @@ class Account:
     _acc_info: ApiAccountItem = field(init=False)
     _rc_manabar: _RcManabar = field(init=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self._name:
             self._rc_manabar = _RcManabar(self._node, self._name)
             self._vote_manabar = _VoteManabar(self._node, self._wallet, self._name)
@@ -213,8 +208,9 @@ class Account:
             return
 
         last_unlock_date = max([  # noqa: C419
-            tt.Time.parse(delay_vote.time, time_zone=timezone.utc)
-            for delay_vote in self._node.api.database.find_accounts(accounts=[self._acc_info.name])
+            tt.Time.parse(delay_vote.time, time_zone=UTC)
+            for delay_vote in self._node.api.database
+            .find_accounts(accounts=[self._acc_info.name])
             .accounts[0]
             .delayed_votes
         ])
@@ -235,7 +231,7 @@ class Account:
 
 
 class _BaseManabar(ABC):
-    def __init__(self, node: tt.InitNode, name: str):
+    def __init__(self, node: tt.InitNode, name: str) -> None:
         self._node = node
         self._name = name
         self.__manabar: ExtendedManabar | None = None
@@ -266,7 +262,7 @@ class _BaseManabar(ABC):
     def _get_specific_current_mana(self) -> int:
         """This method should return current state of derived current mana."""
 
-    def __str__(self):
+    def __str__(self) -> str:
         return (
             f"max_mana: {self.max_mana}, current_mana: {self.current_mana}, last_update_time:"
             f" {datetime.fromtimestamp(self.last_update_time)}"
@@ -287,7 +283,7 @@ class _BaseManabar(ABC):
 
 
 class _RcManabar(_BaseManabar):
-    def __init__(self, node, name):
+    def __init__(self, node, name) -> None:
         super().__init__(node, name)
 
     def _get_specific_manabar(self) -> ExtendedManabar:
@@ -320,13 +316,13 @@ class _RcManabar(_BaseManabar):
                 assert actual_max_rc_mana > self.max_mana, error_message
 
     def assert_current_mana_is_unchanged(self) -> None:
-        assert (
-            get_rc_current_mana(self._node, self._name) == self.current_mana
-        ), f"The {self._name} account rc_current_mana has been changed."
+        assert get_rc_current_mana(self._node, self._name) == self.current_mana, (
+            f"The {self._name} account rc_current_mana has been changed."
+        )
 
 
 class _VoteManabarBase(_BaseManabar):
-    def __init__(self, node, wallet: tt.Wallet, name, manabar_type: str):
+    def __init__(self, node, wallet: tt.Wallet, name, manabar_type: str) -> None:
         self._wallet = wallet
         self.__manabar_type = manabar_type
         super().__init__(node, name)
@@ -348,18 +344,18 @@ class _VoteManabarBase(_BaseManabar):
             assert vote_current_mana < self.current_mana, err
 
     def assert_current_mana_is_unchanged(self) -> None:
-        assert (
-            get_vote_current_mana(self._wallet, self._name, self.__manabar_type) == self.current_mana
-        ), f"The {self._name} account {self.__manabar_type} has been changed."
+        assert get_vote_current_mana(self._wallet, self._name, self.__manabar_type) == self.current_mana, (
+            f"The {self._name} account {self.__manabar_type} has been changed."
+        )
 
 
 class _VoteManabar(_VoteManabarBase):
-    def __init__(self, node, wallet, name):
+    def __init__(self, node, wallet, name) -> None:
         super().__init__(node, wallet, name, "voting_manabar")
 
 
 class _DownvoteManabar(_VoteManabarBase):
-    def __init__(self, node, wallet, name):
+    def __init__(self, node, wallet, name) -> None:
         super().__init__(node, wallet, name, "downvote_manabar")
 
 
@@ -481,7 +477,7 @@ def get_vesting_price(node: tt.InitNode) -> int:
     return int(total_vesting_shares) // int(total_vesting_fund_hive)
 
 
-def convert_hive_to_vest_range(hive_amount: tt.Asset.TestT, price: float, tolerance: int = 5) -> tt.Asset.Range:
+def convert_hive_to_vest_range(hive_amount: tt.Asset.TestT, price: int, tolerance: int = 5) -> tt.Asset.Range:
     """
      Converts Hive to VEST resources at the current exchange rate provided in the `price` parameter.
     :param hive_amount: The amount of Hive resources to convert.
@@ -489,7 +485,7 @@ def convert_hive_to_vest_range(hive_amount: tt.Asset.TestT, price: float, tolera
     :param tolerance: The tolerance percent for the VEST conversion, defaults its 5%.
     :return: The equivalent amount of VEST resources after the conversion, within the specified tolerance.
     """
-    vests = tt.Asset.VestT(amount=(int(hive_amount.amount) * price))
+    vests = Asset.vests.satoshi(amount=(int(hive_amount.amount) * price))
     return tt.Asset.Range(vests, tolerance=tolerance)
 
 
@@ -501,14 +497,14 @@ def get_virtual_operations(
     end_block: int = 2000,
 ) -> list:
     """
-    :param vop: name of the virtual operation,
+    :param vops: classes of the virtual operations to give,
     :param skip_price_stabilization: by default, removes from the list operations confirming vesting-stabilizing,
     :param start_block: block from which virtual operations will be given,
     :param end_block: block to which virtual operations will be given,
-    :return: a list of virtual operations of the type specified in the `vop` argument.
+    :return: a list of virtual operations of the types specified in the `vops` argument.
     """
     result: EnumVirtualOpsResponse = node.api.account_history.enum_virtual_ops(
-        filter=build_vop_filter(*vops),
+        filter=virtual_operation_binary_filter(*vops).low,
         include_reversible=True,
         block_range_begin=start_block,
         block_range_end=end_block,
@@ -529,14 +525,14 @@ def get_rc_max_mana(node: tt.InitNode, account_name: str) -> int:
 
 def get_transaction_timestamp(node: tt.InitNode, transaction) -> datetime:
     timestamp = node.api.block.get_block(block_num=transaction["block_num"]).block.timestamp
-    return tt.Time.parse(timestamp, time_zone=timezone.utc)
+    return tt.Time.parse(timestamp, time_zone=UTC)
 
 
 def get_previous_block_timestamp(node: tt.InitNode, block_num: int) -> datetime:
     """Get timestamp of the block immediately before the given block number."""
     prev_block = node.api.block.get_block(block_num=block_num - 1)
     timestamp = prev_block.block.timestamp
-    return tt.Time.parse(timestamp, time_zone=timezone.utc)
+    return tt.Time.parse(timestamp, time_zone=UTC)
 
 
 def jump_to_date(node: tt.InitNode, time_control: datetime, wait_for_irreversible: bool = False) -> None:
@@ -545,7 +541,10 @@ def jump_to_date(node: tt.InitNode, time_control: datetime, wait_for_irreversibl
     node.restart(time_control=tt.StartTimeControl(start_time=time_control))
 
 
+@dataclass(kw_only=True)
 class ExtendedManabar(Manabar):
+    """Manabar with its maximum (`max_rc` of RC accounts)."""
+
     maximum: HiveInt
 
 
@@ -607,7 +606,7 @@ class Proposal:
         self.total_votes = tt.Asset.Vest(int(self._proposal_info.total_votes) / 1_000_000)
         self.status = self._proposal_info.status
 
-    def update_proposal_info(self):
+    def update_proposal_info(self) -> None:
         self.__init__(self._node, self.proposal_id)
 
 

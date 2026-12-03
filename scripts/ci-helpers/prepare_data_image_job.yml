@@ -1,12 +1,17 @@
 variables:
   # Docker image tags - use "latest" for stable images from common-ci-configuration
   # Don't pin to CI_COMMON_JOB_VERSION as those commit-specific images may not exist
-  BEEKEEPY_INITIALIZATION_TIMEOUT: 60  # for test-tools
-  BEEKEEPY_CLOSE_TIMEOUT: 60  # for test-tools
+  HIVEIO_INITIALIZATION_TIMEOUT: 60  # for test-tools
+  HIVEIO_CLOSE_TIMEOUT: 60  # for test-tools
+  # The one common-ci-configuration ref used by this pipeline: every script fetched
+  # at runtime (jobs and hived service entrypoints) comes from it. `include: ref` cannot
+  # use variables, so the include below and scripts/ci-helpers/common_includes.yml repeat
+  # the same ref - keep all three in sync.
+  COMMON_CI_REF: "develop"
 
 include:
   - project: 'hive/common-ci-configuration'
-    ref: develop
+    ref: develop  # must match COMMON_CI_REF above
     file:
       - '/templates/base.gitlab-ci.yml'
       - '/templates/npm_projects.gitlab-ci.yml'
@@ -43,8 +48,6 @@ include:
     # Re-tag when gap exceeds this threshold (keeps image within downstream search depth)
     RETAG_THRESHOLD: "20"
     SEARCH_DEPTH: "25"
-    # Common-ci-configuration reference for script fetching
-    COMMON_CI_REF: "develop"
     COMMON_CI_URL: "https://gitlab.syncad.com/hive/common-ci-configuration"
   script:
     - |
@@ -64,6 +67,18 @@ include:
       #     - Large gap: force rebuild (fail-safe)
 
       set -euo pipefail
+
+      # The shared-library variant, built when the pipeline variable HIVE_BUILD_SHARED_LIBS is set to ON by hand
+      # (.gitlab-ci.yaml): its images are tagged <commit>-shared, and neither reuse nor re-tag the static images,
+      # which everything below is about.
+      if [[ "${HIVE_BUILD_SHARED_LIBS:-OFF}" == "ON" ]]; then
+        "$SCRIPTS_PATH/ci-helpers/get_image4submodule.sh" \
+          "$SUBMODULE_DIR" registry.gitlab.syncad.com/hive/hive HIVED "$REGISTRY_USER" "$REGISTRY_PASS" \
+          --export-binaries="$BINARY_CACHE_PATH" --network-type="$HIVE_NETWORK_TYPE" --build-shared-libs
+        chmod -Rc a+rwx "$BINARY_CACHE_PATH"
+        ls -la $BINARY_CACHE_PATH/*
+        exit 0
+      fi
 
       echo -e "\e[0Ksection_start:$(date +%s):smart_build_setup[collapsed=true]\r\e[0KSetting up smart-image-build..."
 
@@ -255,6 +270,7 @@ include:
   extends: .docker_image_builder_job
   tags:
     - fastest
+    - $RUNNER_TRUST
 
   variables:
     SUBMODULE_DIR: "$CI_PROJECT_DIR"
@@ -271,7 +287,7 @@ include:
       # Fetch cache-manager from common-ci-configuration
       CACHE_MANAGER="/tmp/cache-manager.sh"
       echo "Fetching cache-manager.sh from common-ci-configuration..."
-      curl -fsSL "${CI_SERVER_URL}/hive/common-ci-configuration/-/raw/${COMMON_CI_REF:-develop}/scripts/cache-manager.sh" -o "$CACHE_MANAGER"
+      curl -fsSL "${CI_SERVER_URL}/hive/common-ci-configuration/-/raw/${COMMON_CI_REF}/scripts/cache-manager.sh" -o "$CACHE_MANAGER"
       chmod +x "$CACHE_MANAGER"
 
       CACHE_KEY="${HIVED_COMMIT}"
@@ -291,6 +307,10 @@ include:
         "$CACHE_MANAGER" put hive "$CACHE_KEY" "${DATA_CACHE_DIR}" || echo "Warning: Failed to push to NFS cache"
       fi
     - cp "${DATA_CACHE_DIR}/datadir/docker_entrypoint.log" "${CI_PROJECT_DIR}/docker_entrypoint.log" 2>/dev/null || true
+    # dumped during the replay (see build_data.sh), checked by memory_details_mainnet_5m_tests and
+    # advanced_benchmark_mainnet_5m_tests
+    - cp "${DATA_CACHE_DIR}/datadir/replay_benchmark.jsonl" "${CI_PROJECT_DIR}/replay_benchmark.jsonl" 2>/dev/null || true
+    - cp "${DATA_CACHE_DIR}/datadir/advanced_benchmark.json" "${CI_PROJECT_DIR}/advanced_benchmark.json" 2>/dev/null || true
     - ls -la "${DATA_CACHE_DIR}/datadir/"
   after_script:
     - rm "${DATA_CACHE_DIR}/replay_running" -f
@@ -301,3 +321,5 @@ include:
         - docker_image_name.env
     paths:
       - docker_entrypoint.log
+      - replay_benchmark.jsonl
+      - advanced_benchmark.json

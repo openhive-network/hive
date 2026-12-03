@@ -12,6 +12,7 @@
 #include <hive/chain/buffer_type.hpp>
 
 #include <hive/chain/multi_index_types.hpp>
+#include <hive/chain/util/seeded_hash.hpp>
 
 namespace hive {
 
@@ -44,6 +45,38 @@ inline void from_string( shared_string& out, const string& in ){ out.assign( in.
 
 using chainbase::by_id;
 struct by_name {};
+struct by_name_hash {};
+
+/**
+  * Keyed with a random seed of its own (see util::seeded_hash), so bucket order differs between nodes and an author
+  * cannot choose names that collide on every node. An index using it may only be searched, never iterated.
+  */
+struct account_name_hash
+{
+  size_t operator()( const account_name_type& name )const
+  {
+    uint64_t words[2] = { name.data.first, name.data.second };
+    return static_cast< size_t >( _hash( words, sizeof( words ) ) );
+  }
+
+private:
+  util::seeded_hash _hash;
+};
+
+/**
+  * Keyed like account_name_hash, for per-process sets of transaction ids, which come from users and peers. A set
+  * using it may only be searched, never iterated.
+  */
+struct transaction_id_hash
+{
+  size_t operator()( const transaction_id_type& id )const
+  {
+    return static_cast< size_t >( _hash( id.data(), id.data_size() ) );
+  }
+
+private:
+  util::seeded_hash _hash;
+};
 
 enum object_type
 {
@@ -87,6 +120,8 @@ enum object_type
   rc_usage_bucket_object_type,
   rc_stats_object_type,
   rc_expired_delegation_object_type,
+
+  state_stamp_data_object_type,
 };
 
 class dynamic_global_property_object;
@@ -129,6 +164,8 @@ class rc_usage_bucket_object;
 class rc_stats_object;
 class rc_expired_delegation_object;
 
+class state_stamp_data_object;
+
 typedef oid_ref< dynamic_global_property_object         > dynamic_global_property_id_type;
 typedef oid_ref< account_object                         > account_id_type;
 typedef oid_ref< account_authority_object               > account_authority_id_type;
@@ -169,6 +206,8 @@ typedef oid_ref< rc_direct_delegation_object            > rc_direct_delegtion_id
 typedef oid_ref< rc_usage_bucket_object                 > rc_cost_bucket_id_type;
 typedef oid_ref< rc_stats_object                        > rc_stats_id_type;
 typedef oid_ref< rc_expired_delegation_object           > rc_expired_delegtion_id_type;
+
+typedef oid_ref< state_stamp_data_object                > state_stamp_data_id_type;
 
 } } //hive::chain
 
@@ -312,6 +351,7 @@ FC_REFLECT_ENUM( hive::chain::object_type,
             (rc_usage_bucket_object_type)
             (rc_stats_object_type)
             (rc_expired_delegation_object_type)
+            (state_stamp_data_object_type)
           )
 
 FC_REFLECT_TYPENAME( hive::chain::shared_string )

@@ -93,9 +93,12 @@ struct witness_fixture : public hived_fixture
 
     config_arg_override_t config_args = {
       config_line_t( { "shared-file-size", { shared_file_size } } ),
-      config_line_t( { "private-key", { init_account_priv_key.key_to_wif() } } ),
-      config_line_t( { "p2p-parameters", { _p2p_parameters_value } } )
+      config_line_t( { "private-key", { init_account_priv_key.key_to_wif() } } )
     };
+    // a test that needs other p2p parameters passes its own in extra_config_args (the option can't be given twice)
+    if( std::none_of( extra_config_args.begin(), extra_config_args.end(),
+      []( const config_line_t& line ) { return line.first == "p2p-parameters"; } ) )
+      config_args.emplace_back( config_line_t( { "p2p-parameters", { _p2p_parameters_value } } ) );
     for( auto& name : represented_witnesses )
       config_args.emplace_back( config_line_t( "witness", { "\"" + name + "\"" } ) );
     config_args.insert( config_args.end(), extra_config_args.begin(), extra_config_args.end() );
@@ -110,6 +113,21 @@ struct witness_fixture : public hived_fixture
     uint32_t num = 0;
     db->with_read_lock( [&]() { num = db->head_block_num(); } );
     return num;
+  }
+
+  // waits until head block reaches given number (block production timing varies with machine load);
+  // returns head block number; fails when the block does not appear in time
+  uint32_t wait_for_block_num( uint32_t block_num, uint32_t timeout_seconds = 30 )
+  {
+    const fc::time_point deadline = fc::time_point::now() + fc::seconds( timeout_seconds );
+    uint32_t head = get_block_num();
+    while( head < block_num && !theApp.is_interrupt_request() && fc::time_point::now() < deadline )
+    {
+      fc::usleep( fc::milliseconds( 50 ) );
+      head = get_block_num();
+    }
+    BOOST_REQUIRE_MESSAGE( head >= block_num, "Timed out waiting for block #" << block_num << ", head is #" << head );
+    return head;
   }
 
   template< typename ACTION >
@@ -196,6 +214,17 @@ struct witness_fixture : public hived_fixture
     if( theApp.is_interrupt_request() )
       return;
     schedule_blocks( 1 );
+  }
+
+  // debug_update() pushes a transaction and changes state, so when called from a thread other
+  // than the writer it has to hold the write lock (like debug_node_api does), otherwise it races
+  // with transaction and block processing done by chain_plugin
+  template< typename Lambda >
+  void schedule_debug_update( Lambda&& callback ) const
+  {
+    if( theApp.is_interrupt_request() )
+      return;
+    db->with_write_lock( [&]() { db_plugin->debug_update( std::forward< Lambda >( callback ) ); } );
   }
 
   void schedule_account_create( const account_name_type& name ) const

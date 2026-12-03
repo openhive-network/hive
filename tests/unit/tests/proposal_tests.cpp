@@ -23,6 +23,7 @@
 #include <hive/chain/util/reward.hpp>
 
 #include <hive/chain/detail/state/dhf_objects.hpp>
+#include <hive/chain/util/dhf_helper.hpp>
 #include <hive/chain/util/dhf_processor.hpp>
 #include <hive/chain/detail/state/comment_object.hpp>
 #include <hive/chain/detail/state/witness_objects.hpp>
@@ -50,10 +51,12 @@
 
 #include <fc/macros.hpp>
 #include <fc/crypto/digest.hpp>
+#include <fc/log/appender.hpp>
 
 #include "../db_fixture/clean_database_fixture.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -3739,6 +3742,242 @@ BOOST_AUTO_TEST_CASE( proposals_removing_with_threshold_01 )
   FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( proposals_removing_with_threshold_after_pop_block )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposals marked `removed` are swept again after pop_block restores them" );
+
+    ACTORS( HIVE_asset( 50'000 ), (a00)(a01)(a02)(a03)(a04)(a05) ); // extra vesting to cover RC costs of proposals
+    generate_block();
+
+    set_price_feed( HBD_price( 1000, 1000 ) );
+    generate_block();
+
+    auto receiver = db->get_treasury_name();
+    auto start_date = db->head_block_time() + fc::days( 100 );
+    auto end_date = start_date + fc::days( 101 );
+    auto daily_pay = HBD_asset( 100 );
+
+    const auto nr_proposals = 10;
+    std::vector< int64_t > proposals_id;
+
+    std::vector< std::pair< std::string, fc::ecc::private_key > > voters = {
+      { "a00", a00_private_key }, { "a01", a01_private_key }, { "a02", a02_private_key },
+      { "a03", a03_private_key }, { "a04", a04_private_key }, { "a05", a05_private_key } };
+
+    for( const auto& voter : voters )
+      ISSUE_FUNDS( voter.first, HBD_asset( 10'000'000 ) );
+
+    for( auto i = 0; i < nr_proposals; ++i )
+    {
+      proposals_id.push_back( create_proposal( "a00", receiver, start_date, end_date, daily_pay, a00_private_key, a00_post_key ) );
+      generate_block();
+    }
+
+    std::vector< int64_t > v1( proposals_id.begin(), proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER );
+    std::vector< int64_t > v2( proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER, proposals_id.end() );
+
+    for( const auto& voter : voters )
+    {
+      vote_proposal( voter.first, v1, true/*approve*/, voter.second );
+      generate_block();
+      vote_proposal( voter.first, v2, true/*approve*/, voter.second );
+      generate_block();
+    }
+
+    const auto& proposal_idx = db->get_index< proposal_index >().indices().get< by_proposal_id >();
+    const auto& proposal_vote_idx = db->get_index< proposal_vote_index >().indices().get< by_proposal_voter >();
+
+    BOOST_REQUIRE_EQUAL( db->get_remove_threshold(), 20 );
+    BOOST_REQUIRE_EQUAL( calc_votes( proposal_vote_idx, proposals_id ), nr_proposals * static_cast< int >( voters.size() ) );
+
+    auto require_only_removed_proposals_left = [&]()
+    {
+      for( auto id : proposals_id )
+        BOOST_REQUIRE( !exist_proposal( id ) || find_proposal( id )->removed );
+    };
+
+    // 70 objects; each operation removes up to the threshold and marks the rest, the per-block sweep removes up to the threshold
+    remove_proposal( "a00", flat_set< int64_t >( v1.begin(), v1.end() ), a00_private_key );
+    remove_proposal( "a00", flat_set< int64_t >( v2.begin(), v2.end() ), a00_private_key );
+    generate_block();
+    const auto proposals_after_first_sweep = calc_proposals( proposal_idx, proposals_id );
+    const auto votes_after_first_sweep = calc_votes( proposal_vote_idx, proposals_id );
+    BOOST_REQUIRE_GT( proposals_after_first_sweep, 0 );
+    require_only_removed_proposals_left();
+
+    generate_block();
+    BOOST_REQUIRE_EQUAL( calc_proposals( proposal_idx, proposals_id ), 0 );
+    BOOST_REQUIRE_EQUAL( calc_votes( proposal_vote_idx, proposals_id ), 0 );
+    BOOST_REQUIRE( db->may_have_removed_proposals() );
+
+    generate_block(); // sweep finds nothing
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    generate_block(); // sweep is skipped
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+
+    db->pop_block(); // block did not touch proposals
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    db->pop_block();
+    db->pop_block(); // restores proposals marked `removed` that this block swept
+    BOOST_REQUIRE( db->may_have_removed_proposals() );
+    BOOST_REQUIRE_EQUAL( calc_proposals( proposal_idx, proposals_id ), proposals_after_first_sweep );
+    BOOST_REQUIRE_EQUAL( calc_votes( proposal_vote_idx, proposals_id ), votes_after_first_sweep );
+    require_only_removed_proposals_left();
+
+    generate_block();
+    BOOST_REQUIRE_EQUAL( calc_proposals( proposal_idx, proposals_id ), 0 );
+    BOOST_REQUIRE_EQUAL( calc_votes( proposal_vote_idx, proposals_id ), 0 );
+    generate_block();
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( proposals_removing_after_resize_and_pop_block )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposals marked `removed` are swept after a resize of the state file and pop_block restoring them" );
+
+    ACTORS( HIVE_asset( 50'000 ), (a00)(a01)(a02)(a03)(a04)(a05) ); // extra vesting to cover RC costs of proposals
+    generate_block();
+
+    set_price_feed( HBD_price( 1000, 1000 ) );
+    generate_block();
+
+    auto receiver = db->get_treasury_name();
+    auto start_date = db->head_block_time() + fc::days( 100 );
+    auto end_date = start_date + fc::days( 101 );
+    auto daily_pay = HBD_asset( 100 );
+
+    const auto nr_proposals = 10;
+    std::vector< int64_t > proposals_id;
+
+    std::vector< std::pair< std::string, fc::ecc::private_key > > voters = {
+      { "a00", a00_private_key }, { "a01", a01_private_key }, { "a02", a02_private_key },
+      { "a03", a03_private_key }, { "a04", a04_private_key }, { "a05", a05_private_key } };
+
+    for( const auto& voter : voters )
+    {
+      ISSUE_FUNDS( voter.first, HBD_asset( 10'000'000 ) );
+    }
+
+    for( auto i = 0; i < nr_proposals; ++i )
+    {
+      proposals_id.push_back( create_proposal( "a00", receiver, start_date, end_date, daily_pay, a00_private_key, a00_post_key ) );
+      generate_block();
+    }
+    // stays in place, so proposal_index can be changed and undone at will
+    const int64_t kept_id = create_proposal( "a01", receiver, start_date, end_date, daily_pay, a01_private_key, a01_post_key );
+    generate_block();
+
+    std::vector< int64_t > v1( proposals_id.begin(), proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER );
+    std::vector< int64_t > v2( proposals_id.begin() + HIVE_PROPOSAL_MAX_IDS_NUMBER, proposals_id.end() );
+
+    for( const auto& voter : voters )
+    {
+      vote_proposal( voter.first, v1, true/*approve*/, voter.second );
+      generate_block();
+      vote_proposal( voter.first, v2, true/*approve*/, voter.second );
+      generate_block();
+    }
+
+    // the indexes live in the state file, so they are looked up again after it is remapped
+    auto count_proposals = [&]()
+    {
+      return calc_proposals( db->get_index< proposal_index >().indices().get< by_proposal_id >(), proposals_id );
+    };
+    auto count_votes = [&]()
+    {
+      return calc_votes( db->get_index< proposal_vote_index >().indices().get< by_proposal_voter >(), proposals_id );
+    };
+
+    auto undo_change_of_proposals = [&]()
+    {
+      auto session = db->start_undo_session();
+      db->modify( *find_proposal( kept_id ), []( proposal_object& p ) { ++p.total_votes; } );
+      session.undo();
+    };
+
+    remove_proposal( "a00", flat_set< int64_t >( v1.begin(), v1.end() ), a00_private_key );
+    remove_proposal( "a00", flat_set< int64_t >( v2.begin(), v2.end() ), a00_private_key );
+    generate_block();
+    const auto proposals_after_first_sweep = count_proposals();
+    const auto votes_after_first_sweep = count_votes();
+    BOOST_REQUIRE_GT( proposals_after_first_sweep, 0 );
+
+    generate_block();
+    BOOST_REQUIRE_EQUAL( count_proposals(), 0 );
+    undo_change_of_proposals(); // so the hint below is set at a nonzero count
+    generate_block(); // sweep finds nothing
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    generate_block(); // sweep is skipped
+    BOOST_REQUIRE( !db->may_have_removed_proposals() );
+    const uint64_t hint_count = db->get_undo_change_count< proposal_index >();
+    BOOST_REQUIRE_GT( hint_count, 0u );
+
+    db->resize( 2 * db->get_max_memory() );
+    BOOST_REQUIRE( db->may_have_removed_proposals() );
+
+    // bring the count of the rebuilt index wrapper back to the value the hint was set at, the last step restoring
+    // proposals marked `removed`
+    BOOST_REQUIRE_EQUAL( db->get_undo_change_count< proposal_index >(), 0u );
+    for( uint64_t i = 1; i < hint_count; ++i )
+      undo_change_of_proposals();
+    db->pop_block();
+    db->pop_block();
+    db->pop_block(); // restores proposals marked `removed` that this block swept
+    BOOST_REQUIRE_EQUAL( db->get_undo_change_count< proposal_index >(), hint_count );
+    BOOST_REQUIRE_EQUAL( count_proposals(), proposals_after_first_sweep );
+    BOOST_REQUIRE_EQUAL( count_votes(), votes_after_first_sweep );
+    BOOST_CHECK( db->may_have_removed_proposals() );
+
+    generate_block();
+    BOOST_CHECK_EQUAL( count_proposals(), 0 );
+    BOOST_CHECK_EQUAL( count_votes(), 0 );
+    BOOST_CHECK( exist_proposal( kept_id ) );
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( proposal_marked_removed_must_have_ended )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: a proposal can't be marked `removed` with an `end_date` after head block time" );
+
+    ACTORS( DEFAULT_VESTING, (alice) );
+    generate_block();
+
+    set_price_feed( HBD_price( 1000, 1000 ) );
+    generate_block();
+
+    ISSUE_FUNDS( "alice", HBD_asset( 1'000'000 ) );
+    auto start_date = db->head_block_time() + fc::days( 1 );
+    auto end_date = start_date + fc::days( 2 );
+    int64_t id = create_proposal( "alice", db->get_treasury_name(), start_date, end_date, HBD_asset( 100 ), alice_private_key, alice_post_key );
+    generate_block();
+    const proposal_object& proposal = *find_proposal( id );
+
+    HIVE_REQUIRE_ASSERT( dhf_helper::mark_proposal_removed( proposal, db->head_block_time() + fc::seconds( 1 ), *db ),
+      "end_date <= db.head_block_time()" );
+    BOOST_REQUIRE( !proposal.removed );
+    BOOST_REQUIRE( proposal.end_date == end_date );
+
+    dhf_helper::mark_proposal_removed( proposal, db->head_block_time(), *db );
+    BOOST_REQUIRE( proposal.removed );
+    BOOST_REQUIRE( proposal.end_date == db->head_block_time() );
+    BOOST_REQUIRE( db->may_have_removed_proposals() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_CASE( proposals_removing_with_threshold_02 )
 {
   try
@@ -4456,6 +4695,250 @@ BOOST_AUTO_TEST_CASE( update_proposal_006 )
   } FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( proposal_daily_pay_overflow_bound )
+{
+  // daily_pay above the cap must be rejected (would overflow the maintenance payment - chain halt)
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposal_daily_pay_overflow_bound (DHF daily_pay chain-halt)" );
+
+    ACTORS( DEFAULT_VESTING, (alice) );
+    generate_block();
+
+    std::string permlink = "proposalpermlink";
+    post_comment_with_block_generation( "alice", permlink, "title", "body", "test", alice_post_key );
+
+    ISSUE_FUNDS( "alice", HBD_asset( 100'000 ) ); // plenty for the proposal fee
+    generate_block();
+
+    auto start_date = db->head_block_time() + fc::days( 1 );
+    auto end_date   = start_date + fc::days( 10 );
+
+    const auto build_op = [&]( const asset& daily_pay )
+    {
+      create_proposal_operation op;
+      op.creator = "alice";
+      op.receiver = "alice";
+      op.start_date = start_date;
+      op.end_date = end_date;
+      op.daily_pay = daily_pay;
+      op.subject = "subject";
+      op.permlink = permlink;
+      return op;
+    };
+
+    { // over the cap -> rejected
+      signed_transaction tx;
+      tx.operations.push_back( build_op( asset( HIVE_PROPOSAL_MAX_DAILY_PAY + 1, HBD_SYMBOL ) ) );
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      HIVE_REQUIRE_ASSERT( push_transaction( tx, alice_private_key ), "o.daily_pay.amount <= HIVE_PROPOSAL_MAX_DAILY_PAY" );
+    }
+
+    { // at the cap -> accepted
+      signed_transaction tx;
+      tx.operations.push_back( build_op( asset( HIVE_PROPOSAL_MAX_DAILY_PAY, HBD_SYMBOL ) ) );
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      push_transaction( tx, alice_private_key );
+    }
+    generate_block();
+
+    const auto& proposal_idx = db->get_index< proposal_index >().indices().get< by_creator >();
+    auto proposal = proposal_idx.find( account_name_type( "alice" ) );
+    BOOST_REQUIRE( proposal != proposal_idx.end() );
+    BOOST_REQUIRE_EQUAL( proposal->daily_pay.amount.value, HIVE_PROPOSAL_MAX_DAILY_PAY );
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( proposal_daily_pay_cap_long_maintenance_gap )
+{
+  // a proposal at the cap must not overflow the maintenance payment even after a long catch-up period
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposal_daily_pay_cap_long_maintenance_gap" );
+
+    const uint32_t one_year = 365 * 86400;
+    BOOST_REQUIRE_NO_THROW( share_type( one_year ) * HBD_asset( HIVE_PROPOSAL_MAX_DAILY_PAY ) );
+    BOOST_REQUIRE_THROW( share_type( one_year ) * HBD_asset( HIVE_PROPOSAL_MAX_DAILY_PAY + 1 ), fc::overflow_exception );
+
+    ACTORS( DEFAULT_VESTING, (alice)(bob)(carol) );
+    generate_block();
+
+    set_price_feed( HBD_price( 1000, 1000 ) );
+    generate_block();
+
+    ISSUE_FUNDS( "alice", HBD_asset( 100'000 ) );
+    ISSUE_FUNDS( db->get_treasury_name(), HBD_asset( 5'000'000 ) );
+    vest( "carol", HIVE_asset( 1'000 ) );
+
+    // let carol's vote power mature (see HIVE_DELAYED_VOTING_TOTAL_INTERVAL_SECONDS)
+    generate_blocks( db->head_block_time() + fc::seconds( HIVE_DELAYED_VOTING_TOTAL_INTERVAL_SECONDS ) );
+
+    // proposal becomes active right after the next regular maintenance, so its first payment is the one
+    // that catches up the whole gap below (keep that maintenance away from blocks generated while creating it)
+    if( get_nr_blocks_until_proposal_maintenance_block() < 20 )
+      generate_blocks( get_nr_blocks_until_proposal_maintenance_block() );
+    const auto& dgpo = db->get_dynamic_global_properties();
+    auto start_date = dgpo.get_next_maintenance_time() + fc::minutes( 1 );
+    auto end_date = start_date + fc::days( 40 );
+    int64_t proposal_id = create_proposal( "alice", "bob", start_date, end_date,
+      HBD_asset( HIVE_PROPOSAL_MAX_DAILY_PAY ), alice_private_key, alice_post_key );
+    vote_proposal( "carol", { proposal_id }, true, carol_private_key );
+    generate_block();
+
+    generate_blocks( get_nr_blocks_until_proposal_maintenance_block() );
+    BOOST_REQUIRE( dgpo.get_last_budget_time() < start_date );
+
+    const auto last_budget_time = dgpo.get_last_budget_time();
+    const share_type treasury_before = db->get_treasury().get_hbd_balance().amount;
+    BOOST_REQUIRE_EQUAL( get_hbd_balance( "bob" ).amount.value, 0 );
+
+    BOOST_TEST_MESSAGE( "Skip 30 days of blocks - next maintenance has to catch up whole period at once" );
+    generate_blocks( last_budget_time + fc::days( 30 ) );
+
+    BOOST_REQUIRE( dgpo.get_last_budget_time() == db->head_block_time() );
+    const int64_t passed_time = ( db->head_block_time() - last_budget_time ).to_seconds();
+    BOOST_REQUIRE_GE( passed_time, fc::days( 30 ).to_seconds() );
+
+    const share_type paid = get_hbd_balance( "bob" ).amount;
+    const share_type treasury_after = db->get_treasury().get_hbd_balance().amount;
+    const share_type treasury_income = treasury_after + paid - treasury_before;
+    BOOST_REQUIRE_GE( treasury_income.value, 0 );
+
+    // single voted proposal at the cap asks for more than the budget, so it gets exactly the budget limit,
+    // computed from treasury balance that is somewhere between before and before + income of that block
+    const auto budget_limit = [&]( share_type treasury )
+    {
+      return ( passed_time * ( treasury.value / 100 ) ) / 86400;
+    };
+    BOOST_REQUIRE_LT( paid.value, ( share_type( passed_time ) * HBD_asset( HIVE_PROPOSAL_MAX_DAILY_PAY ) ).amount.value / 86400 );
+    BOOST_REQUIRE_GE( paid.value, budget_limit( treasury_before ) );
+    BOOST_REQUIRE_LE( paid.value, budget_limit( treasury_before + treasury_income ) );
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+struct hf28_dhf_database_fixture : public clean_database_fixture
+{
+  hf28_dhf_database_fixture() : clean_database_fixture( shared_file_size_big, HIVE_HARDFORK_1_28 ) {}
+};
+
+BOOST_FIXTURE_TEST_CASE( proposal_daily_pay_clamped_at_hf29, hf28_dhf_database_fixture )
+{
+  // proposals created before HF29 with daily_pay above the cap are clamped when HF29 activates
+  try
+  {
+    BOOST_TEST_MESSAGE( "Testing: proposal_daily_pay_clamped_at_hf29" );
+    BOOST_REQUIRE( !db->has_hardfork( HIVE_HARDFORK_1_29 ) );
+
+    ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    generate_block();
+
+    std::string permlink = "proposalpermlink";
+    post_comment_with_block_generation( "alice", permlink, "title", "body", "test", alice_post_key );
+
+    ISSUE_FUNDS( "alice", HBD_asset( 100'000 ) );
+    generate_block();
+
+    auto start_date = db->head_block_time() + fc::days( 1 );
+    auto end_date   = start_date + fc::days( 10 );
+
+    const auto build_op = [&]( share_type daily_pay )
+    {
+      create_proposal_operation op;
+      op.creator = "alice";
+      op.receiver = "bob";
+      op.start_date = start_date;
+      op.end_date = end_date;
+      op.daily_pay = asset( daily_pay, HBD_SYMBOL );
+      op.subject = "subject";
+      op.permlink = permlink;
+      return op;
+    };
+
+    // creates proposal through a block, bypassing the is_in_control() part of the create-time check
+    const auto create_in_block = [&]( share_type daily_pay )
+    {
+      create_proposal_operation op = build_op( daily_pay );
+      HIVE_REQUIRE_ASSERT( push_transaction( op, alice_private_key ), "o.daily_pay.amount <= HIVE_PROPOSAL_MAX_DAILY_PAY" );
+      db_plugin->debug_push_pending_transaction( build_transaction( op, alice_private_key ) );
+      generate_block_from_pending();
+    };
+
+    const share_type above_cap = HIVE_PROPOSAL_MAX_DAILY_PAY + 1;
+    const share_type mainnet_extreme = 999'999'999'999'999'000ll; // daily_pay of mainnet proposals #116 and #117
+    const share_type below_cap = 100'000;
+
+    create_in_block( above_cap );
+    push_transaction( build_op( HIVE_PROPOSAL_MAX_DAILY_PAY ), alice_private_key );
+    generate_block();
+    push_transaction( build_op( below_cap ), alice_private_key );
+    generate_block();
+    create_in_block( mainnet_extreme );
+
+    const auto& pidx = db->get_index< proposal_index, by_proposal_id >();
+    BOOST_REQUIRE_EQUAL( pidx.size(), 4u );
+    const std::vector< share_type > expected_before = { above_cap, HIVE_PROPOSAL_MAX_DAILY_PAY, below_cap, mainnet_extreme };
+    std::vector< uint32_t > ids;
+    for( const auto& p : pidx )
+    {
+      BOOST_REQUIRE_EQUAL( p.daily_pay.amount.value, expected_before[ ids.size() ].value );
+      ids.push_back( p.proposal_id );
+    }
+    BOOST_REQUIRE_EQUAL( ids[0], 0u );
+
+    struct clamp_catcher : public fc::appender
+    {
+      std::vector< fc::variant_object > clamps;
+      virtual void log( const fc::log_message& m )
+      {
+        const char* CLAMP_MSG = "HF29 clamped daily_pay of proposal";
+        if( m.get_message().compare( 0, std::strlen( CLAMP_MSG ), CLAMP_MSG ) == 0 )
+          clamps.push_back( m.get_data() );
+      }
+    };
+    BOOST_REQUIRE( fc::logger::get( DEFAULT_LOGGER ).is_enabled( fc::log_level::info ) );
+    auto catcher = fc::shared_ptr< clamp_catcher >( new clamp_catcher() );
+    {
+      autoscope auto_reset( [&]() { fc::logger::get( DEFAULT_LOGGER ).remove_appender( catcher ); } );
+      fc::logger::get( DEFAULT_LOGGER ).add_appender( catcher );
+      inject_hardfork( HIVE_HARDFORK_1_29 );
+    }
+    BOOST_REQUIRE( db->has_hardfork( HIVE_HARDFORK_1_29 ) );
+
+    const std::vector< share_type > expected_after = { HIVE_PROPOSAL_MAX_DAILY_PAY, HIVE_PROPOSAL_MAX_DAILY_PAY, below_cap, HIVE_PROPOSAL_MAX_DAILY_PAY };
+    size_t i = 0;
+    for( const auto& p : pidx )
+      BOOST_REQUIRE_EQUAL( p.daily_pay.amount.value, expected_after[ i++ ].value );
+
+    BOOST_REQUIRE_EQUAL( catcher->clamps.size(), 2u );
+    const std::vector< std::pair< uint32_t, share_type > > expected_clamps = { { ids[0], above_cap }, { ids[3], mainnet_extreme } };
+    for( size_t c = 0; c < expected_clamps.size(); ++c )
+    {
+      const auto& data = catcher->clamps[c];
+      BOOST_REQUIRE_EQUAL( data[ "id" ].as_uint64(), expected_clamps[c].first );
+      BOOST_REQUIRE_EQUAL( data[ "old" ].as< asset >().amount.value, expected_clamps[c].second.value );
+      BOOST_REQUIRE_EQUAL( data[ "new" ].as< asset >().amount.value, HIVE_PROPOSAL_MAX_DAILY_PAY );
+    }
+
+    // after HF29 the cap is enforced in blocks too
+    {
+      create_proposal_operation op = build_op( above_cap );
+      db_plugin->debug_push_pending_transaction( build_transaction( op, alice_private_key ) );
+      HIVE_REQUIRE_ASSERT( generate_block_from_pending(), "o.daily_pay.amount <= HIVE_PROPOSAL_MAX_DAILY_PAY" );
+      db->clear_pending();
+    }
+    generate_block();
+
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 
@@ -4465,52 +4948,13 @@ int32_t get_time( database& db, const std::string& name )
 {
   int32_t benchmark_time = -1;
 
-  auto& dumper = db.get_benchmark_dumper();
-  dumper.dump();
-
-  fc::path benchmark_file( dumper.get_file_name() );
-
-  if( !fc::exists( benchmark_file ) )
-    return benchmark_time;
-
-  /*
+  const auto summary = db.get_benchmark_dumper().get_summary( db.head_block_num() );
+  for( const auto& item : summary.items )
   {
-  "total_time": 1421,
-  "items": [{
-      "op_name": "dhf_processor",
-      "time": 80
-    },...
-  */
-  auto file = fc::json::from_file( benchmark_file, fc::json::format_validation_mode::full ).as< fc::variant >();
-  if( file.is_object() )
-  {
-    auto vo = file.get_object();
-    if( vo.contains( "items" ) )
+    if( item.op_name == name )
     {
-      auto items = vo[ "items" ];
-      if( items.is_array() )
-      {
-        auto v = items.as< std::vector< fc::variant > >();
-        for( auto& item : v )
-        {
-          if( !item.is_object() )
-            continue;
-
-          auto vo_item = item.get_object();
-          if( vo_item.contains( "op_name" ) && vo_item[ "op_name" ].is_string() )
-          {
-            std::string str = vo_item[ "op_name" ].as_string();
-            if( str == name )
-            {
-              if( vo_item.contains( "time" ) && vo_item[ "time" ].is_uint64() )
-              {
-                benchmark_time = vo_item[ "time" ].as_int64();
-                break;
-              }
-            }
-          }
-        }
-      }
+      benchmark_time = static_cast< int32_t >( item.time );
+      break;
     }
   }
   return benchmark_time;

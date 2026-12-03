@@ -32,8 +32,10 @@ namespace hive { namespace protocol {
 
 #include <fc/log/logger.hpp>
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 
 namespace appbase {
   class application;
@@ -100,6 +102,7 @@ namespace chain {
 
   namespace util {
     class advanced_benchmark_dumper;
+    class decoded_types_data_storage;
   }
 
   struct reindex_notification;
@@ -246,7 +249,10 @@ namespace chain {
       void begin_type_register_process(util::abstract_type_registrar& r);
 
       void verify_match_of_state_objects_definitions_from_shm();
+      /// Decodes definitions of all state types of this binary and its plugins, without creating any index.
+      std::unique_ptr<util::decoded_types_data_storage> collect_current_state_definitions();
       void verify_match_of_blockchain_configuration();
+      void verify_match_of_blockchain_configuration( const std::string& treasury_name, const std::string& stored_blockchain_config_json ) const;
 
     public:
       /// Allows to load all required initial data from persistent storage held in shared memory file. Must be used directly after opening a database, but also after loading a snapshot.
@@ -329,6 +335,17 @@ namespace chain {
 
       const hardfork_property_object&        get_hardfork_property_object()const;
 
+      const rc_resource_param_object&        get_rc_resource_params()const;
+      const rc_pool_object&                  get_rc_pool()const;
+      const rc_stats_object&                 get_rc_pending_stats()const;
+      const rc_stats_object&                 get_rc_archive_stats()const;
+
+      /// Drops the cached singleton objects returned by the getters above; call after their indexes were filled
+      /// directly (snapshot load), since that replaces the objects without passing through this class.
+      void reset_singleton_cache();
+
+      const state_stamp_data_object&         get_state_stamp_data()const;
+
     private:
 
       const comment_object&                  get_comment_for_payout_time( const comment_object& comment )const;
@@ -356,8 +373,61 @@ namespace chain {
 
       bool is_fast_confirm_transaction( const std::shared_ptr<full_transaction_type>& full_transaction) ;
       using switch_forks_t = std::function< std::optional< uint32_t >( std::shared_ptr<full_block_type>, uint32_t ) >;
-      void process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction, switch_forks_t sf);
+      /// Returns whether the fast-confirm was recorded; false when it was ignored (its witness is not on the schedule,
+      /// or the witness's last recorded one is for a block at least as new), so it is not to be relayed either
+      bool process_fast_confirm_transaction(const std::shared_ptr<full_transaction_type>& full_transaction, switch_forks_t sf);
+      /// Checks @p full_transaction, a fast-confirm process_fast_confirm_transaction() ignored, as it checks one it
+      /// records (its signature included, not its tapos); throws what that check throws.  For a submitter that is told
+      /// why its approval is refused
+      void validate_ignored_fast_confirm(const std::shared_ptr<full_transaction_type>& full_transaction);
       void process_non_fast_confirm_transaction( const std::shared_ptr<full_transaction_type>& full_transaction, uint32_t skip = skip_nothing );
+
+      /**
+        * The bytes of pending transactions ahead of a transaction beyond which it is not relayed unless privileged:
+        * @p flood_relay_percent of @p flood_pending_size (resource_credits::flood_pending_size(), where the RC flood
+        * surcharge engages), so that from 100 up every transaction not relayed for it has paid the surcharge.
+        */
+      static uint64_t relay_limit( uint64_t flood_pending_size, uint16_t flood_relay_percent );
+      /// relay_limit() of this node's rc-flood-level, rc-flood-relay-percent and current maximum block size
+      uint64_t get_relay_limit() const;
+      /**
+        * Whether @p full_transaction, just accepted into pending, is worth relaying: a privileged transaction
+        * (resource_credits::is_privileged_transaction(), checked whatever the pending pool holds) always is, any other
+        * while the relayed pending ahead of it (_pending_tx_relayed_size) holds no more than get_relay_limit().  A
+        * transaction beyond that is less likely to make it into a block before it expires.  Transactions this node
+        * holds (relay_or_hold()) do not count: only this node has them, so no producer includes them.
+        * A relayed transaction counts until it leaves pending, whether or not the peers it was advertised to fetched
+        * it: this node is not told, and one a peer did not fetch may still reach a producer through another one.
+        * Transactions brought back from popped blocks (a fork switch) count as relayed, held ones included: a block
+        * had them, so the network has them, whether this node advertised them or not.
+        */
+      bool is_worth_relaying( const full_transaction_type& full_transaction ) const;
+      /**
+        * is_worth_relaying() for @p full_transaction, just accepted into pending by a caller that relays it only when
+        * told to; one not worth relaying is held: kept in pending, left out of _pending_tx_relayed_size, and released
+        * (set_transaction_release_callback()) oldest first once the relayed pending falls back to get_relay_limit() as
+        * pending is reapplied, and only once a reapply has validated it again (one the reapply postponed waits for
+        * the next one).  Unless it leaves pending first (included, expired, failed or dropped by the
+        * max-mempool-size trim), then it is never released.
+        */
+      bool relay_or_hold( const std::shared_ptr<full_transaction_type>& full_transaction );
+      /**
+        * Whether a pending transaction updates the witness @p owner (or creates it): only then may its witness object
+        * in the state with the pending transactions differ from the one of the head block
+        */
+      bool is_witness_updated_by_pending_transactions( const account_name_type& owner ) const;
+      /// Called with each transaction that leaves _held_tx: @p released for one release_held_transactions() released,
+      /// not for one that left pending unreleased (report_unreleased_held_transactions(), clear_pending())
+      using transaction_release_callback = std::function< void( const std::shared_ptr<full_transaction_type>&, bool released ) >;
+      /// Sets what each transaction that leaves _held_tx is handed to, in the order they leave it, on the writer thread;
+      /// it must not block.  Without one, released transactions are only counted as relayed.  Thread safe
+      void set_transaction_release_callback( transaction_release_callback release );
+      /// Releases held transactions from the first @p releasable of _held_tx while the relayed pending ahead of each
+      /// holds no more than get_relay_limit(); returns how many it released
+      size_t release_held_transactions( size_t releasable );
+      /// Hands the transactions of @p previously_held that _held_tx no longer has to the release callback as not
+      /// released, oldest first: _held_tx must keep the rest of them in their order, as a reapply of pending leaves it
+      void report_unreleased_held_transactions( const std::deque<std::shared_ptr<full_transaction_type>>& previously_held );
       void _push_transaction( const std::shared_ptr<full_transaction_type>& full_transaction );
 
       void pop_block();
@@ -639,6 +709,30 @@ namespace chain {
       // For snapshot plugin. Decoded types data hold by database will be erased after using.
       std::string get_current_decoded_types_data_json();
 
+      /**
+        * Compares state definitions (e.g. from a snapshot manifest) with the ones of this binary and its plugins.
+        * Does not need an open database and does not touch the shared memory file.
+        * Throws shm_state_definitions_mismatch_exception when the definitions differ.
+        */
+      void verify_match_of_state_objects_definitions( const std::string& decoded_state_objects_data );
+      /**
+        * Like verify_match_of_state_objects_definitions, but compares how state objects are serialized (e.g. in a snapshot)
+        * instead of their memory layout, so data from a build using other Boost version, standard library or platform is accepted.
+        * Throws shm_state_definitions_mismatch_exception naming the first differing member of each differing type.
+        */
+      void verify_match_of_state_objects_serialization( const std::string& serialized_state_objects_data );
+      /// Serialization descriptors of state objects of this binary and its plugins (see verify_match_of_state_objects_serialization).
+      std::string get_current_state_objects_serialization_data();
+      /**
+        * Compares blockchain configuration (e.g. from a snapshot manifest) with the one a newly created state
+        * of this binary would have. Does not need an open database.
+        * Throws blockchain_config_mismatch_exception when the configurations differ.
+        */
+      void verify_match_of_blockchain_configuration( const std::string& stored_blockchain_config_json ) const;
+
+      /// True while indexes are initialized only to collect definitions of their types (no index is created).
+      bool is_collecting_state_definitions_only() const { return _collecting_state_definitions_only; }
+
       void init_schema();
       void init_genesis();
 
@@ -647,11 +741,28 @@ namespace chain {
       std::deque<std::shared_ptr<full_transaction_type>>       _popped_tx;
       vector<std::shared_ptr<full_transaction_type>>           _pending_tx;
       size_t                                                   _pending_tx_size = 0;
+      // the part of _pending_tx_size not in _held_tx: what this node relayed (or its caller broadcast anyway)
+      size_t                                                   _pending_tx_relayed_size = 0;
+      // transactions of _pending_tx held by relay_or_hold(), in their order in _pending_tx (which is the order they
+      // arrived in); rebuilt from the ones still pending each time pending is reapplied, see
+      // detail::pending_transactions_restorer
+      std::deque<std::shared_ptr<full_transaction_type>>       _held_tx;
       size_t                                                   _max_mempool_size = 0;
-      // alternative for transaction_index holding ids of pending and popped transactions
-      std::unordered_set<transaction_id_type>                  _pending_tx_index;
-      // collection of custom operation impacted accounts (related to limit of 5 per user per block)
-      std::unordered_map<account_name_type, uint8_t>           _pending_tx_custom_op_count;
+      // rc-flood-relay-percent, see relay_limit()
+      uint16_t                                                 _flood_relay_percent = 100;
+      // how long reapplying pending may apply transactions before it postpones the rest, see
+      // detail::pending_transactions_restorer; none on test-net debug builds, where debugging would trip it
+#if !defined IS_TEST_NET || defined NDEBUG
+      std::optional<fc::microseconds>                          _pending_tx_execution_limit = HIVE_PENDING_TRANSACTION_EXECUTION_LIMIT;
+#else
+      std::optional<fc::microseconds>                          _pending_tx_execution_limit;
+#endif
+      // alternative for transaction_index holding ids of pending and popped transactions; seeded hasher, since the ids
+      // come from users and peers (only searched, never iterated)
+      std::unordered_set<transaction_id_type, transaction_id_hash> _pending_tx_index;
+      // collection of custom operation impacted accounts (related to limit of 5 per user per block);
+      // seeded hasher, since any user can put names in it (only searched and copied, never iterated in order)
+      std::unordered_map<account_name_type, uint8_t, account_name_hash> _pending_tx_custom_op_count;
 
       bool apply_order( const limit_order_object& new_order_object );
       bool fill_order( const limit_order_object& order, const asset& pays, temp_balance&& receives );
@@ -725,7 +836,45 @@ namespace chain {
 
     private:
       struct irreversible_block_data_type *last_irreversible_object = nullptr;
-      std::shared_ptr<full_block_type> cached_lib;
+      // set by set_transaction_release_callback() on any thread, called on the writer thread as transactions leave _held_tx
+      std::mutex                                               _transaction_release_mutex;
+      transaction_release_callback                             _transaction_release;
+      // read without the state lock, e.g. by p2p and block_api through single_block_storage::head_block()
+      std::atomic<std::shared_ptr<full_block_type>> cached_lib;
+
+      void on_segment_remapped() override;
+      void on_undo() override;
+
+      // Singleton state objects, looked up once and then returned by the getters directly; dropped whenever they
+      // could move or disappear (open, close, wipe, remap, undo, snapshot load). Modify and undo of a modify keep
+      // an object at its address. Atomic since readers holding the shared lock may fill an empty slot concurrently.
+      struct singleton_cache
+      {
+        std::atomic< const dynamic_global_property_object* > dynamic_global_properties{ nullptr };
+        std::atomic< const hardfork_property_object* >       hardfork_properties{ nullptr };
+        std::atomic< const feed_history_object* >            feed_history{ nullptr };
+        std::atomic< const witness_schedule_object* >        witness_schedule{ nullptr };
+        std::atomic< const witness_schedule_object* >        future_witness_schedule{ nullptr };
+        std::atomic< const reward_fund_object* >             reward_fund{ nullptr };
+        std::atomic< const rc_resource_param_object* >       rc_resource_params{ nullptr };
+        std::atomic< const rc_pool_object* >                 rc_pool{ nullptr };
+        std::atomic< const rc_stats_object* >                rc_pending_stats{ nullptr };
+        std::atomic< const rc_stats_object* >                rc_archive_stats{ nullptr };
+      };
+      mutable singleton_cache _singletons;
+
+      template< typename ObjectType, typename Lookup >
+      const ObjectType& get_singleton( std::atomic< const ObjectType* >& slot, Lookup&& lookup )const
+      {
+        CHAINBASE_REQUIRE_READ_LOCK( "get", ObjectType );
+        const ObjectType* obj = slot.load( std::memory_order_relaxed );
+        if( BOOST_UNLIKELY( obj == nullptr ) )
+        {
+          obj = &lookup();
+          slot.store( obj, std::memory_order_relaxed );
+        }
+        return *obj;
+      }
 
       std::optional< std::pair< chainbase::database::undo_session_guard, chainbase::database::undo_session_guard >> _pending_tx_session;
 
@@ -789,9 +938,22 @@ namespace chain {
       {
         return _current_op_in_trx;
       }
+      /// notification of regular operation that is currently being applied (nullptr outside of such operation)
+      const operation_notification* get_current_applied_operation_info() const
+      {
+        return _current_applied_operation_info;
+      }
 
       int16_t get_remove_threshold() const;
       void set_remove_threshold( int16_t val );
+
+      /// Non-persistent hint for dhf_processor: false only when no proposal marked `removed` can exist in current state.
+      bool may_have_removed_proposals() const;
+      /// Call when a proposal can become marked `removed` (or state was replaced) - next dhf cycle has to look for them.
+      void set_may_have_removed_proposals();
+      /// Call after verifying that no proposal is marked `removed`; holds until proposal_index is changed by undo
+      /// or set_may_have_removed_proposals() is called.
+      void set_no_removed_proposals();
 
       bool get_snapshot_loaded() const
       {
@@ -801,6 +963,7 @@ namespace chain {
       void set_snapshot_loaded()
       {
         snapshot_loaded = true;
+        set_may_have_removed_proposals();
       }
 
       util::advanced_benchmark_dumper& get_benchmark_dumper()
@@ -854,6 +1017,8 @@ namespace chain {
       uint16_t                      _shared_file_scale_rate = 0;
 
       bool                          snapshot_loaded = false;
+      std::optional<uint64_t>       _no_removed_proposals_at_undo_count;
+      bool                          _collecting_state_definitions_only = false;
 
       std::optional<time_point_sec> _current_timestamp;
 

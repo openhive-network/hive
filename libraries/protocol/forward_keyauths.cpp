@@ -148,6 +148,9 @@ private:
   result_type operator()( const pow_operation& op )
   {
     collect_pow(op.worker_account, op.work.worker);
+    // A witness created by the operation signs blocks with the worker key. An existing witness keeps its key,
+    // but that case cannot be told apart without chain state, so the worker key is recorded then as well.
+    collect_one(op, authority( 1, op.work.worker, 1 ), hive::app::key_t::WITNESS_SIGNING, op.worker_account);
   }
 
 
@@ -220,14 +223,19 @@ private:
     collect_one(op, op.new_owner_authority, hive::app::key_t::OWNER, op.account_to_recover);
   }
 
-  result_type operator()( const reset_account_operation& op)
-  {
-    collect_one(op, op.new_owner_authority, hive::app::key_t::OWNER, op.account_to_reset);
-  }
-
   result_type operator()( const witness_set_properties_operation& op )
   {
-    collect_witness_signing(op, op.owner);
+    // "key" is the current signing key that authorizes the operation. When "new_signing_key" is present
+    // the witness switches to it, so that is the key the witness signs blocks with from now on.
+    auto itr = op.props.find( "new_signing_key" );
+    if( itr != op.props.end() )
+    {
+      public_key_type new_signing_key;
+      fc::raw::unpack_from_vector( itr->second, new_signing_key );
+      collect_one(op, authority( 1, new_signing_key, 1 ), hive::app::key_t::WITNESS_SIGNING, op.owner);
+    }
+    else
+      collect_witness_signing(op, op.owner);
   }
 
   result_type operator()( const witness_update_operation& op )
@@ -289,7 +297,14 @@ collected_keyauth_collection_t operation_get_genesis_keyauths()
     collected_keyauth_t temp_item {"temp", key_t::OWNER, 0, true, public_key_type(), {}, 0, false};
     add_key_authorizations(collector, temp_item, genesis_key_types);
 
-    // Other genesis accounts - only MEMO
+    // 'miners' and 'null' accounts - impossible authority (threshold 1, no members)
+    for (const std::string account_name : {HIVE_MINER_ACCOUNT, HIVE_NULL_ACCOUNT})
+    {
+        collected_keyauth_t impossible_item {account_name, key_t::OWNER, 1, true, public_key_type(), {}, 0, false};
+        add_key_authorizations(collector, impossible_item, genesis_key_types);
+    }
+
+    // MEMO for remaining genesis accounts
     std::vector<std::string> other_accounts = {HIVE_MINER_ACCOUNT, HIVE_NULL_ACCOUNT, HIVE_TEMP_ACCOUNT};
     for (const auto& account_name : other_accounts)
     {

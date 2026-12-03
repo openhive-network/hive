@@ -1,4 +1,4 @@
-﻿#ifdef IS_TEST_NET
+#ifdef IS_TEST_NET
 #include <boost/test/unit_test.hpp>
 
 #include <hive/chain/hive_fwd.hpp>
@@ -27,6 +27,7 @@
 #include <hive/chain/detail/state/hardfork_property_object.hpp>
 #include <hive/chain/detail/state/global_property_object.hpp>
 // Multiindex headers for index type definitions
+#include <hive/chain/detail/state/account_object_multiindex.hpp>
 #include <hive/chain/detail/state/comment_object_multiindex.hpp>
 #include <hive/chain/detail/state/transaction_object_multiindex.hpp>
 #include <hive/chain/detail/state/dhf_objects_multiindex.hpp>
@@ -51,6 +52,7 @@
 
 #include "../db_fixture/clean_database_fixture.hpp"
 #include "../undo_data/undo.hpp"
+#include "../undo_data/index_consistency.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -164,6 +166,323 @@ BOOST_AUTO_TEST_CASE( undo_basic )
 
     udb.undo_end();
     BOOST_REQUIRE( ao.check< account_index >() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( undo_account_lookup_by_name )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: undo_account_lookup_by_name" );
+    auto time = db->head_block_time();
+
+    const auto& by_name_idx = db->get_index< account_index, by_name >();
+    const auto& by_name_hash_idx = db->get_index< account_index, by_name_hash >();
+    const size_t initial_count = by_name_idx.size();
+    const size_t initial_bucket_count = by_name_hash_idx.bucket_count();
+    BOOST_REQUIRE_EQUAL( by_name_hash_idx.size(), initial_count );
+
+    BOOST_TEST_MESSAGE( "--- Missing name" );
+    BOOST_REQUIRE( db->find_account( "nobody" ) == nullptr );
+    BOOST_CHECK_EXCEPTION( db->get_account( "nobody" ), fc::assert_exception, []( const fc::assert_exception& e )
+    {
+      return e.to_detail_string().find( "Account nobody doesn't exist" ) != std::string::npos;
+    } );
+
+    undo_scenario< account_object > ao( *db );
+    undo_db udb( *db );
+    ao.remember_old_values< account_index >();
+    udb.undo_begin();
+
+    BOOST_TEST_MESSAGE( "--- Many accounts created, so the hashed index grows its bucket array" );
+    std::vector< std::string > names;
+    for( int i = 0; i < 4000; ++i )
+    {
+      names.push_back( "lookup" + std::to_string( i ) );
+      ao.create( names.back(), time );
+    }
+    BOOST_REQUIRE_GT( by_name_hash_idx.bucket_count(), initial_bucket_count );
+    BOOST_REQUIRE_EQUAL( by_name_hash_idx.size(), initial_count + names.size() );
+    for( const auto& name : names )
+    {
+      const account_object* account = db->find_account( name );
+      BOOST_REQUIRE( account != nullptr );
+      BOOST_REQUIRE( account == &( *by_name_idx.find( account_name_type( name ) ) ) );
+      BOOST_REQUIRE( &db->get_account( name ) == account );
+    }
+
+    BOOST_TEST_MESSAGE( "--- Renamed and removed accounts" );
+    const account_object& renamed = *db->find_account( "lookup0" );
+    ao.modify( renamed, [&]( account_object& obj ){ obj.set_name( "lookuprenamed" ); } );
+    BOOST_REQUIRE( db->find_account( "lookup0" ) == nullptr );
+    BOOST_REQUIRE( db->find_account( "lookuprenamed" ) == &renamed );
+    ao.remove( *db->find_account( "lookup1" ) );
+    BOOST_REQUIRE( db->find_account( "lookup1" ) == nullptr );
+
+    udb.undo_end();
+    BOOST_REQUIRE( ao.check< account_index >() );
+
+    BOOST_TEST_MESSAGE( "--- After undo only the initial accounts are found" );
+    BOOST_REQUIRE_EQUAL( by_name_hash_idx.size(), initial_count );
+    for( const auto& name : names )
+      BOOST_REQUIRE( db->find_account( name ) == nullptr );
+    BOOST_REQUIRE( db->find_account( "lookuprenamed" ) == nullptr );
+    for( const auto& account : by_name_idx )
+      BOOST_REQUIRE( db->find_account( account.get_name() ) == &account );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( undo_modify_with_and_without_key_change )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: undo_modify_with_and_without_key_change" );
+    static_assert( chainbase::index_keys::index_key_snapshot< account_object, account_index >::supported,
+      "account_object modifies must be able to skip re-indexing" );
+    static_assert( chainbase::index_keys::index_key_snapshot< witness_object, witness_index >::supported,
+      "witness_object modifies must be able to skip re-indexing" );
+
+    ACTORS( HIVE_asset( 1'000 ), (alice)(bob) );
+    generate_block();
+
+    const auto& accounts = db->get_index< account_index >().indicies();
+    const auto& witnesses = db->get_index< witness_index >().indicies();
+    const auto& by_proxy_idx = db->get_index< account_index, by_proxy >();
+    const auto& by_withdrawal_idx = db->get_index< account_index, by_next_vesting_withdrawal >();
+    const auto& by_vote_idx = db->get_index< witness_index, by_vote_name >();
+    const auto& by_schedule_idx = db->get_index< witness_index, by_schedule_time >();
+    const account_object& alice = db->get_account( "alice" );
+    const account_object& bob = db->get_account( "bob" );
+    const witness_object& witness = db->get_witness( HIVE_INIT_MINER_NAME );
+    const auto time = db->head_block_time();
+
+    auto check_found = [&]()
+    {
+      BOOST_REQUIRE( every_index_finds( accounts, alice ) );
+      BOOST_REQUIRE( every_index_finds( witnesses, witness ) );
+      BOOST_REQUIRE( indexes_are_consistent( accounts ) );
+      BOOST_REQUIRE( indexes_are_consistent( witnesses ) );
+      BOOST_REQUIRE( db->find_account( alice.get_name() ) == &alice );
+    };
+
+    auto modify_no_key = [&]()
+    {
+      db->modify( alice, [&]( account_object& a )
+      {
+        a.rc_manabar.current_mana -= 1;
+        a.post_count += 1;
+      } );
+      db->modify( witness, [&]( witness_object& w ){ w.total_missed += 1; } );
+    };
+
+    auto modify_keys = [&]( const std::string& new_name, const fc::time_point_sec& withdrawal, share_type votes, fc::uint128 schedule )
+    {
+      db->modify( alice, [&]( account_object& a )
+      {
+        a.set_name( new_name );
+        a.set_proxy( bob );
+        a.next_vesting_withdrawal = withdrawal;
+        a.update_governance_vote_expiration_ts( time );
+      } );
+      db->modify( witness, [&]( witness_object& w )
+      {
+        w.votes = votes;
+        w.virtual_scheduled_time = schedule;
+      } );
+    };
+
+    BOOST_TEST_MESSAGE( "--- No key changed, outside an undo session" );
+    const auto mana = alice.rc_manabar.current_mana;
+    const auto missed = witness.total_missed;
+    modify_no_key();
+    BOOST_REQUIRE_EQUAL( alice.rc_manabar.current_mana, mana - 1 );
+    BOOST_REQUIRE_EQUAL( witness.total_missed, missed + 1 );
+    check_found();
+
+    BOOST_TEST_MESSAGE( "--- Keys changed, outside an undo session" );
+    modify_keys( "alice2", time + fc::days( 1 ), witness.votes + 1000, fc::uint128( 12345 ) );
+    BOOST_REQUIRE( db->find_account( "alice" ) == nullptr );
+    BOOST_REQUIRE( db->find_account( "alice2" ) == &alice );
+    BOOST_REQUIRE( &*by_proxy_idx.find( boost::make_tuple( bob.get_id(), account_name_type( "alice2" ) ) ) == &alice );
+    BOOST_REQUIRE( &*by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 1 ), account_name_type( "alice2" ) ) ) == &alice );
+    BOOST_REQUIRE( &*by_vote_idx.find( boost::make_tuple( witness.votes, witness.owner ) ) == &witness );
+    BOOST_REQUIRE( &*by_schedule_idx.find( boost::make_tuple( fc::uint128( 12345 ), witness.get_id() ) ) == &witness );
+    check_found();
+
+    BOOST_TEST_MESSAGE( "--- A key changed and changed back in one modify" );
+    db->modify( alice, [&]( account_object& a )
+    {
+      a.set_name( "alice3" );
+      a.set_name( "alice2" );
+    } );
+    BOOST_REQUIRE( db->find_account( "alice2" ) == &alice );
+    check_found();
+
+    BOOST_TEST_MESSAGE( "--- Keys changed and not changed, inside an undo session that is undone" );
+    const auto old_votes = witness.votes;
+    const auto old_schedule = witness.virtual_scheduled_time;
+    const auto old_expiration = alice.get_governance_vote_expiration_ts();
+    const auto old_mana = alice.rc_manabar.current_mana;
+    {
+      undo_db udb( *db );
+      udb.undo_begin();
+      modify_no_key();
+      check_found();
+      modify_keys( "alice4", time + fc::days( 2 ), old_votes + 2000, fc::uint128( 23456 ) );
+      check_found();
+      modify_no_key();
+      BOOST_REQUIRE( db->find_account( "alice4" ) == &alice );
+      BOOST_REQUIRE( by_vote_idx.find( boost::make_tuple( old_votes, witness.owner ) ) == by_vote_idx.end() );
+      check_found();
+      udb.undo_end();
+    }
+    const account_object* restored = db->find_account( "alice2" );
+    BOOST_REQUIRE( restored != nullptr );
+    BOOST_REQUIRE( db->find_account( "alice4" ) == nullptr );
+    BOOST_REQUIRE_EQUAL( restored->rc_manabar.current_mana, old_mana );
+    BOOST_REQUIRE( restored->next_vesting_withdrawal == time + fc::days( 1 ) );
+    BOOST_REQUIRE( restored->get_governance_vote_expiration_ts() == old_expiration );
+    BOOST_REQUIRE( &*by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 1 ), account_name_type( "alice2" ) ) ) == restored );
+    BOOST_REQUIRE( by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 2 ), account_name_type( "alice4" ) ) ) == by_withdrawal_idx.end() );
+    const witness_object& restored_witness = db->get_witness( HIVE_INIT_MINER_NAME );
+    BOOST_REQUIRE( restored_witness.votes == old_votes );
+    BOOST_REQUIRE( restored_witness.virtual_scheduled_time == old_schedule );
+    BOOST_REQUIRE( &*by_vote_idx.find( boost::make_tuple( old_votes, restored_witness.owner ) ) == &restored_witness );
+    BOOST_REQUIRE( &*by_schedule_idx.find( boost::make_tuple( old_schedule, restored_witness.get_id() ) ) == &restored_witness );
+    BOOST_REQUIRE( every_index_finds( accounts, *restored ) );
+    BOOST_REQUIRE( indexes_are_consistent( accounts ) );
+    BOOST_REQUIRE( indexes_are_consistent( witnesses ) );
+
+    BOOST_TEST_MESSAGE( "--- A modifier that throws keeps its changes re-indexed, and undo restores them" );
+    {
+      undo_db udb( *db );
+      udb.undo_begin();
+      BOOST_REQUIRE_THROW( db->modify( *restored, [&]( account_object& a )
+      {
+        a.rc_manabar.current_mana -= 1;
+        FC_ASSERT( false, "modifier failed without changing a key" );
+      } ), fc::assert_exception );
+      BOOST_REQUIRE_EQUAL( restored->rc_manabar.current_mana, old_mana - 1 );
+      BOOST_REQUIRE( indexes_are_consistent( accounts ) );
+
+      BOOST_REQUIRE_THROW( db->modify( *restored, [&]( account_object& a )
+      {
+        a.next_vesting_withdrawal = time + fc::days( 3 );
+        FC_ASSERT( false, "modifier failed after changing a key" );
+      } ), fc::assert_exception );
+      BOOST_REQUIRE( &*by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 3 ), account_name_type( "alice2" ) ) ) == restored );
+      BOOST_REQUIRE( by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 1 ), account_name_type( "alice2" ) ) ) == by_withdrawal_idx.end() );
+      BOOST_REQUIRE( indexes_are_consistent( accounts ) );
+      udb.undo_end();
+    }
+    restored = db->find_account( "alice2" );
+    BOOST_REQUIRE( restored != nullptr );
+    BOOST_REQUIRE_EQUAL( restored->rc_manabar.current_mana, old_mana );
+    BOOST_REQUIRE( &*by_withdrawal_idx.find( boost::make_tuple( time + fc::days( 1 ), account_name_type( "alice2" ) ) ) == restored );
+    BOOST_REQUIRE( indexes_are_consistent( accounts ) );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( undo_comment_and_witness_lookup_by_key )
+{
+  try
+  {
+    BOOST_TEST_MESSAGE( "--- Testing: undo_comment_and_witness_lookup_by_key" );
+    auto time = db->head_block_time();
+    const auto& author = db->create< account_object >( "lookupauthor", time );
+    const comment_object* no_parent = nullptr;
+    auto comment_hash = [&]( const std::string& permlink )
+    {
+      return comment_object::compute_author_and_permlink_hash( author.get_id(), permlink );
+    };
+    auto find_by_permlink = [&]( const std::string& permlink )
+    {
+      return db->find< comment_object, by_permlink >( comment_hash( permlink ) );
+    };
+
+    const auto& by_permlink_idx = db->get_index< comment_index, by_permlink >();
+    const auto& witness_by_name_idx = db->get_index< witness_index, by_name >();
+    const auto& witness_by_name_hash_idx = db->get_index< witness_index, by_name_hash >();
+    const size_t initial_comment_count = by_permlink_idx.size();
+    const size_t initial_witness_count = witness_by_name_idx.size();
+    const size_t comment_bucket_count = by_permlink_idx.bucket_count();
+    const size_t initial_witness_bucket_count = witness_by_name_hash_idx.bucket_count();
+    BOOST_REQUIRE_EQUAL( witness_by_name_hash_idx.size(), initial_witness_count );
+
+    BOOST_TEST_MESSAGE( "--- Missing keys" );
+    BOOST_REQUIRE( find_by_permlink( "nothing" ) == nullptr );
+    BOOST_REQUIRE( !db->find_comment( author.get_id(), std::string( "nothing" ) ) );
+    BOOST_REQUIRE( db->find_witness( "nobody" ) == nullptr );
+    BOOST_CHECK_EXCEPTION( db->get_witness( "nobody" ), fc::assert_exception, []( const fc::assert_exception& e )
+    {
+      return e.to_detail_string().find( "Witness nobody doesn't exist" ) != std::string::npos;
+    } );
+
+    undo_scenario< comment_object > co( *db );
+    undo_scenario< witness_object > wo( *db );
+    undo_db udb( *db );
+    co.remember_old_values< comment_index >();
+    wo.remember_old_values< witness_index >();
+    udb.undo_begin();
+
+    BOOST_TEST_MESSAGE( "--- Comments found by author and permlink, without rehashing the reserved buckets" );
+    std::vector< std::string > permlinks;
+    for( int i = 0; i < 2000; ++i )
+    {
+      permlinks.push_back( "permlink" + std::to_string( i ) );
+      co.create( author, permlinks.back(), no_parent );
+    }
+    BOOST_REQUIRE_EQUAL( by_permlink_idx.size(), initial_comment_count + permlinks.size() );
+    BOOST_REQUIRE_EQUAL( by_permlink_idx.bucket_count(), comment_bucket_count );
+    for( const auto& permlink : permlinks )
+    {
+      const comment_object* found = find_by_permlink( permlink );
+      BOOST_REQUIRE( found != nullptr );
+      BOOST_REQUIRE( found->get_author_and_permlink_hash() == comment_hash( permlink ) );
+      BOOST_REQUIRE( db->find_comment( author.get_id(), permlink ).get() == found );
+      BOOST_REQUIRE( db->get_comment( author.get_id(), permlink ).get() == found );
+    }
+
+    BOOST_TEST_MESSAGE( "--- Many witnesses created, so the hashed index grows its bucket array" );
+    std::vector< std::string > witness_names;
+    for( int i = 0; i < 300; ++i )
+    {
+      witness_names.push_back( "witness" + std::to_string( i ) );
+      wo.create( [&]( witness_object& w ){ w.owner = witness_names.back(); } );
+    }
+    BOOST_REQUIRE_GT( witness_by_name_hash_idx.bucket_count(), initial_witness_bucket_count );
+    BOOST_REQUIRE_EQUAL( witness_by_name_hash_idx.size(), initial_witness_count + witness_names.size() );
+    for( const auto& name : witness_names )
+    {
+      const witness_object* witness = db->find_witness( name );
+      BOOST_REQUIRE( witness != nullptr );
+      BOOST_REQUIRE( witness == &( *witness_by_name_idx.find( account_name_type( name ) ) ) );
+      BOOST_REQUIRE( &db->get_witness( name ) == witness );
+    }
+
+    BOOST_TEST_MESSAGE( "--- Removed comment and witness" );
+    co.remove( *find_by_permlink( "permlink0" ) );
+    BOOST_REQUIRE( find_by_permlink( "permlink0" ) == nullptr );
+    BOOST_REQUIRE( !db->find_comment( author.get_id(), std::string( "permlink0" ) ) );
+    wo.remove( *db->find_witness( "witness0" ) );
+    BOOST_REQUIRE( db->find_witness( "witness0" ) == nullptr );
+
+    udb.undo_end();
+    BOOST_REQUIRE( co.check< comment_index >() );
+    BOOST_REQUIRE( wo.check< witness_index >() );
+
+    BOOST_TEST_MESSAGE( "--- After undo only the initial objects are found" );
+    BOOST_REQUIRE_EQUAL( by_permlink_idx.size(), initial_comment_count );
+    for( const auto& permlink : permlinks )
+      BOOST_REQUIRE( find_by_permlink( permlink ) == nullptr );
+    BOOST_REQUIRE_EQUAL( witness_by_name_hash_idx.size(), initial_witness_count );
+    for( const auto& name : witness_names )
+      BOOST_REQUIRE( db->find_witness( name ) == nullptr );
+    for( const auto& witness : witness_by_name_idx )
+      BOOST_REQUIRE( db->find_witness( witness.owner ) == &witness );
   }
   FC_LOG_AND_RETHROW()
 }
@@ -1540,7 +1859,7 @@ BOOST_AUTO_TEST_CASE( empty_undo_benchmark )
     }
 
     fc::microseconds total_time = fc::time_point::now() - start_time;
-    ilog( "Total time for undo session handling: ${t}µs, revision ${r}",
+    ilog( "Total time for undo session handling: ${t}us, revision ${r}",
       ( "t", total_time )( "r", db->revision() ) );
     BOOST_REQUIRE_EQUAL( start_revision + 10, db->revision() );
 
@@ -1624,7 +1943,7 @@ BOOST_AUTO_TEST_CASE( empty_undo_benchmark )
     }
 
     total_time = fc::time_point::now() - start_time;
-    ilog( "Total time for undo session handling with 'keep_alive': ${t}µs, revision ${r}",
+    ilog( "Total time for undo session handling with 'keep_alive': ${t}us, revision ${r}",
       ( "t", total_time )( "r", db->revision() ) );
     BOOST_REQUIRE_EQUAL( start_revision + 10, db->revision() );
   }

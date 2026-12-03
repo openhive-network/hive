@@ -72,6 +72,18 @@ std::shared_ptr<full_block_type> fork_db_block_reader::fetch_block_by_id(
   } FC_CAPTURE_AND_RETHROW()
 }
 
+fc::optional<fc::time_point_sec> fork_db_block_reader::fetch_block_time_by_id(
+  const block_id_type& id ) const
+{
+  try {
+    shared_ptr<fork_item> fork_item = _fork_db.fetch_block( id );
+    if (fork_item)
+      return fork_item->full_block->get_block_header().timestamp;
+
+    return _block_reader.fetch_block_time_by_id( id );
+  } FC_CAPTURE_AND_RETHROW()
+}
+
 
 bool fork_db_block_reader::is_known_block( const block_id_type& id ) const
 {
@@ -132,6 +144,12 @@ block_id_type fork_db_block_reader::find_block_id_for_num( uint32_t block_num )c
   return result;
 }
 
+uint32_t fork_db_block_reader::get_tail_block_num() const
+{
+  // Fork database only adds blocks newer than the ones in block storage.
+  return _block_reader.get_tail_block_num();
+}
+
 std::vector<std::shared_ptr<full_block_type>> fork_db_block_reader::fetch_block_range(
   const uint32_t starting_block_num, const uint32_t count,
   fc::microseconds wait_for_microseconds /*= fc::microseconds()*/ ) const
@@ -187,6 +205,15 @@ std::vector<block_id_type> fork_db_block_reader::get_blockchain_synopsis(
       // We can only do this if the reference point really is in the blockchain
       if (read_block_id == reference_point)
         synopsis.insert(synopsis.begin(), reference_point);
+      else if (read_block_id == block_id_type())
+      {
+        // Block storage no longer knows that block, so we can't tell whether the peer's chain joins
+        // ours there. That doesn't put the peer on another fork; the caller can start over without
+        // the reference point.
+        FC_THROW_EXCEPTION(internal_synopsis_reference_point_pruned,
+                           "Unable to generate a synopsis starting at block #${reference_point_block_num}, it has been pruned",
+                           (reference_point_block_num));
+      }
       else
       {
         wlog("Unable to generate a usable synopsis because the peer we're generating it for forked too long ago "
@@ -216,6 +243,12 @@ std::vector<block_id_type> fork_db_block_reader::get_block_ids(
   shared_ptr<fork_item> head;
   uint32_t head_block_num;
   vector<block_id_type> result;
+  // the first block of the reply is the newest one we share with the peer, unless it has no blocks
+  bool peer_has_first_block = false;
+  // The peer will fetch the blocks that follow the first one of the reply, so they have to be ones we
+  // still keep. Block storage may know ids of blocks older than its tail (see single_block_storage),
+  // but such a block can't start the reply unless it is right before the tail.
+  const uint32_t tail_block_num = _block_reader.get_tail_block_num();
 
   // get and hold a fork database lock so a fork switch can't happen while we're in the middle of creating
   // this list of block ids
@@ -239,7 +272,9 @@ std::vector<block_id_type> fork_db_block_reader::get_block_ids(
     {
       bool found_a_block_in_synopsis = false;
       for (const block_id_type& block_id_in_synopsis : boost::adaptors::reverse(blockchain_synopsis))
-        if (block_id_in_synopsis == block_id_type() || is_included_block_unlocked(block_id_in_synopsis))
+        if (block_id_in_synopsis == block_id_type() ||
+            (block_header::num_from_id(block_id_in_synopsis) >= tail_block_num - 1 &&
+             is_included_block_unlocked(block_id_in_synopsis)))
         {
           last_known_block_id = block_id_in_synopsis;
           found_a_block_in_synopsis = true;
@@ -253,6 +288,7 @@ std::vector<block_id_type> fork_db_block_reader::get_block_ids(
     // the list will be composed of block ids from the block_log first, followed by ones from the fork database.
     // when building our reply, we'll fill in the ones from the fork_database first, so we can release the
     // fork_db lock, then we'll grab the ids from the block_log at our leisure.
+    peer_has_first_block = last_known_block_id != block_id_type();
     first_block_num_in_reply = block_header::num_from_id(last_known_block_id);
     if (first_block_num_in_reply == 0)
       ++first_block_num_in_reply;
@@ -284,12 +320,31 @@ std::vector<block_id_type> fork_db_block_reader::get_block_ids(
     return result;
   }
 
+  // The ids below the fork database come from block storage, which doesn't keep blocks older
+  // than its tail when pruning (block-log-split >= 0). An empty id in their place would make
+  // the peer drop us for sending a list of blocks that is not sequential.
+  if (first_block_num_in_reply <= last_block_from_block_log_in_reply)
+  {
+    const uint32_t first_block_num_peer_needs = first_block_num_in_reply + (peer_has_first_block ? 1 : 0);
+    if (first_block_num_peer_needs < tail_block_num)
+      FC_THROW_EXCEPTION(internal_peer_needs_pruned_blocks,
+                         "Unable to provide a list of blocks starting at block #${first_block_num}, "
+                         "blocks older than #${tail_block_num} have been pruned",
+                         ("first_block_num", first_block_num_in_reply)(tail_block_num));
+  }
+
   for (uint32_t block_num = first_block_num_in_reply;
        block_num <= last_block_from_block_log_in_reply;
        ++block_num)
   {
     uint32_t index_in_result = block_num - first_block_num_in_reply;
     result[index_in_result] = get_block_id_for_num(block_num);
+    // pruning may have removed the block since the check above
+    if (result[index_in_result] == block_id_type())
+      FC_THROW_EXCEPTION(internal_peer_needs_pruned_blocks,
+                         "Unable to provide a list of blocks starting at block #${first_block_num}, "
+                         "block #${block_num} is not available",
+                         ("first_block_num", first_block_num_in_reply)(block_num));
   }
 
   if (!result.empty() && block_header::num_from_id(result.back()) < head_block_num)

@@ -10,21 +10,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **Language**: C++ (C++17 standard) with Python test infrastructure
 **Build System**: CMake + Ninja
 
-## Workflow Compliance
+## AIDEV
 
-All contributions must follow the established workflow rules. Claude Code sessions must adhere to these documents:
+Changes reach `develop` by either of two paths:
 
-| Document | Purpose | Required |
-|----------|---------|----------|
-| [GENERAL_CLAUDE_WORKFLOW.md](GENERAL_CLAUDE_WORKFLOW.md) | Claude-specific workflow rules (GitLab interactions, context management, MR handling, pipeline monitoring) | **Yes** |
-| [doc/git-guidelines.md](doc/git-guidelines.md) | Project git workflow (branching, MRs, code review, local builds) | **Yes** |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guidelines (bug reports, enhancements, PR process) | **Yes** |
+- **Regular development**: branch from `develop` and open a merge request as usual; CI runs on it.
+- **AIDEV**: AIDEV workflows (`.aidev/`) implement issues on `ai/*` and `session/*` branches and integrate them into `aidev/integration`; maintainers merge that into `develop` through a merge request (see `.aidev/README.md`).
 
-**Key requirements:**
-- Build and test locally **before pushing** changes
-- Monitor pipeline after push; fix failures promptly
-- Keep commits atomic; use fixup commits for review feedback
-- Follow fast-forward merge strategy (rebase before merge)
+When you are running as an AIDEV workflow:
+
+- Don't open merge requests, monitor CI pipelines, switch branches, rebase or force-push; AIDEV integrates the result.
+- Don't pick up other issues. If you find an unrelated defect, describe it in your result instead of fixing it here.
+- Build and run the relevant unit tests yourself before finishing (see below); the gates repeat them.
+
+On either path, a change that alters a state object (anything stored in `shared_memory.bin`) invalidates existing node state: say so in the commit message ("Invalidates chain state") so maintainers can label and tag it.
+
+Regular (non-AIDEV) merge requests follow `doc/git-guidelines.md`. On the AIDEV path, history and commit messages are produced by AIDEV itself.
+
+In text that goes to GitLab (issues, merge requests, notes, commit messages), a bare `#123` links issue 123 and `!123` links merge request 123. Use them only for real references; write block numbers as `b#123`.
 
 ## Build Commands
 
@@ -49,6 +52,7 @@ ninja hived cli_wallet
 - `CMAKE_BUILD_TYPE`: Release (production), RelWithDebInfo (debugging symbols), Debug (full debug)
 - `BUILD_HIVE_TESTNET=ON`: Required for building unit tests and testnet nodes
 - `HIVE_CONVERTER_BUILD=ON`: MirrorNet configuration (imports mainnet data for testing)
+- `HIVE_BUILD_SHARED_LIBS=ON`: shared-library variant, off by default (see `doc/building.md`); the static default must stay unchanged by changes to it
 
 **Memory requirements**: 16GB+ RAM for building
 
@@ -205,7 +209,7 @@ Hive uses an appbase plugin architecture. Plugins are in `libraries/plugins/`:
 
 **Data plugins:**
 - `account_history_rocksdb` - Indexes account history in RocksDB
-- `account_by_key` - Public key → account lookup
+- `account_by_key` - Public key -> account lookup
 - `market_history` - Market/trading history
 - `transaction_status` - Transaction status tracking
 
@@ -238,13 +242,13 @@ Python test infrastructure is in `tests/python/hive-local-tools/test-tools/`. Th
 hived --dump-config  # Creates ~/.hived/config.ini
 ```
 
-**Docker config example:** `contrib/config-for-docker.ini`
+**Exchange config example:** `contrib/example-exchange-config.ini` (shipped in the image as `/home/hived/datadir/example-exchange-config.ini`)
 
 **Critical settings:**
 - `plugin` - Plugins to load (e.g., `p2p witness webserver condenser_api`)
 - `webserver-http-endpoint` - HTTP API endpoint (e.g., `0.0.0.0:8091`)
 - `webserver-ws-endpoint` - WebSocket endpoint
-- `shared-file-size` - Shared memory size (~12GB for mainnet, 128MB for testnet)
+- `shared-file-size` - Shared memory size (~8GB for mainnet, 128MB for testnet)
 - `p2p-endpoint` - P2P listening address
 - `p2p-seed-node` - Seed nodes for network discovery (see `doc/seednodes.txt`)
 
@@ -362,9 +366,10 @@ def test_example():
 
 ## CI/CD Pipeline
 
-**CI images and templates** come from `hive/common-ci-configuration`. Key version refs:
-- `CI_COMMON_JOB_VERSION` in `scripts/ci-helpers/prepare_data_image_job.yml` - docker-builder/docker-dind tags
+**CI images and templates** come from `hive/common-ci-configuration` (ccc), included at `ref: develop`. Don't pin ccc, its docker-builder/docker-dind tags or CI/test tool versions here; ccc defines them once. Key refs:
+- `COMMON_CI_REF` in `scripts/ci-helpers/prepare_data_image_job.yml` - `develop`, the same ref as the includes
 - `CI_BASE_IMAGE_TAG` in `scripts/ci-helpers/ci_image_tag_vars.yml` - Python/build environment image
+- ruff for `pre_commit_checks` comes from ccc's `python-test-tools` image (`PYTHON_TEST_TOOLS_IMAGE`)
 
 **GitLab CI stages** (`.gitlab-ci.yaml`):
 1. `static_code_analysis` - Code quality checks
@@ -394,7 +399,7 @@ The CI automatically optimizes pipeline execution based on what files changed. T
 |--------------|------------|-----------|-------|
 | `doc/**`, `*.md` only | Skipped | Skipped | Docs-only changes |
 | `tests/python/**`, `tests/integration/**` only | Skipped | Run | Uses cached binaries via `quick_test_setup` |
-| `tests/unit/**` (any) | Run | Run | C++ sources compiled into `chain_test` — treated as source change |
+| `tests/unit/**` (any) | Run | Run | C++ sources compiled into `chain_test` - treated as source change |
 | `libraries/**`, `programs/**` | Run | Run | Source code changes |
 | `scripts/**`, `.gitlab-ci.yaml` | Run | Run | CI/scripts changes |
 
@@ -407,7 +412,7 @@ The CI automatically optimizes pipeline execution based on what files changed. T
 3. `quick_test_setup` fetches cached binaries when `TESTS_ONLY=true`
 4. Test jobs run using the cached binaries
 
-Note: changes under `tests/unit/**` are deliberately classified as source changes because those `.cpp` files are compiled into the `chain_test` binary — skipping the build would run tests against a stale binary.
+Note: changes under `tests/unit/**` are deliberately classified as source changes because those `.cpp` files are compiled into the `chain_test` binary - skipping the build would run tests against a stale binary.
 
 **Override variables:**
 - `FORCE_FULL_PIPELINE=true` - Run all jobs regardless of changes
@@ -423,9 +428,12 @@ Note: changes under `tests/unit/**` are deliberately classified as source change
 
 ## Code Style
 
+**All languages:**
+- Use plain ASCII in comments, string literals and log messages. Avoid typographic characters such as em/en dashes (U+2014, U+2013), arrows (U+2192), curly quotes (U+201C/U+201D, U+2018/U+2019) and ellipsis (U+2026): they often turn into mojibake (garbage like `a-circumflex + euro sign` in place of an em dash) when code is moved between environments. Use `-`, `->`, `"`, `'` and `...` instead.
+
 **C++:**
 - C++17 standard required
-- Follow existing code conventions (see `doc/git-guidelines.md`)
+- Follow existing code conventions
 - Use Boost.Test for unit tests
 - No specific formatter enforced (match existing style)
 
@@ -435,17 +443,17 @@ Note: changes under `tests/unit/**` are deliberately classified as source change
 - Type hints with `mypy` in strict mode
 - All files require: `from __future__ import annotations`
 
-**Before committing Python:**
+**Before committing Python** (ruff is not a hive-local-tools dependency; use the version in ccc's `python-test-tools:develop` image, which CI runs):
 ```bash
 cd tests/python/hive-local-tools
-poetry run ruff format .
+ruff format .
 ```
 
 ## System Requirements
 
 **Runtime (consensus node):**
 - Disk: ~600GB for full block_log
-- Memory: ~12GB for shared_memory.bin (state data)
+- Memory: ~8GB for shared_memory.bin (state data)
 - OS: Ubuntu 24.04 LTS (minimum supported)
 
 **Build:**
@@ -466,17 +474,11 @@ This repo contains several submodules that require coordination:
 | appbase | `libraries/appbase` | appbase |
 | compression_dictionaries | `libraries/chain/compression_dictionaries` | compression_dictionaries |
 
-When updating CI configuration (e.g., ci-base-image version), ensure `scripts/ci-helpers/common_includes.yml` ref matches the required common-ci-configuration commit.
+Every common-ci-configuration include (`scripts/ci-helpers/common_includes.yml`, `scripts/ci-helpers/prepare_data_image_job.yml`) and `COMMON_CI_REF` use `develop`; keep them equal. When ci-base-image moves, keep `CI_BASE_IMAGE_TAG` and `.aidev/project.yaml`'s `environment.base` tag equal.
 
 ### Test-Tools Dependency
 
-When making changes requiring test-tools updates:
-1. Create MR in test-tools repository first
-2. Update hive's test-tools submodule to point to your test-tools MR
-3. Both CIs must pass before merge
-4. Mention test-tools dependency in hive MR description
-
-See CONTRIBUTING.md for details.
+`tests/python/hive-local-tools` (test-tools) is a separate repository. A change that needs a test-tools change cannot be completed here: say what test-tools needs in your result.
 
 ### Block Log Paths
 

@@ -80,6 +80,24 @@ void block_flow_control::on_fork_ignore() const
   was_ignored = true;
 }
 
+void block_flow_control::on_fork_refuse() const
+{
+  was_refused = true;
+  on_fork_ignore();
+}
+
+void block_flow_control::on_fork_producer_refuse() const
+{
+  was_producer_refused = true;
+  on_fork_refuse();
+}
+
+void block_flow_control::on_fork_unchecked() const
+{
+  was_kept_unchecked = true;
+  on_fork_ignore();
+}
+
 void block_flow_control::on_fork_normal() const
 {
   current_phase = phase::FORK_NORMAL;
@@ -110,7 +128,8 @@ void block_flow_control::on_failure( const fc::exception& e ) const
 
 void block_flow_control::on_worker_done( appbase::application& app ) const
 {
-  if( auto_report_type == report_type::NONE )
+  // such blocks may come in any number, so they don't get a line each
+  if( auto_report_type == report_type::NONE || refused() || kept_unchecked() )
     return;
 
   fc::variant_object report = get_report( auto_report_type );

@@ -31,6 +31,10 @@
 #include <hive/chain/hive_fwd.hpp>
 
 #include <hive/chain/database.hpp>
+#include <hive/chain/database_authority_getter.hpp>
+#include <hive/chain/database_exceptions.hpp>
+#include <hive/chain/fork_database.hpp>
+#include <hive/chain/notifications.hpp>
 #include <hive/chain/detail/state/account_object.hpp>
 #include <hive/chain/detail/state/block_summary_object.hpp>
 #include <hive/chain/detail/state/comment_object.hpp>
@@ -72,10 +76,12 @@
 #include <hive/chain/detail/state/withdraw_vesting_route_object_multiindex.hpp>
 
 #include <hive/chain/util/reward.hpp>
+#include <hive/chain/witness_schedule.hpp>
 #include <hive/chain/util/balance.hpp>
 
 #include <hive/chain/util/decoded_types_data_storage.hpp>
 
+#include <hive/protocol/forward_keyauths.hpp>
 #include <hive/protocol/hive_operations.hpp>
 #include <hive/protocol/protocol.hpp>
 #include <hive/protocol/transaction_util.hpp>
@@ -87,11 +93,22 @@
 #include <fc/reflect/typename.hpp>
 #include <fc/static_variant.hpp>
 #include <fc/optional.hpp>
+#include <fc/filesystem.hpp>
+#include <fc/io/json.hpp>
+#include <hive/utilities/signal.hpp>
+#include <hive/utilities/tempdir.hpp>
 #include "../db_fixture/clean_database_fixture.hpp"
 
+#include <boost/scope_exit.hpp>
+#include <boost/signals2/connection.hpp>
+#include <boost/signals2/shared_connection_block.hpp>
+
 #include <algorithm>
+#include <chrono>
+#include <iterator>
 #include <random>
 #include <string>
+#include <thread>
 
 using namespace hive;
 using namespace hive::chain;
@@ -130,6 +147,140 @@ namespace fc
 {
 template<> struct get_typename<__test_for_alignment> { static const char* name() { return "__test_for_alignment"; } };
 }
+
+/* Types used to check serialization descriptors. Namespace `v1` holds the reference version of `record`, the others hold its changed versions. */
+namespace serialization_test
+{
+  template <typename Container>
+  struct holder
+  {
+    Container items;
+    uint64_t count = 0;
+  };
+
+  struct alt_a { uint8_t a = 0; };
+  struct alt_b { uint16_t b = 0; };
+
+  namespace v1
+  {
+    enum kind { first = 0, second = 1 };
+    struct record { uint32_t id = 0; uint64_t amount = 0; kind k = first; fc::static_variant<alt_a, alt_b> payload; };
+  }
+  namespace added
+  {
+    struct record { uint32_t id = 0; uint64_t amount = 0; v1::kind k = v1::first; fc::static_variant<alt_a, alt_b> payload; uint8_t extra = 0; };
+  }
+  namespace removed
+  {
+    struct record { uint32_t id = 0; v1::kind k = v1::first; fc::static_variant<alt_a, alt_b> payload; };
+  }
+  namespace reordered
+  {
+    struct record { uint64_t amount = 0; uint32_t id = 0; v1::kind k = v1::first; fc::static_variant<alt_a, alt_b> payload; };
+  }
+  namespace retyped
+  {
+    struct record { uint32_t id = 0; uint32_t amount = 0; v1::kind k = v1::first; fc::static_variant<alt_a, alt_b> payload; };
+  }
+  namespace renumbered
+  {
+    enum kind { first = 1, second = 0 };
+    struct record { uint32_t id = 0; uint64_t amount = 0; kind k = first; fc::static_variant<alt_a, alt_b> payload; };
+  }
+  namespace variant_reordered
+  {
+    struct record { uint32_t id = 0; uint64_t amount = 0; v1::kind k = v1::first; fc::static_variant<alt_b, alt_a> payload; };
+  }
+
+  /* Models of chainbase::oid differing in the width of the id. */
+  namespace v1
+  {
+    template <typename T> class oid { uint32_t _id = 0; public: uint32_t get_value() const { return _id; } };
+    struct identified { oid<identified> id; };
+  }
+  namespace wide_id
+  {
+    template <typename T> class oid { uint64_t _id = 0; public: uint64_t get_value() const { return _id; } };
+    struct identified { oid<identified> id; };
+  }
+
+  /* Size of a value packed with the given leaf encoding (see canonical_names::leaf_encoding); for strings - of the longest one. */
+  size_t packed_size_of_leaf_encoding(const hive::chain::util::serialized_type_data::entries_vector_t& encoding)
+  {
+    BOOST_REQUIRE( !encoding.empty() );
+    BOOST_REQUIRE_EQUAL( encoding[0].name, "encoding" );
+    const std::string& kind = encoding[0].value;
+
+    if (kind == "bytes" || kind == "string")
+    {
+      BOOST_REQUIRE_EQUAL( encoding.size(), 2u );
+      BOOST_REQUIRE_EQUAL( encoding[1].name, kind == "bytes" ? "size" : "max_length" );
+      const size_t length = std::stoul(encoding[1].value);
+      return kind == "bytes" ? length : fc::raw::pack_size(std::string(length, 'x'));
+    }
+
+    BOOST_REQUIRE_EQUAL( encoding.size(), 1u );
+    static const std::map<std::string, size_t> integer_sizes{
+      {"int8_t", 1}, {"uint8_t", 1}, {"int16_t", 2}, {"uint16_t", 2}, {"int32_t", 4}, {"uint32_t", 4}, {"int64_t", 8}, {"uint64_t", 8}};
+    const auto integer_size = integer_sizes.find(kind);
+    BOOST_REQUIRE_MESSAGE( integer_size != integer_sizes.end(), "Unknown leaf encoding: " << kind );
+    return integer_size->second;
+  }
+
+  template <typename T>
+  void check_leaf_encoding_matches_packed_size(const T& longest_value)
+  {
+    const size_t described_size = packed_size_of_leaf_encoding(hive::chain::util::canonical_names::leaf_encoding<T>::encoding());
+    BOOST_CHECK_MESSAGE( fc::raw::pack_size(longest_value) == described_size,
+      hive::chain::util::canonical_type_name<T>() << " is packed to " << fc::raw::pack_size(longest_value) << " bytes, but its encoding describes " << described_size );
+  }
+
+  /* Serialization descriptors of `record` from namespace `version`, presented as if they described serialization_test::v1::record. */
+  template <typename Record>
+  std::string serialized_data_json_as_v1(const std::string& version)
+  {
+    hive::chain::util::decoded_types_data_storage dtds;
+    dtds.register_new_type<Record>();
+    std::string json = dtds.generate_serialized_types_data_json_string();
+    const std::string from = "serialization_test::" + version + "::";
+    const std::string to = "serialization_test::v1::";
+    for (size_t pos = json.find(from); pos != std::string::npos; pos = json.find(from, pos + to.size()))
+      json.replace(pos, from.size(), to);
+    return json;
+  }
+}
+
+FC_REFLECT_TEMPLATE( (typename Container), serialization_test::holder<Container>, (items)(count) )
+FC_REFLECT( serialization_test::alt_a, (a) )
+FC_REFLECT( serialization_test::alt_b, (b) )
+FC_REFLECT_ENUM( serialization_test::v1::kind, (first)(second) )
+FC_REFLECT( serialization_test::v1::record, (id)(amount)(k)(payload) )
+FC_REFLECT( serialization_test::added::record, (id)(amount)(k)(payload)(extra) )
+FC_REFLECT( serialization_test::removed::record, (id)(k)(payload) )
+FC_REFLECT( serialization_test::reordered::record, (amount)(id)(k)(payload) )
+FC_REFLECT( serialization_test::retyped::record, (id)(amount)(k)(payload) )
+FC_REFLECT_ENUM( serialization_test::renumbered::kind, (first)(second) )
+FC_REFLECT( serialization_test::renumbered::record, (id)(amount)(k)(payload) )
+FC_REFLECT( serialization_test::variant_reordered::record, (id)(amount)(k)(payload) )
+FC_REFLECT( serialization_test::v1::identified, (id) )
+FC_REFLECT( serialization_test::wide_id::identified, (id) )
+
+namespace hive { namespace chain { namespace util {
+  namespace canonical_names
+  {
+    template <typename T>
+    struct leaf_encoding<serialization_test::v1::oid<T>> : object_id_encoding<serialization_test::v1::oid<T>> {};
+    template <typename T>
+    struct leaf_encoding<serialization_test::wide_id::oid<T>> : object_id_encoding<serialization_test::wide_id::oid<T>> {};
+  }
+  namespace decoders { namespace non_reflected_types
+  {
+    template <typename T>
+    struct specific_type_decoder<serialization_test::v1::oid<T>> { void decode(decoded_types_data_storage&) const {} };
+    template <typename T>
+    struct specific_type_decoder<serialization_test::wide_id::oid<T>> { void decode(decoded_types_data_storage&) const {} };
+  } }
+} } }
 
 BOOST_FIXTURE_TEST_SUITE( basic_tests, clean_database_fixture )
 
@@ -735,18 +886,18 @@ BOOST_AUTO_TEST_CASE( chain_object_size )
 
   //top RAM gluttons
   BOOST_CHECK_EQUAL( sizeof( comment_object ), 32u ); //85M+ growing fast
-  BOOST_CHECK_EQUAL( sizeof( comment_index::MULTIINDEX_NODE_TYPE ), 96u );
+  BOOST_CHECK_EQUAL( sizeof( comment_index::MULTIINDEX_NODE_TYPE ), 80u );
 
   //permanent objects (no operation to remove)
   BOOST_CHECK_EQUAL( alignof( account_object ), 16u );
   BOOST_CHECK_EQUAL( sizeof( account_object ), 480u ); //1.3M+
-  BOOST_CHECK_EQUAL( sizeof( account_index::MULTIINDEX_NODE_TYPE ), 672u );
+  BOOST_CHECK_EQUAL( sizeof( account_index::MULTIINDEX_NODE_TYPE ), 688u );
   BOOST_CHECK_EQUAL( sizeof( account_authority_object ), 248u ); //as many as account_object
   BOOST_CHECK_EQUAL( sizeof( account_authority_index::MULTIINDEX_NODE_TYPE ), 312u );
   BOOST_CHECK_EQUAL( sizeof( liquidity_reward_balance_object ), 48u ); //obsolete - only created/modified up to HF12 (683 objects)
   BOOST_CHECK_EQUAL( sizeof( liquidity_reward_balance_index::MULTIINDEX_NODE_TYPE ), 144u );
   BOOST_CHECK_EQUAL( sizeof( witness_object ), 352u ); //small but potentially as many as account_object
-  BOOST_CHECK_EQUAL( sizeof( witness_index::MULTIINDEX_NODE_TYPE ), 544u );
+  BOOST_CHECK_EQUAL( sizeof( witness_index::MULTIINDEX_NODE_TYPE ), 560u );
 
   //lasting objects (operation to create and remove, but with potential to grow)
   BOOST_CHECK_EQUAL( sizeof( vesting_delegation_object ), 24u ); //1M+ (potential of account_object squared !!!)
@@ -774,7 +925,7 @@ BOOST_AUTO_TEST_CASE( chain_object_size )
   BOOST_CHECK_EQUAL( sizeof( comment_cashout_ex_object ), 64u ); //all comments up to HF19, later not used
   BOOST_CHECK_EQUAL( sizeof( comment_cashout_ex_index::MULTIINDEX_NODE_TYPE ), 128u );
   BOOST_CHECK_EQUAL( sizeof( comment_vote_object ), 40u ); //at most <7d> of votes on unpaid comments
-  BOOST_CHECK_EQUAL( sizeof( comment_vote_index::MULTIINDEX_NODE_TYPE ), 136u );
+  BOOST_CHECK_EQUAL( sizeof( comment_vote_index::MULTIINDEX_NODE_TYPE ), 72u );
   BOOST_CHECK_EQUAL( sizeof( convert_request_object ), 24u ); //at most <3.5d> of conversion requests
   BOOST_CHECK_EQUAL( sizeof( convert_request_index::MULTIINDEX_NODE_TYPE ), 120u );
   BOOST_CHECK_EQUAL( sizeof( collateralized_convert_request_object ), 32u ); //at most <3.5d> of conversion requests
@@ -823,8 +974,153 @@ BOOST_AUTO_TEST_CASE( chain_object_size )
   BOOST_CHECK_EQUAL( sizeof( rc_usage_bucket_object ), 48u ); //always HIVE_RC_WINDOW_BUCKET_COUNT objects
   BOOST_CHECK_EQUAL( sizeof( rc_usage_bucket_index::MULTIINDEX_NODE_TYPE ), 112u );
 
-  BOOST_CHECK_EQUAL( sizeof( full_transaction_type ), 464 ); //not a chain object but potentially very numerous
+  BOOST_CHECK_EQUAL( sizeof( full_transaction_type ), 480 ); //not a chain object but potentially very numerous
 
+}
+
+BOOST_AUTO_TEST_CASE( seeded_index_hashers )
+{
+  std::vector< account_name_type > names;
+  std::vector< comment_object::author_and_permlink_hash_type > permlink_keys;
+  for( int i = 0; i < 64; ++i )
+  {
+    names.emplace_back( "name" + std::to_string( i ) );
+    permlink_keys.emplace_back( fc::ripemd160::hash( "permlink" + std::to_string( i ) ) );
+  }
+  const auto hashes_of = []( const auto& hasher, const auto& keys )
+  {
+    std::vector< size_t > hashes;
+    for( const auto& key : keys )
+      hashes.push_back( hasher( key ) );
+    return hashes;
+  };
+
+  // each newly created index default-constructs its hasher, so two of them place the same keys differently
+  const account_name_hash name_hash_a, name_hash_b;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( name_hash_b, names ) );
+  const author_and_permlink_hash_hasher permlink_hash_a, permlink_hash_b;
+  BOOST_CHECK( hashes_of( permlink_hash_a, permlink_keys ) != hashes_of( permlink_hash_b, permlink_keys ) );
+
+  // the hasher is stored by value in its index, and a copy keeps the seed, so placement stays the same for its lifetime
+  const account_name_hash name_hash_copy = name_hash_a;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) == hashes_of( name_hash_copy, names ) );
+  const author_and_permlink_hash_hasher permlink_hash_copy = permlink_hash_a;
+  BOOST_CHECK( hashes_of( permlink_hash_a, permlink_keys ) == hashes_of( permlink_hash_copy, permlink_keys ) );
+
+  // equal keys built separately hash equally
+  BOOST_CHECK_EQUAL( name_hash_a( account_name_type( std::string( "alice" ) ) ), name_hash_a( account_name_type( std::string( "ali" ) + "ce" ) ) );
+  BOOST_CHECK_EQUAL( permlink_hash_a( fc::ripemd160::hash( std::string( "permlink0" ) ) ), hashes_of( permlink_hash_a, permlink_keys ).front() );
+
+  // the hash is not just the leading bytes of the key, which an author can choose by searching permlinks
+  size_t leading_bytes;
+  std::memcpy( &leading_bytes, permlink_keys.front()._hash, sizeof( leading_bytes ) );
+  BOOST_CHECK_NE( permlink_hash_a( permlink_keys.front() ), leading_bytes );
+}
+
+BOOST_AUTO_TEST_CASE( ripemd160_vectors_and_comment_keys )
+{
+  // RIPEMD-160 reference vectors (Dobbertin, Bosselaers, Preneel)
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string() ).str(), "9c1185a5c5e9fc54612808977ee8f548b2258d31" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "abc" ) ).str(), "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc" );
+  BOOST_CHECK_EQUAL( fc::ripemd160::hash( std::string( "message digest" ) ).str(), "5d0689ef49d2fae572b881b123a85ffa21595f36" );
+
+  const account_id_type author_5( oid< account_object >( 5 ) );
+  const account_id_type author_6( oid< account_object >( 6 ) );
+  const account_id_type author_123456( oid< account_object >( 123456 ) );
+  const std::string long_permlink = "re-a-long-permlink-that-crosses-the-sixty-four-byte-block-boundary-20261201t000000z";
+
+  // the key of a comment is ripemd160 of "<permlink>@<author id>"; repeated, alternating and
+  // partially matching keys must all give that value, whatever was computed just before
+  const std::vector< std::tuple< account_id_type, std::string, std::string > > keys = {
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_5, "ipsum", "d781e5f76bae2d6ca8bc10110d6d44c73d63c038" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+    { author_5, "lorem", "a71d652dcb2b4acdd92065690f9c583defd4cd37" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_123456, long_permlink, "beacb09da5eecdae2a264e3ab45e2fc4a8f7f9b4" },
+    { author_6, "lorem", "4ad661d8d129db48be09a48cddf682214832d66c" },
+  };
+  for( const auto& [ author, permlink, expected ] : keys )
+  {
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ).str(), expected );
+    BOOST_CHECK_EQUAL( comment_object::compute_author_and_permlink_hash( author, permlink ),
+      fc::ripemd160::hash( permlink + "@" + std::to_string( author ) ) );
+  }
+}
+
+BOOST_AUTO_TEST_CASE( seeded_process_local_hashers )
+{
+  // per-process containers keyed by user-influenced values: the pending custom op counter (account names)
+  // and the fork database (block ids received from peers)
+  using custom_op_count_hash = decltype( database::_pending_tx_custom_op_count )::hasher;
+  std::vector< account_name_type > names;
+  std::vector< block_id_type > block_ids;
+  for( int i = 0; i < 64; ++i )
+  {
+    names.emplace_back( "name" + std::to_string( i ) );
+    block_ids.emplace_back( fc::ripemd160::hash( "block" + std::to_string( i ) ) );
+  }
+  const auto hashes_of = []( const auto& hasher, const auto& keys )
+  {
+    std::vector< size_t > hashes;
+    for( const auto& key : keys )
+      hashes.push_back( hasher( key ) );
+    return hashes;
+  };
+
+  const custom_op_count_hash name_hash_a, name_hash_b;
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( name_hash_b, names ) );
+  const fork_database::block_id_hash block_hash_a, block_hash_b;
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) != hashes_of( block_hash_b, block_ids ) );
+
+  // the old unseeded hashes were computable from the key alone
+  BOOST_CHECK( hashes_of( name_hash_a, names ) != hashes_of( std::hash< account_name_type >(), names ) );
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) != hashes_of( std::hash< fc::ripemd160 >(), block_ids ) );
+
+  // a copy keeps the seed and equal keys hash equally, so lookups find what was inserted
+  const fork_database::block_id_hash block_hash_copy = block_hash_a;
+  BOOST_CHECK( hashes_of( block_hash_a, block_ids ) == hashes_of( block_hash_copy, block_ids ) );
+  BOOST_CHECK_EQUAL( block_hash_a( fc::ripemd160::hash( std::string( "block0" ) ) ), hashes_of( block_hash_a, block_ids ).front() );
+
+  decltype( database::_pending_tx_custom_op_count ) counter;
+  for( size_t i = 0; i < names.size(); ++i )
+    counter[ names[i] ] = static_cast< uint8_t >( i );
+  BOOST_REQUIRE_EQUAL( counter.size(), names.size() );
+  for( size_t i = 0; i < names.size(); ++i )
+    BOOST_CHECK_EQUAL( size_t( counter.at( account_name_type( "name" + std::to_string( i ) ) ) ), i );
+}
+
+BOOST_AUTO_TEST_CASE( seeded_pending_transaction_index )
+{
+  // ids sharing their first 8 bytes, which is all std::hash< fc::ripemd160 > looks at
+  const uint32_t count = 100000;
+  using pending_tx_index = decltype( database::_pending_tx_index );
+  pending_tx_index index;
+  for( uint32_t n = 0; n < count; ++n )
+  {
+    transaction_id_type id;
+    id._hash[ 0 ] = 0x12345678;
+    id._hash[ 1 ] = 0x9abcdef0;
+    id._hash[ 2 ] = n;
+    id._hash[ 3 ] = ~n;
+    id._hash[ 4 ] = n * 2654435761u;
+    BOOST_REQUIRE( index.insert( id ).second );
+  }
+  BOOST_REQUIRE_EQUAL( index.size(), count );
+  size_t fullest = 0;
+  for( size_t bucket = 0; bucket < index.bucket_count(); ++bucket )
+    fullest = std::max( fullest, index.bucket_size( bucket ) );
+  // a random hash puts about ten in the fullest bucket, the leading bytes all of them in one
+  BOOST_CHECK_LE( fullest, 64u );
+
+  // each set draws its own seed; a copy keeps it, so lookups find what was inserted
+  const pending_tx_index::hasher hash_a, hash_b;
+  const pending_tx_index::hasher hash_copy = hash_a;
+  const transaction_id_type id = fc::ripemd160::hash( std::string( "transaction" ) );
+  BOOST_CHECK_NE( hash_a( id ), hash_b( id ) );
+  BOOST_CHECK_EQUAL( hash_a( id ), hash_copy( id ) );
+  BOOST_CHECK( index.find( *index.begin() ) != index.end() );
 }
 
 BOOST_AUTO_TEST_CASE( fc_static_variant_alignment )
@@ -1049,6 +1345,12 @@ BOOST_AUTO_TEST_CASE( decoding_types_mechanism_test )
       BOOST_CHECK_EQUAL(enum_values_for_type[i].first, specific_enum_values_pattern[i].first);
       BOOST_CHECK_EQUAL(enum_values_for_type[i].second, specific_enum_values_pattern[i].second);
     }
+
+    const hive::chain::util::serialized_type_data& serialized_enum_data = dtds.get_serialized_type_data<hive::chain::witness_object::witness_schedule_type>();
+    BOOST_CHECK_EQUAL( serialized_enum_data.name, "hive::chain::witness_object::witness_schedule_type" );
+    BOOST_CHECK_EQUAL( serialized_enum_data.kind, "enum" );
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_enum_entries_pattern{{"elected", "0"}, {"timeshare", "1"}, {"miner", "2"}, {"none", "3"}};
+    BOOST_CHECK( serialized_enum_data.entries == serialized_enum_entries_pattern );
   }
 
   /*
@@ -1072,6 +1374,14 @@ BOOST_AUTO_TEST_CASE( decoding_types_mechanism_test )
     BOOST_CHECK_EQUAL( decoded_boost_type.name, "boost::container::flat_map<int, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::less<int>, void>");
     BOOST_CHECK( !decoded_boost_type.members );
     BOOST_CHECK( !decoded_boost_type.enum_values );
+
+    /* Serialization of a container is described by its kind and element types only - without comparator and allocator. */
+    const hive::chain::util::serialized_type_data& serialized_boost_type = dtds.get_serialized_type_data<boost::container::flat_map<int, std::string>>();
+    BOOST_CHECK_EQUAL( serialized_boost_type.name, "boost::container::flat_map<int32_t, std::basic_string<char>>" );
+    BOOST_CHECK_EQUAL( serialized_boost_type.kind, "container" );
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_boost_entries_pattern{
+      {"container", "boost::container::flat_map"}, {"key", "int32_t"}, {"mapped", "std::basic_string<char>"}};
+    BOOST_CHECK( serialized_boost_type.entries == serialized_boost_entries_pattern );
   }
 
   /*
@@ -1111,6 +1421,22 @@ BOOST_AUTO_TEST_CASE( decoding_types_mechanism_test )
 
     const hive::chain::util::decoded_type_data& decoded_index_data = dtds.get_decoded_type_data<hive::chain::decline_voting_rights_request_index>();
     BOOST_CHECK( !decoded_index_data.reflected );
+
+    const hive::chain::util::serialized_type_data& serialized_type_data = dtds.get_serialized_type_data<hive::chain::decline_voting_rights_request_object>();
+    BOOST_CHECK_EQUAL( serialized_type_data.kind, "struct" );
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_members_pattern{
+      {"id", "chainbase::oid<hive::chain::decline_voting_rights_request_object>"},
+      {"account", "hive::protocol::fixed_string<16>"},
+      {"effective_date", "fc::time_point_sec"}};
+    BOOST_CHECK( serialized_type_data.entries == serialized_members_pattern );
+
+    /* Index specification and allocator of the index are not part of its serialization. */
+    const hive::chain::util::serialized_type_data& serialized_index_data = dtds.get_serialized_type_data<hive::chain::decline_voting_rights_request_index>();
+    BOOST_CHECK_EQUAL( serialized_index_data.name, "boost::multi_index::multi_index_container<hive::chain::decline_voting_rights_request_object>" );
+    BOOST_CHECK_EQUAL( serialized_index_data.kind, "container" );
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_index_pattern{
+      {"container", "boost::multi_index::multi_index_container"}, {"element", "hive::chain::decline_voting_rights_request_object"}};
+    BOOST_CHECK( serialized_index_data.entries == serialized_index_pattern );
 
     const hive::chain::util::decoded_type_data& decoded_type_data_tps = dtds.get_decoded_type_data<fc::time_point_sec>();
     BOOST_CHECK( !decoded_type_data_tps.reflected );
@@ -1165,6 +1491,9 @@ BOOST_AUTO_TEST_CASE( decoding_types_mechanism_test )
     const hive::chain::util::decoded_type_data& decoded_fc_array = dtds.get_decoded_type_data<fc::array<char,33>>();
     BOOST_CHECK( !decoded_fc_array.reflected );
 
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_public_key_pattern{{"key_data", "fc::array<char, 33>"}};
+    BOOST_CHECK( dtds.get_serialized_type_data<hive::protocol::public_key_type>().entries == serialized_public_key_pattern );
+
     const hive::chain::util::decoded_type_data& decoded_account_object = dtds.get_decoded_type_data<hive::chain::account_object>();
     BOOST_CHECK( decoded_account_object.reflected );
     BOOST_CHECK( !decoded_account_object.enum_values );
@@ -1180,6 +1509,15 @@ BOOST_AUTO_TEST_CASE( decoding_types_mechanism_test )
   BOOST_CHECK_EQUAL( dtds.get_decoded_types_data_map().size(), 33 );
   BOOST_CHECK_NO_THROW((dtds.register_new_type<fc::static_variant<fc::erpair<fc::sha256, long>, fc::erpair<double, long double>, fc::erpair<float, long>>>()));
   BOOST_CHECK_EQUAL( dtds.get_decoded_types_data_map().size(), 38 );
+  {
+    /* Alternatives of a static_variant in order; `long` and floating point types are named by their width. */
+    const hive::chain::util::serialized_type_data& serialized_variant = dtds.get_serialized_type_data<fc::static_variant<fc::erpair<fc::sha256, long>, fc::erpair<double, long double>, fc::erpair<float, long>>>();
+    BOOST_CHECK_EQUAL( serialized_variant.name, "fc::static_variant<fc::erpair<fc::sha256, int64_t>, fc::erpair<float64_t, float128_t>, fc::erpair<float32_t, int64_t>>" );
+    BOOST_CHECK_EQUAL( serialized_variant.kind, "static_variant" );
+    const hive::chain::util::serialized_type_data::entries_vector_t serialized_variant_pattern{
+      {"0", "fc::erpair<fc::sha256, int64_t>"}, {"1", "fc::erpair<float64_t, float128_t>"}, {"2", "fc::erpair<float32_t, int64_t>"}};
+    BOOST_CHECK( serialized_variant.entries == serialized_variant_pattern );
+  }
   BOOST_CHECK_NO_THROW(dtds.register_new_type<fc::sha256>());
   BOOST_CHECK_EQUAL( dtds.get_decoded_types_data_map().size(), 38 );
   {
@@ -1452,6 +1790,225 @@ BOOST_AUTO_TEST_CASE( decoded_type_data_json_operations )
     BOOST_CHECK_THROW(dtds.check_if_decoded_types_data_json_matches_with_current_decoded_data("asdf"), fc::parse_error_exception);
     BOOST_CHECK_THROW(dtds.check_if_decoded_types_data_json_matches_with_current_decoded_data(""), fc::invalid_arg_exception);
   }
+  {
+    // 8. Serialization descriptors json - reflected types and leaf types are described, by canonical names and without layout.
+    const std::string current_serialized_types_data_in_json = dtds.generate_serialized_types_data_json_string();
+    const std::string json_pattern = "["
+      "{\"name\":\"chainbase::oid<hive::chain::decline_voting_rights_request_object>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+      "{\"name\":\"fc::time_point_sec\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+      "{\"name\":\"hive::chain::decline_voting_rights_request_object\",\"kind\":\"struct\",\"entries\":["
+        "{\"name\":\"id\",\"value\":\"chainbase::oid<hive::chain::decline_voting_rights_request_object>\"},"
+        "{\"name\":\"account\",\"value\":\"hive::protocol::fixed_string<16>\"},"
+        "{\"name\":\"effective_date\",\"value\":\"fc::time_point_sec\"}]},"
+      "{\"name\":\"hive::chain::witness_object::witness_schedule_type\",\"kind\":\"enum\",\"entries\":["
+        "{\"name\":\"elected\",\"value\":\"0\"},{\"name\":\"timeshare\",\"value\":\"1\"},{\"name\":\"miner\",\"value\":\"2\"},{\"name\":\"none\",\"value\":\"3\"}]},"
+      "{\"name\":\"hive::protocol::fixed_string<16>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"string\"},{\"name\":\"max_length\",\"value\":\"16\"}]}"
+      "]";
+
+    BOOST_CHECK_EQUAL(current_serialized_types_data_in_json, json_pattern);
+    const auto response = dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(current_serialized_types_data_in_json);
+    BOOST_CHECK(response.first == hive::chain::util::state_definitions_verification_result::state_definitions_matches);
+    BOOST_CHECK(response.second.empty());
+  }
+  {
+    // 9. Serialization descriptors json with a retyped member and an extra type - error names the type and its first differing member.
+    const std::string wrong_json_pattern = "["
+      "{\"name\":\"chainbase::oid<hive::chain::decline_voting_rights_request_object>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+      "{\"name\":\"fc::time_point_sec\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+      "{\"name\":\"hive::chain::decline_voting_rights_request_object\",\"kind\":\"struct\",\"entries\":["
+        "{\"name\":\"id\",\"value\":\"chainbase::oid<hive::chain::decline_voting_rights_request_object>\"},"
+        "{\"name\":\"account\",\"value\":\"hive::protocol::fixed_string<16>\"},"
+        "{\"name\":\"effective_date\",\"value\":\"uint32_t\"}]},"
+      "{\"name\":\"hive::chain::witness_object::witness_schedule_type\",\"kind\":\"enum\",\"entries\":["
+        "{\"name\":\"elected\",\"value\":\"0\"},{\"name\":\"timeshare\",\"value\":\"1\"},{\"name\":\"miner\",\"value\":\"2\"},{\"name\":\"none\",\"value\":\"3\"}]},"
+      "{\"name\":\"hive::protocol::fixed_string<16>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"string\"},{\"name\":\"max_length\",\"value\":\"16\"}]},"
+      "{\"name\":\"hive::protocol::votable_asset_info_v1\",\"kind\":\"struct\",\"entries\":[]}"
+      "]";
+    const auto response = dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(wrong_json_pattern);
+    BOOST_CHECK(response.first == hive::chain::util::state_definitions_verification_result::mismatch_throw_error);
+
+    const std::string response_pattern =
+    "Type: hive::chain::decline_voting_rights_request_object is serialized differently - struct entry #2 is `effective_date: fc::time_point_sec' in current version, but `effective_date: uint32_t' in loaded data.\n"
+    "Type is in loaded serialized types map but not in current serialized types map: hive::protocol::votable_asset_info_v1\n";
+    BOOST_CHECK_EQUAL(response.second, response_pattern);
+  }
+  {
+    // 10. Wrong serialization descriptors json.
+    BOOST_CHECK_THROW(dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data("asdf"), fc::parse_error_exception);
+    BOOST_CHECK_THROW(dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(""), fc::invalid_arg_exception);
+    BOOST_CHECK_THROW(dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data("[{\"name\":\"zxcv\",\"entries\":[]}]"), fc::invalid_arg_exception);
+  }
+}
+
+BOOST_AUTO_TEST_CASE( canonical_type_names )
+{
+  using hive::chain::util::canonical_type_name;
+  using shm_allocator = boost::interprocess::allocator<uint32_t, boost::interprocess::managed_mapped_file::segment_manager>;
+
+  BOOST_CHECK_EQUAL( canonical_type_name<long>(), canonical_type_name<long long>() );
+  BOOST_CHECK_EQUAL( canonical_type_name<int64_t>(), "int64_t" );
+  BOOST_CHECK_EQUAL( canonical_type_name<unsigned char>(), "uint8_t" );
+  BOOST_CHECK_EQUAL( canonical_type_name<fc::uint128_t>(), "uint128_t" );
+  BOOST_CHECK_EQUAL( canonical_type_name<hive::protocol::share_type>(), "fc::safe<int64_t>" );
+  BOOST_CHECK_EQUAL( canonical_type_name<std::string>(), "std::basic_string<char>" );
+  BOOST_CHECK_EQUAL( canonical_type_name<boost::container::deque<uint32_t>>(), "boost::container::deque<uint32_t>" );
+  BOOST_CHECK_EQUAL( (canonical_type_name<boost::container::deque<uint32_t, shm_allocator>>()), "boost::container::deque<uint32_t>" );
+  BOOST_CHECK_EQUAL( canonical_type_name<chainbase::t_deque<uint32_t>>(), "boost::container::deque<uint32_t>" );
+  BOOST_CHECK_EQUAL( (canonical_type_name<std::pair<long, chainbase::t_vector<uint32_t>>>()), "std::pair<int64_t, boost::container::vector<uint32_t>>" );
+  /* Allocator argument of other templates is skipped too. */
+  BOOST_CHECK_EQUAL( canonical_type_name<serialization_test::holder<shm_allocator>>(), "serialization_test::holder<>" );
+  /* Value template arguments in decimal, without literal suffixes. */
+  BOOST_CHECK_EQUAL( canonical_type_name<hive::chain::HBD_balance>(), "hive::chain::tiny_balance<" + std::to_string( HIVE_ASSET_NUM_HBD ) + ">" );
+  BOOST_CHECK_EQUAL( (canonical_type_name<fc::array<char, 33>>()), "fc::array<char, 33>" );
+}
+
+BOOST_AUTO_TEST_CASE( serialization_descriptor_ignores_memory_layout )
+{
+  /* The same type in two builds whose container differs only in allocator (and so in sizeof) - like boost::container::deque in different Boost versions. */
+  using shm_allocator = boost::interprocess::allocator<uint32_t, boost::interprocess::managed_mapped_file::segment_manager>;
+  using heap_holder = serialization_test::holder<boost::container::deque<uint32_t>>;
+  using shm_holder = serialization_test::holder<boost::container::deque<uint32_t, shm_allocator>>;
+
+  hive::chain::util::decoded_types_data_storage heap_dtds;
+  heap_dtds.register_new_type<heap_holder>();
+  hive::chain::util::decoded_types_data_storage shm_dtds;
+  shm_dtds.register_new_type<shm_holder>();
+
+  /* Memory layout differs ... */
+  const auto layout_response = heap_dtds.check_if_decoded_types_data_json_matches_with_current_decoded_data(shm_dtds.generate_decoded_types_data_json_string());
+  BOOST_CHECK(layout_response.first == hive::chain::util::state_definitions_verification_result::mismatch_throw_error);
+
+  /* ... but serialization is the same. */
+  BOOST_CHECK_EQUAL( heap_dtds.generate_serialized_types_data_json_string(), shm_dtds.generate_serialized_types_data_json_string() );
+  const auto serialization_response = heap_dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(shm_dtds.generate_serialized_types_data_json_string());
+  BOOST_CHECK(serialization_response.first == hive::chain::util::state_definitions_verification_result::state_definitions_matches);
+  BOOST_CHECK(serialization_response.second.empty());
+
+  const hive::chain::util::serialized_type_data& serialized_holder = shm_dtds.get_serialized_type_data<shm_holder>();
+  BOOST_CHECK_EQUAL( serialized_holder.name, "serialization_test::holder<boost::container::deque<uint32_t>>" );
+  const hive::chain::util::serialized_type_data::entries_vector_t serialized_holder_pattern{{"items", "boost::container::deque<uint32_t>"}, {"count", "uint64_t"}};
+  BOOST_CHECK( serialized_holder.entries == serialized_holder_pattern );
+}
+
+BOOST_AUTO_TEST_CASE( serialization_descriptor_detects_format_changes )
+{
+  using namespace serialization_test;
+  using hive::chain::util::state_definitions_verification_result;
+
+  hive::chain::util::decoded_types_data_storage dtds;
+  dtds.register_new_type<v1::record>();
+
+  {
+    const auto response = dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(serialized_data_json_as_v1<v1::record>("v1"));
+    BOOST_CHECK(response.first == state_definitions_verification_result::state_definitions_matches);
+  }
+
+  const auto check_refused = [&dtds](const std::string& loaded_json, const std::string& expected_detail)
+  {
+    const auto response = dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(loaded_json);
+    BOOST_CHECK(response.first == state_definitions_verification_result::mismatch_throw_error);
+    BOOST_CHECK_MESSAGE(response.second.find(expected_detail) != std::string::npos, "Details: " << response.second << " do not contain: " << expected_detail);
+  };
+
+  check_refused(serialized_data_json_as_v1<added::record>("added"),
+    "Type: serialization_test::v1::record is serialized differently - struct entry #4 is nothing in current version, but `extra: uint8_t' in loaded data.");
+  check_refused(serialized_data_json_as_v1<removed::record>("removed"),
+    "Type: serialization_test::v1::record is serialized differently - struct entry #1 is `amount: uint64_t' in current version, but `k: serialization_test::v1::kind' in loaded data.");
+  check_refused(serialized_data_json_as_v1<reordered::record>("reordered"),
+    "Type: serialization_test::v1::record is serialized differently - struct entry #0 is `id: uint32_t' in current version, but `amount: uint64_t' in loaded data.");
+  check_refused(serialized_data_json_as_v1<retyped::record>("retyped"),
+    "Type: serialization_test::v1::record is serialized differently - struct entry #1 is `amount: uint64_t' in current version, but `amount: uint32_t' in loaded data.");
+  check_refused(serialized_data_json_as_v1<renumbered::record>("renumbered"),
+    "Type: serialization_test::v1::kind is serialized differently - enum entry #0 is `first: 0' in current version, but `first: 1' in loaded data.");
+  check_refused(serialized_data_json_as_v1<variant_reordered::record>("variant_reordered"),
+    "Type: serialization_test::v1::record is serialized differently - struct entry #3 is `payload: fc::static_variant<serialization_test::alt_a, serialization_test::alt_b>' in current version, "
+    "but `payload: fc::static_variant<serialization_test::alt_b, serialization_test::alt_a>' in loaded data.");
+}
+
+BOOST_AUTO_TEST_CASE( serialization_descriptor_detects_id_width_change )
+{
+  using namespace serialization_test;
+  using namespace hive::chain::util;
+
+  /* chainbase::oid is described like its models below. */
+  static_assert( std::is_base_of_v<canonical_names::object_id_encoding<chainbase::oid<hive::chain::account_object>>,
+                                   canonical_names::leaf_encoding<chainbase::oid<hive::chain::account_object>>> );
+  const serialized_type_data::entries_vector_t oid_encoding{{"encoding", "uint32_t"}};
+  BOOST_CHECK( canonical_names::leaf_encoding<chainbase::oid<hive::chain::account_object>>::encoding() == oid_encoding );
+
+  decoded_types_data_storage dtds;
+  dtds.register_new_type<v1::identified>();
+  BOOST_CHECK( dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(serialized_data_json_as_v1<v1::identified>("v1")).first ==
+               state_definitions_verification_result::state_definitions_matches );
+
+  const auto response = dtds.check_if_serialized_types_data_json_matches_with_current_serialized_data(serialized_data_json_as_v1<wide_id::identified>("wide_id"));
+  BOOST_CHECK( response.first == state_definitions_verification_result::mismatch_throw_error );
+  BOOST_CHECK_EQUAL( response.second,
+    "Type: serialization_test::v1::oid<serialization_test::v1::identified> is serialized differently - leaf entry #0 is `encoding: uint32_t' in current version, "
+    "but `encoding: uint64_t' in loaded data.\n" );
+}
+
+BOOST_AUTO_TEST_CASE( leaf_encodings_match_packed_size )
+{
+  using namespace serialization_test;
+
+  check_leaf_encoding_matches_packed_size( chainbase::oid<hive::chain::account_object>( 0 ) );
+  check_leaf_encoding_matches_packed_size( chainbase::oid_ref<hive::chain::account_object>() );
+  check_leaf_encoding_matches_packed_size( fc::time_point_sec() );
+  check_leaf_encoding_matches_packed_size( fc::sha256() );
+  check_leaf_encoding_matches_packed_size( fc::ripemd160() );
+  check_leaf_encoding_matches_packed_size( hive::protocol::fixed_string<16>( std::string( 16, 'x' ) ) );
+  check_leaf_encoding_matches_packed_size( hive::protocol::fixed_string<24>( std::string( 24, 'x' ) ) );
+  check_leaf_encoding_matches_packed_size( hive::protocol::fixed_string<32>( std::string( 32, 'x' ) ) );
+}
+
+BOOST_AUTO_TEST_CASE( serialization_descriptor_golden )
+{
+  using namespace hive::chain;
+
+  util::decoded_types_data_storage dtds;
+  dtds.register_new_type<feed_history_object>();
+  dtds.register_new_type<witness_object>();
+  dtds.register_new_type<fc::sha256>();
+  dtds.register_new_type<hive::protocol::future_extensions>();
+
+  const std::vector<util::serialized_type_data> descriptors{
+    dtds.get_serialized_type_data<feed_history_object>(),
+    dtds.get_serialized_type_data<chainbase::oid<feed_history_object>>(),
+    dtds.get_serialized_type_data<hive::protocol::HBD_price>(),
+    dtds.get_serialized_type_data<hive::protocol::HBD_asset>(),
+    dtds.get_serialized_type_data<hive::protocol::share_type>(),
+    dtds.get_serialized_type_data<feed_history_object::t_price_history>(),
+    dtds.get_serialized_type_data<witness_object::witness_schedule_type>(),
+    dtds.get_serialized_type_data<fc::sha256>(),
+    dtds.get_serialized_type_data<hive::protocol::fixed_string<16>>(),
+    dtds.get_serialized_type_data<fc::time_point_sec>(),
+    dtds.get_serialized_type_data<hive::protocol::future_extensions>() };
+
+  const std::string golden =
+    "["
+    "{\"name\":\"hive::chain::feed_history_object\",\"kind\":\"struct\",\"entries\":[{\"name\":\"id\",\"value\":\"chainbase::oid<hive::chain::feed_history_object>\"},{\"name\":\"current_median_history\",\"value\":\"hive::protocol::tiny_price<3200000003, 3200000035>\"},{\"name\":\"market_median_history\",\"value\":\"hive::protocol::tiny_price<3200000003, 3200000035>\"},{\"name\":\"current_min_history\",\"value\":\"hive::protocol::tiny_price<3200000003, 3200000035>\"},{\"name\":\"current_max_history\",\"value\":\"hive::protocol::tiny_price<3200000003, 3200000035>\"},{\"name\":\"price_history\",\"value\":\"boost::container::deque<hive::protocol::tiny_price<3200000003, 3200000035>>\"}]},"
+    "{\"name\":\"chainbase::oid<hive::chain::feed_history_object>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+    "{\"name\":\"hive::protocol::tiny_price<3200000003, 3200000035>\",\"kind\":\"struct\",\"entries\":[{\"name\":\"base\",\"value\":\"hive::protocol::tiny_asset<3200000003>\"},{\"name\":\"quote\",\"value\":\"hive::protocol::tiny_asset<3200000035>\"}]},"
+    "{\"name\":\"hive::protocol::tiny_asset<3200000003>\",\"kind\":\"struct\",\"entries\":[{\"name\":\"amount\",\"value\":\"fc::safe<int64_t>\"}]},"
+    "{\"name\":\"fc::safe<int64_t>\",\"kind\":\"struct\",\"entries\":[{\"name\":\"value\",\"value\":\"int64_t\"}]},"
+    "{\"name\":\"boost::container::deque<hive::protocol::tiny_price<3200000003, 3200000035>>\",\"kind\":\"container\",\"entries\":[{\"name\":\"container\",\"value\":\"boost::container::deque\"},{\"name\":\"element\",\"value\":\"hive::protocol::tiny_price<3200000003, 3200000035>\"}]},"
+    "{\"name\":\"hive::chain::witness_object::witness_schedule_type\",\"kind\":\"enum\",\"entries\":[{\"name\":\"elected\",\"value\":\"0\"},{\"name\":\"timeshare\",\"value\":\"1\"},{\"name\":\"miner\",\"value\":\"2\"},{\"name\":\"none\",\"value\":\"3\"}]},"
+    "{\"name\":\"fc::sha256\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"bytes\"},{\"name\":\"size\",\"value\":\"32\"}]},"
+    "{\"name\":\"hive::protocol::fixed_string<16>\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"string\"},{\"name\":\"max_length\",\"value\":\"16\"}]},"
+    "{\"name\":\"fc::time_point_sec\",\"kind\":\"leaf\",\"entries\":[{\"name\":\"encoding\",\"value\":\"uint32_t\"}]},"
+    "{\"name\":\"fc::static_variant<hive::void_t>\",\"kind\":\"static_variant\",\"entries\":[{\"name\":\"0\",\"value\":\"hive::void_t\"}]}"
+    "]";
+  BOOST_CHECK_EQUAL( fc::json::to_string( descriptors ), golden );
+
+  /*
+    Changed descriptor generation needs a new golden value and, with it, a new entry here, whose version STATE_SERIALIZATION_DESCRIPTOR_VERSION is set to.
+    Existing entries are never changed.
+  */
+  const std::vector<std::pair<uint32_t, std::string>> descriptor_versions{
+    { 1, "5e5712f82636d7fd91b4d7c11459945f5e27d52b" } };
+  BOOST_CHECK_EQUAL( util::STATE_SERIALIZATION_DESCRIPTOR_VERSION, descriptor_versions.back().first );
+  BOOST_CHECK_EQUAL( util::calculate_checksum_from_string( golden ), descriptor_versions.back().second );
 }
 
 BOOST_AUTO_TEST_CASE( additional_allocations )
@@ -1598,10 +2155,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   {
     try
     {
-      auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-      auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-      auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-      auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+      database_authority_getter authority_getters( *db );
 
       required_authorities_type required_authorities;
       required_authorities.required_active.insert( "initminer" );
@@ -1609,7 +2163,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
       hive::protocol::verify_authority(
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-        required_authorities, valid_key, get_active, get_owner, get_posting, get_witness_key );
+        required_authorities, valid_key, authority_getters );
       ++counter;
     }
     catch( ... )
@@ -1627,10 +2181,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   {
     try
     {
-      auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-      auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-      auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-      auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+      database_authority_getter authority_getters( *db );
 
       required_authorities_type required_authorities;
       required_authorities.required_active.insert( "initminer" );
@@ -1638,7 +2189,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
       hive::protocol::verify_authority(
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-        required_authorities, invalid_key, get_active, get_owner, get_posting, get_witness_key );
+        required_authorities, invalid_key, authority_getters );
       counter = 0;
     }
     catch( ... )
@@ -1656,10 +2207,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   {
     try
     {
-      auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-      auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-      auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-      auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+      database_authority_getter authority_getters( *db );
 
       required_authorities_type required_authorities;
       required_authorities.required_active.insert( "initminer" );
@@ -1667,7 +2215,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
       hive::protocol::verify_authority(
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
         db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-        required_authorities, no_key, get_active, get_owner, get_posting, get_witness_key );
+        required_authorities, no_key, authority_getters );
       counter = 0;
     }
     catch( ... )
@@ -1683,10 +2231,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   counter = 0;
   for( int i = 0; i < ITERATIONS; ++i )
   {
-    auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-    auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-    auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-    auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+    database_authority_getter authority_getters( *db );
 
     required_authorities_type required_authorities;
     required_authorities.required_active.insert( "initminer" );
@@ -1694,7 +2239,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
     bool ok = hive::protocol::has_authorization(
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-      required_authorities, valid_key, get_active, get_owner, get_posting, get_witness_key );
+      required_authorities, valid_key, authority_getters );
     if( ok )
       ++counter;
     else
@@ -1708,10 +2253,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   counter = 0;
   for( int i = 0; i < ITERATIONS; ++i )
   {
-    auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-    auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-    auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-    auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+    database_authority_getter authority_getters( *db );
 
     required_authorities_type required_authorities;
     required_authorities.required_active.insert( "initminer" );
@@ -1719,7 +2261,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
     bool ok = hive::protocol::has_authorization(
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-      required_authorities, invalid_key, get_active, get_owner, get_posting, get_witness_key );
+      required_authorities, invalid_key, authority_getters );
     if( ok )
       counter = 0;
     else
@@ -1733,10 +2275,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
   counter = 0;
   for( int i = 0; i < ITERATIONS; ++i )
   {
-    auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-    auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-    auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-    auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+    database_authority_getter authority_getters( *db );
 
     required_authorities_type required_authorities;
     required_authorities.required_active.insert( "initminer" );
@@ -1744,7 +2283,7 @@ BOOST_AUTO_TEST_CASE( authorization_speed )
     bool ok = hive::protocol::has_authorization(
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
       db->has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
-    required_authorities, no_key, get_active, get_owner, get_posting, get_witness_key );
+    required_authorities, no_key, authority_getters );
     if( ok )
       counter = 0;
     else
@@ -1836,17 +2375,14 @@ BOOST_AUTO_TEST_CASE( authorization_redirections )
   // alice has her own keys for each role, but she also redirects to bob for posting,
   // carol for active and dan for owner
 
-  auto get_active = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_active().to_authority(); };
-  auto get_owner = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_owner().to_authority(); };
-  auto get_posting = [&]( const std::string& name ) { return db->get< account_authority_object, by_account >( name ).get_posting().to_authority(); };
-  auto get_witness_key = [&]( const std::string& name ) { try { return db->get_witness( name ).signing_key; } FC_CAPTURE_AND_RETHROW( ( name ) ) };
+  database_authority_getter authority_getters( *db );
 
   required_authorities_type required_authorities;
 
   auto has_authorization = [&]( const fc::flat_set< public_key_type >& keys, bool expected )
   {
     bool result = hive::protocol::has_authorization( true, false, // enforce no redundancy, since test should have none
-      required_authorities, keys, get_active, get_owner, get_posting, get_witness_key );
+      required_authorities, keys, authority_getters );
     BOOST_CHECK_EQUAL( result, expected );
     return result ? "true" : "false";
   };
@@ -1929,12 +2465,26 @@ BOOST_AUTO_TEST_CASE( authorization_redirections )
     auto signature_set = tx.get_required_signatures( true, false, HIVE_CHAIN_ID,
       { bob_auth.get_posting().key_auths.begin()->first, carol_auth.get_active().key_auths.begin()->first,
       dan_auth.get_active().key_auths.begin()->first },
-      get_active, get_owner, get_posting, get_witness_key,
+      authority_getters,
       HIVE_MAX_SIG_CHECK_DEPTH, HIVE_MAX_AUTHORITY_MEMBERSHIP, HIVE_MAX_SIG_CHECK_ACCOUNTS );
     BOOST_REQUIRE_EQUAL( signature_set.size(), 2 );
     BOOST_REQUIRE( signature_set.find( bob_auth.get_posting().key_auths.begin()->first ) != signature_set.end() );
     BOOST_REQUIRE( signature_set.find( carol_auth.get_active().key_auths.begin()->first ) != signature_set.end() );
   }
+
+  ilog( "" );
+  ilog( "check authorization when unknown account is required" );
+  // account that is not known to authority getters is an error, not just missing authorization
+  required_authorities.required_active.insert( "nobody" );
+  HIVE_REQUIRE_THROW( hive::protocol::has_authorization( true, false, required_authorities,
+    { alice_auth.get_active().key_auths.begin()->first }, authority_getters ), fc::assert_exception );
+  required_authorities.required_active.clear();
+  ilog( "check authorization when unknown witness is required" );
+  // unknown witness means witness authorization is missing
+  required_authorities.required_witness.insert( "alice" );
+  BOOST_REQUIRE( not hive::protocol::has_authorization( true, false, required_authorities,
+    { alice_auth.get_active().key_auths.begin()->first }, authority_getters ) );
+  required_authorities.required_witness.clear();
 
 #undef CREATE_ACCOUNT
 }
@@ -3245,6 +3795,615 @@ BOOST_AUTO_TEST_CASE( asset_conversion_test )
   test_convert( true );
   test_convert( false );
 
+}
+
+BOOST_AUTO_TEST_CASE( genesis_keyauths )
+{
+  try
+  {
+    using hive::app::key_t;
+    using hive::app::collected_keyauth_t;
+
+    const auto rows = hive::app::operation_get_genesis_keyauths();
+    auto rows_of = [&]( const std::string& account_name )
+    {
+      std::vector< collected_keyauth_t > result;
+      std::copy_if( rows.begin(), rows.end(), std::back_inserter( result ),
+        [&]( const collected_keyauth_t& row ) { return row.account_name == account_name; } );
+      return result;
+    };
+    const std::vector< key_t > all_roles = { key_t::OWNER, key_t::ACTIVE, key_t::POSTING, key_t::MEMO };
+    const fc::ecc::public_key_data no_key = public_key_type();
+
+    for( const std::string account_name : { HIVE_MINER_ACCOUNT, HIVE_NULL_ACCOUNT } )
+    {
+      BOOST_TEST_MESSAGE( "checking " << account_name );
+      const auto& genesis_auth = db->get< account_authority_object, by_account >( account_name );
+      const auto account_rows = rows_of( account_name );
+      BOOST_REQUIRE_EQUAL( account_rows.size(), all_roles.size() );
+      for( size_t i = 0; i < 3; ++i )
+      {
+        const auto& row = account_rows[i];
+        const shared_authority& auth = ( i == 0 ) ? genesis_auth.get_owner() : ( i == 1 ) ? genesis_auth.get_active() : genesis_auth.get_posting();
+        BOOST_REQUIRE( row.key_kind == all_roles[i] );
+        BOOST_REQUIRE_EQUAL( row.weight_threshold, auth.weight_threshold );
+        BOOST_REQUIRE_EQUAL( row.weight_threshold, 1u );
+        BOOST_REQUIRE( auth.key_auths.empty() && auth.account_auths.empty() );
+        BOOST_REQUIRE( row.keyauth_variant );
+        BOOST_REQUIRE( row.key_auth == no_key );
+        BOOST_REQUIRE( row.account_auth.empty() );
+        BOOST_REQUIRE_EQUAL( row.w, 0 );
+        BOOST_REQUIRE( !row.key_exists );
+      }
+      const auto& memo = account_rows[3];
+      BOOST_REQUIRE( memo.key_kind == key_t::MEMO );
+      BOOST_REQUIRE_EQUAL( memo.weight_threshold, 0u );
+      BOOST_REQUIRE( memo.key_auth == no_key );
+      BOOST_REQUIRE_EQUAL( memo.w, 0 );
+      BOOST_REQUIRE( memo.key_exists );
+    }
+
+    auto check_keyed = [&]( const std::string& account_name, const fc::ecc::public_key_data& key )
+    {
+      const auto account_rows = rows_of( account_name );
+      BOOST_REQUIRE_EQUAL( account_rows.size(), all_roles.size() );
+      for( size_t i = 0; i < account_rows.size(); ++i )
+      {
+        const auto& row = account_rows[i];
+        BOOST_REQUIRE( row.key_kind == all_roles[i] );
+        BOOST_REQUIRE_EQUAL( row.weight_threshold, 1u );
+        BOOST_REQUIRE( row.keyauth_variant );
+        BOOST_REQUIRE( row.key_auth == key );
+        BOOST_REQUIRE( row.account_auth.empty() );
+        BOOST_REQUIRE_EQUAL( row.w, 1 );
+        BOOST_REQUIRE( row.key_exists );
+      }
+    };
+    check_keyed( "steem", public_key_type( HIVE_STEEM_PUBLIC_KEY_STR ) );
+    check_keyed( "initminer", public_key_type( HIVE_INIT_PUBLIC_KEY_STR ) );
+
+    const auto temp_rows = rows_of( HIVE_TEMP_ACCOUNT );
+    BOOST_REQUIRE_EQUAL( temp_rows.size(), all_roles.size() );
+    for( size_t i = 0; i < temp_rows.size(); ++i )
+    {
+      const auto& row = temp_rows[i];
+      BOOST_REQUIRE( row.key_kind == all_roles[i] );
+      BOOST_REQUIRE_EQUAL( row.weight_threshold, 0u );
+      BOOST_REQUIRE( row.key_auth == no_key );
+      BOOST_REQUIRE_EQUAL( row.w, 0 );
+      BOOST_REQUIRE_EQUAL( row.key_exists, row.key_kind == key_t::MEMO );
+    }
+
+    BOOST_REQUIRE_EQUAL( rows.size(), 5 * all_roles.size() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_run_in_group_order, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op -1" ), *db_plugin ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx -5" ), *db_plugin, -5 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+
+    const std::vector< std::string > expected = { "pre_tx -5", "pre_tx 1",
+      "pre_op -1", "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0",
+      "post_tx -1", "post_tx 1a", "post_tx 1b" };
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handler_exception_stops_emit, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    bool fail_hard = true;
+    auto first = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() != operation::tag< transfer_to_vesting_operation >::value )
+        return;
+      calls.push_back( "first" );
+      if( fail_hard )
+        HIVE_ASSERT( false, plugin_exception, "plugin failure" );
+      FC_ASSERT( false, "ordinary failure" );
+    }, *db_plugin, 0 );
+    auto second = db->add_pre_apply_operation_handler( [&]( const operation_notification& note )
+    {
+      if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+        calls.push_back( "second" );
+    }, *db_plugin, 1 );
+    BOOST_SCOPE_EXIT( &first, &second )
+    {
+      hive::utilities::disconnect_signal( first );
+      hive::utilities::disconnect_signal( second );
+    } BOOST_SCOPE_EXIT_END
+
+    // a plugin_exception leaves the emit and fails the transaction
+    const auto vests_before = db->get_account( HIVE_INIT_MINER_NAME ).get_vesting();
+    HIVE_REQUIRE_THROW( vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) ), plugin_exception );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() == vests_before );
+
+    // any other exception also skips the remaining handlers, but is only logged
+    calls.clear();
+    fail_hard = false;
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "first" } ) );
+    BOOST_REQUIRE( db->get_account( HIVE_INIT_MINER_NAME ).get_vesting() > vests_before );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_connect_and_disconnect, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    database::signal_connection_ptr late, self, removed, kept;
+    boost::signals2::connection late_handle;
+    BOOST_SCOPE_EXIT( &late, &late_handle, &self, &removed, &kept )
+    {
+      late_handle.disconnect();
+      hive::utilities::disconnect_signal( late );
+      hive::utilities::disconnect_signal( self );
+      hive::utilities::disconnect_signal( removed );
+      hive::utilities::disconnect_signal( kept );
+    } BOOST_SCOPE_EXIT_END
+
+    // a handler connected during an emit is called from the next emit on
+    self = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& )
+    {
+      calls.push_back( "self" );
+      if( !late )
+        late = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "late" ); }, *db_plugin, 2 );
+      else
+        self->disconnect(); // disconnecting itself during an emit; the rest of the emit goes on
+    }, *db_plugin, 0 );
+    removed = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "removed" ); }, *db_plugin, 1 );
+    kept = db->add_pre_apply_transaction_handler( [&]( const transaction_notification& ) { calls.push_back( "kept" ); }, *db_plugin, 1 );
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept" } ) );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "self", "removed", "kept", "late" } ) );
+    BOOST_REQUIRE( !self->connected() );
+
+    calls.clear();
+    hive::utilities::disconnect_signal( removed );
+    BOOST_REQUIRE( !removed );
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+    BOOST_REQUIRE( kept->connected() );
+
+    // a connection dropped without disconnecting leaves the handler connected, as it did with signals2
+    calls.clear();
+    late_handle = *late;
+    late.reset();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    BOOST_REQUIRE( ( calls == std::vector< std::string >{ "kept", "late" } ) );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( apply_notification_handlers_blocked_connection, clean_database_fixture )
+{
+  try
+  {
+    std::vector< std::string > calls;
+    auto record = [&]( const std::string& name ) { return [&calls, name]( const auto& ) { calls.push_back( name ); }; };
+    auto record_op = [&]( const std::string& name )
+    {
+      return [&calls, name]( const operation_notification& note )
+      {
+        if( note.op.which() == operation::tag< transfer_to_vesting_operation >::value )
+          calls.push_back( name );
+      };
+    };
+
+    // in each notification "1a" is the handler that gets blocked; "0" and "1b" sit before and after it
+    std::vector< database::signal_connection_ptr > connections;
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1a" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 1b" ), *db_plugin, 1 ) );
+    connections.emplace_back( db->add_pre_apply_transaction_handler( record( "pre_tx 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_pre_apply_operation_handler( record_op( "pre_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_operation_handler( record_op( "post_op 0" ), *db_plugin, 0 ) );
+    connections.emplace_back( db->add_post_apply_transaction_handler( record( "post_tx 0" ), *db_plugin, 0 ) );
+    BOOST_SCOPE_EXIT( &connections ) { for( auto& c : connections ) hive::utilities::disconnect_signal( c ); } BOOST_SCOPE_EXIT_END
+
+    const std::vector< std::string > all = { "pre_tx 0", "pre_tx 1a", "pre_tx 1b",
+      "pre_op 0", "pre_op 1a", "pre_op 1b", "post_op 0", "post_op 1a", "post_op 1b",
+      "post_tx 0", "post_tx 1a", "post_tx 1b" };
+    auto all_but = [&]( const std::vector< std::string >& skipped )
+    {
+      std::vector< std::string > result;
+      std::copy_if( all.begin(), all.end(), std::back_inserter( result ),
+        [&]( const std::string& name ) { return std::find( skipped.begin(), skipped.end(), name ) == skipped.end(); } );
+      return result;
+    };
+
+    std::vector< boost::signals2::shared_connection_block > blocks;
+    for( size_t i = 0; i < 4; ++i )
+      blocks.emplace_back( *connections[i] );
+    for( size_t i = 0; i < 4; ++i )
+    {
+      BOOST_REQUIRE( connections[i]->blocked() );
+      BOOST_REQUIRE( !connections[i+4]->blocked() );
+    }
+
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1 ) );
+    auto expected = all_but( { "pre_tx 1a", "pre_op 1a", "post_op 1a", "post_tx 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    for( auto& block : blocks )
+      block.unblock();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 2 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
+
+    // blocked again (as sql_serializer does between blocks), then released by the block's destruction
+    calls.clear();
+    blocks[1].block();
+    {
+      boost::signals2::shared_connection_block scoped( *connections[2] );
+      vest( HIVE_INIT_MINER_NAME, HIVE_asset( 3 ) );
+    }
+    expected = all_but( { "pre_op 1a", "post_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 4 ) );
+    expected = all_but( { "pre_op 1a" } );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), expected.begin(), expected.end() );
+
+    calls.clear();
+    blocks.clear();
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 5 ) );
+    BOOST_REQUIRE_EQUAL_COLLECTIONS( calls.begin(), calls.end(), all.begin(), all.end() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE( advanced_benchmark_tests )
+
+using hive::chain::util::advanced_benchmark_dumper;
+
+BOOST_AUTO_TEST_CASE( nested_measurements )
+{
+  try
+  {
+    const auto sleep_time = std::chrono::milliseconds( 50 );
+    const uint64_t sleep_ns = std::chrono::duration_cast< std::chrono::nanoseconds >( sleep_time ).count();
+
+    const auto outer_counter = advanced_benchmark_dumper::register_counter( "test", "outer" );
+    const auto middle_counter = advanced_benchmark_dumper::register_counter( "test", "middle" );
+    const auto inner_counter = advanced_benchmark_dumper::register_counter( "test", "inner" );
+    BOOST_REQUIRE_EQUAL( advanced_benchmark_dumper::register_counter( "test", "outer" ), outer_counter );
+    BOOST_REQUIRE_NE( advanced_benchmark_dumper::register_counter( "other", "outer" ), outer_counter );
+
+    advanced_benchmark_dumper dumper;
+    {
+      advanced_benchmark_dumper::measurement not_enabled( dumper );
+      not_enabled.stop( outer_counter );
+    }
+    BOOST_REQUIRE( dumper.get_summary( 0 ).items.empty() );
+
+    dumper.set_enabled( true );
+    {
+      advanced_benchmark_dumper::measurement outer( dumper );
+      std::this_thread::sleep_for( sleep_time );
+      {
+        advanced_benchmark_dumper::measurement middle( dumper );
+        {
+          advanced_benchmark_dumper::measurement inner( dumper );
+          std::this_thread::sleep_for( sleep_time );
+          inner.stop( inner_counter );
+        }
+        std::this_thread::sleep_for( sleep_time );
+        middle.stop( middle_counter, 2 );
+      }
+      {
+        // measurement that ends without stop (e.g. there turned out to be nothing to count) is not counted anywhere
+        advanced_benchmark_dumper::measurement discarded( dumper );
+        std::this_thread::sleep_for( sleep_time );
+      }
+      // the same for measurement interrupted by exception
+      auto interrupted = [&]()
+      {
+        advanced_benchmark_dumper::measurement discarded( dumper );
+        std::this_thread::sleep_for( sleep_time );
+        throw std::runtime_error( "interrupted measurement" );
+      };
+      BOOST_REQUIRE_THROW( interrupted(), std::runtime_error );
+      outer.stop( outer_counter );
+    }
+
+    const auto summary = dumper.get_summary( 5 );
+    BOOST_REQUIRE_EQUAL( summary.block_number, 5u );
+    BOOST_REQUIRE_EQUAL( summary.items.size(), 3u );
+    const std::vector< std::string > names = { "inner", "middle", "outer" }; // sorted by name
+    const std::vector< uint64_t > counts = { 1, 2, 1 };
+    uint64_t total_time = 0;
+    for( size_t i = 0; i < summary.items.size(); ++i )
+    {
+      const auto& item = summary.items[i];
+      BOOST_TEST_MESSAGE( item.op_name << ": " << item.time << " ns" );
+      BOOST_REQUIRE_EQUAL( item.context, "test" );
+      BOOST_REQUIRE_EQUAL( item.op_name, names[i] );
+      BOOST_REQUIRE_EQUAL( item.count, counts[i] );
+      BOOST_REQUIRE_EQUAL( item.time_per_count, ( item.time + item.count - 1 ) / item.count );
+      // every measurement slept once by itself, time of nested and discarded measurements is not included
+      BOOST_REQUIRE_GE( item.time, sleep_ns );
+      BOOST_REQUIRE_LT( item.time, 2 * sleep_ns );
+      total_time += item.time;
+    }
+    BOOST_REQUIRE_EQUAL( summary.total_time, total_time );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( dump_to_file )
+{
+  try
+  {
+    fc::temp_directory dir( hive::utilities::temp_directory_path() );
+    const fc::path file = dir.path() / "advanced_benchmark.json";
+
+    advanced_benchmark_dumper dumper;
+    dumper.set_enabled( true );
+    auto measure = [&]( const std::string& context, const std::string& name, uint64_t count )
+    {
+      advanced_benchmark_dumper::measurement benchmark( dumper );
+      benchmark.stop( advanced_benchmark_dumper::register_counter( context, name ), count );
+    };
+    measure( "test", "b", 3 );
+    dumper.dump( 1 ); // no file set - nothing to do
+    BOOST_REQUIRE( !fc::exists( file ) );
+
+    dumper.set_file_name( file.string() );
+    dumper.dump( 2 );
+    measure( "test", "a", 1 );
+    measure( "other", "b", 2 );
+    measure( "test", "b", 1 );
+    dumper.dump( 3 ); // overwrites previous content
+
+    const auto expected = dumper.get_summary( 3 );
+    const auto dumped = fc::json::from_file( file, fc::json::format_validation_mode::full ).as< advanced_benchmark_dumper::summary >();
+    BOOST_REQUIRE( !fc::exists( file.string() + ".tmp" ) );
+    BOOST_REQUIRE_EQUAL( dumped.block_number, 3u );
+    BOOST_REQUIRE_EQUAL( dumped.total_time, expected.total_time );
+    BOOST_REQUIRE_EQUAL( dumped.items.size(), 3u );
+    // sorted by name, then by context
+    const std::vector< std::pair< std::string, std::string > > order = { { "test", "a" }, { "other", "b" }, { "test", "b" } };
+    const std::vector< uint64_t > counts = { 1, 2, 4 };
+    for( size_t i = 0; i < dumped.items.size(); ++i )
+    {
+      BOOST_REQUIRE_EQUAL( dumped.items[i].context, order[i].first );
+      BOOST_REQUIRE_EQUAL( dumped.items[i].op_name, order[i].second );
+      BOOST_REQUIRE_EQUAL( dumped.items[i].count, counts[i] );
+      BOOST_REQUIRE_EQUAL( dumped.items[i].time, expected.items[i].time );
+      BOOST_REQUIRE_EQUAL( dumped.items[i].time_per_count, expected.items[i].time_per_count );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_FIXTURE_TEST_CASE( reaction_to_virtual_operation, clean_database_fixture )
+{
+  try
+  {
+    // plugin reaction to notification on virtual operation emitted by evaluator is measured inside measurement
+    // of that evaluator, but it has to be counted only in its own counter
+    const auto sleep_time = std::chrono::milliseconds( 50 );
+    const uint64_t sleep_ns = std::chrono::duration_cast< std::chrono::nanoseconds >( sleep_time ).count();
+
+    auto connection = db->add_pre_apply_operation_handler( [sleep_time]( const operation_notification& note )
+    {
+      if( note.op.which() == operation::tag< transfer_to_vesting_completed_operation >::value )
+        std::this_thread::sleep_for( sleep_time );
+    }, *db_plugin );
+    BOOST_SCOPE_EXIT( &connection ) { hive::utilities::disconnect_signal( connection ); } BOOST_SCOPE_EXIT_END
+
+    auto& dumper = db->get_benchmark_dumper();
+    dumper.set_enabled( true );
+    vest( HIVE_INIT_MINER_NAME, HIVE_asset( 1000 ) );
+    dumper.set_enabled( false );
+
+    const auto summary = dumper.get_summary( db->head_block_num() );
+    auto find_item = [&]( const std::string& context, const std::string& name )
+    {
+      auto it = std::find_if( summary.items.begin(), summary.items.end(), [&]( const advanced_benchmark_dumper::item& i )
+      {
+        return i.context == context && i.op_name == name;
+      } );
+      BOOST_REQUIRE_MESSAGE( it != summary.items.end(), "missing measurement of " << name << " in context '" << context << "'" );
+      return *it;
+    };
+    const auto evaluator = find_item( "", "hive::protocol::transfer_to_vesting_operation" );
+    const auto reaction = find_item( "pre->" HIVE_DEBUG_NODE_PLUGIN_NAME, "hive::protocol::transfer_to_vesting_completed_operation" );
+    BOOST_TEST_MESSAGE( "evaluator: " << evaluator.time << " ns, reaction: " << reaction.time << " ns" );
+    BOOST_REQUIRE_EQUAL( evaluator.count, 1u );
+    BOOST_REQUIRE_EQUAL( reaction.count, 1u );
+    BOOST_REQUIRE_GE( reaction.time, sleep_ns );
+    BOOST_REQUIRE_LT( evaluator.time, sleep_ns );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+BOOST_AUTO_TEST_SUITE( witness_version_tally_tests )
+
+namespace
+{
+  using hive::chain::witness_version_report;
+  using hive::chain::tally_witness_versions;
+  using hive::protocol::version;
+  using hive::protocol::hardfork_version;
+
+  const uint32_t hf28_time = 1763557200; // 2025-11-19T13:00:00, the vote for HF28 on mainnet
+  const uint32_t hf29_time = 1800000000;
+  const uint32_t far_future = 4102444800;
+
+  witness_version_report make_report( const version& running, const hardfork_version& vote, uint32_t vote_time )
+  {
+    witness_version_report report;
+    report.running_version = running;
+    report.hardfork_version_vote = vote;
+    report.hardfork_time_vote = fc::time_point_sec( vote_time );
+    return report;
+  }
+}
+
+/// What the mainnet schedule reported when the canonical tally was introduced: 20 witnesses on 1.28.8, one on 1.28.7,
+/// all 21 voting for HF28. The result equals the stored one (majority 1.28.8, next hardfork 1.28 at its time).
+BOOST_AUTO_TEST_CASE( schedule_of_today_gives_the_stored_result )
+{
+  std::vector< witness_version_report > reports( 20, make_report( version( 1, 28, 8 ), hardfork_version( 1, 28 ), hf28_time ) );
+  reports.push_back( make_report( version( 1, 28, 7 ), hardfork_version( 1, 28 ), hf28_time ) );
+  const auto tally = tally_witness_versions( reports, 17 );
+  BOOST_REQUIRE( tally.majority_version.valid() );
+  BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, version( 1, 28, 8 ).v_num );
+  BOOST_REQUIRE( tally.hardfork_vote.valid() );
+  BOOST_REQUIRE_EQUAL( tally.hardfork_vote->first.v_num, hardfork_version( 1, 28 ).v_num );
+  BOOST_REQUIRE_EQUAL( tally.hardfork_vote->second.sec_since_epoch(), hf28_time );
+}
+
+/// A vote spelled 0.29 counts as 1.29 wherever it stands in the schedule, so five such votes next to sixteen 1.29 votes
+/// give one vote of 21 in the 1.29 spelling (the original tally could keep the first voter's 0.29 spelling, which
+/// process_hardforks never activates).
+BOOST_AUTO_TEST_CASE( vote_in_the_legacy_spelling_counts_as_the_current_one )
+{
+  for( size_t first_rogue = 0; first_rogue <= 16; ++first_rogue )
+  {
+    std::vector< witness_version_report > reports( 21, make_report( version( 1, 28, 9 ), hardfork_version( 1, 29 ), hf29_time ) );
+    for( size_t i = first_rogue; i < first_rogue + 5; ++i )
+      reports[ i ].hardfork_version_vote = hardfork_version( 0, 29 );
+    const auto tally = tally_witness_versions( reports, 17 );
+    BOOST_REQUIRE( tally.hardfork_vote.valid() );
+    BOOST_REQUIRE_EQUAL( tally.hardfork_vote->first.v_num, hardfork_version( 1, 29 ).v_num );
+    BOOST_REQUIRE_EQUAL( tally.hardfork_vote->second.sec_since_epoch(), hf29_time );
+  }
+}
+
+/// The inputs of the container-level probe of the audit: (0.30, HF29 time), (0.29, far future) and 19 x (1.29, HF29
+/// time). The original tally gave different buckets depending on the order and on the Boost release; this one gives
+/// the 1.29 vote of 19 for every placement of the two odd votes (all 420 ordered pairs of positions).
+BOOST_AUTO_TEST_CASE( mixed_majors_give_one_result_in_every_order )
+{
+  for( size_t a = 0; a < 21; ++a )
+    for( size_t b = 0; b < 21; ++b )
+    {
+      if( a == b )
+        continue;
+      std::vector< witness_version_report > reports( 21, make_report( version( 1, 28, 9 ), hardfork_version( 1, 29 ), hf29_time ) );
+      reports[ a ].hardfork_version_vote = hardfork_version( 0, 30 );
+      reports[ b ].hardfork_version_vote = hardfork_version( 0, 29 );
+      reports[ b ].hardfork_time_vote = fc::time_point_sec( far_future );
+      const auto tally = tally_witness_versions( reports, 17 );
+      BOOST_REQUIRE( tally.hardfork_vote.valid() );
+      BOOST_REQUIRE_EQUAL( tally.hardfork_vote->first.v_num, hardfork_version( 1, 29 ).v_num );
+      BOOST_REQUIRE_EQUAL( tally.hardfork_vote->second.sec_since_epoch(), hf29_time );
+      BOOST_REQUIRE( tally.majority_version.valid() );
+      BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, version( 1, 28, 9 ).v_num );
+    }
+}
+
+/// A running version spelled 0.x counts as 1.x, so a few witnesses that report a high version in any spelling do not
+/// move the majority, which needs 17 witnesses on that version or a newer one.
+BOOST_AUTO_TEST_CASE( few_high_running_versions_do_not_move_the_majority )
+{
+  for( size_t odd = 1; odd <= 4; ++odd )
+    for( size_t first = 0; first + odd <= 21; ++first )
+    {
+      std::vector< witness_version_report > reports( 21, make_report( version( 1, 28, 9 ), hardfork_version( 1, 28 ), hf28_time ) );
+      for( size_t i = first; i < first + odd; ++i )
+        reports[ i ].running_version = ( i % 2 ) ? version( 0, 30, 0 ) : version( 1, 30, 0 );
+      const auto tally = tally_witness_versions( reports, 17 );
+      BOOST_REQUIRE( tally.majority_version.valid() );
+      BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, version( 1, 28, 9 ).v_num );
+    }
+
+  // 17 witnesses on 1.28.9 or newer (any spelling) make 1.28.9 the majority, 16 do not
+  std::vector< witness_version_report > reports( 21, make_report( version( 1, 28, 8 ), hardfork_version( 1, 28 ), hf28_time ) );
+  for( size_t i = 0; i < 16; ++i )
+    reports[ i ].running_version = ( i < 8 ) ? version( 1, 28, 9 ) : version( 0, 29, 0 );
+  auto tally = tally_witness_versions( reports, 17 );
+  BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, version( 1, 28, 8 ).v_num );
+  reports[ 16 ].running_version = version( 1, 28, 9 );
+  tally = tally_witness_versions( reports, 17 );
+  BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, version( 1, 28, 9 ).v_num );
+}
+
+/// Witnesses that never voted keep the default vote (0.0 at time 0), which stays 0.0 and never forms a vote with the
+/// others; without 17 equal votes there is no vote at all; witnesses that never reported a version count as 0.0.0.
+BOOST_AUTO_TEST_CASE( default_votes_and_no_majority )
+{
+  std::vector< witness_version_report > reports( 21, make_report( version( 1, 28, 8 ), hardfork_version( 1, 28 ), hf28_time ) );
+  for( size_t i = 0; i < 4; ++i )
+    reports[ i ].hardfork_version_vote = hardfork_version( 0, 0 ), reports[ i ].hardfork_time_vote = fc::time_point_sec( 0 );
+  auto tally = tally_witness_versions( reports, 17 );
+  BOOST_REQUIRE( tally.hardfork_vote.valid() );
+  BOOST_REQUIRE_EQUAL( tally.hardfork_vote->first.v_num, hardfork_version( 1, 28 ).v_num );
+
+  reports[ 4 ].hardfork_version_vote = hardfork_version( 0, 0 ), reports[ 4 ].hardfork_time_vote = fc::time_point_sec( 0 );
+  tally = tally_witness_versions( reports, 17 );
+  BOOST_REQUIRE( !tally.hardfork_vote.valid() );
+
+  tally = tally_witness_versions( std::vector< witness_version_report >( 3, reports[ 5 ] ), 17 );
+  BOOST_REQUIRE( !tally.hardfork_vote.valid() );
+  BOOST_REQUIRE( !tally.majority_version.valid() );
+
+  // a fresh chain: nobody reported or voted yet; the tally keeps 0.0.0 and the default vote, as the original one did
+  std::vector< witness_version_report > fresh( 21, make_report( version(), hardfork_version(), 0 ) );
+  tally = tally_witness_versions( fresh, 17 );
+  BOOST_REQUIRE( tally.majority_version.valid() );
+  BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, 0u );
+  BOOST_REQUIRE( tally.hardfork_vote.valid() );
+  BOOST_REQUIRE_EQUAL( tally.hardfork_vote->first.v_num, 0u );
+  BOOST_REQUIRE_EQUAL( tally.hardfork_vote->second.sec_since_epoch(), 0u );
+
+  // ten witnesses on 1.29.0, eleven that never reported: the majority is 0.0.0, as in the original tally
+  for( size_t i = 0; i < 10; ++i )
+    fresh[ i ].running_version = version( 1, 29, 0 );
+  tally = tally_witness_versions( fresh, 17 );
+  BOOST_REQUIRE_EQUAL( tally.majority_version->v_num, 0u );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

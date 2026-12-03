@@ -1,6 +1,7 @@
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/block_compression_dictionaries.hpp>
 #include <hive/chain/block_log_compression.hpp>
+#include <hive/protocol/merkle.hpp>
 #include <fc/bitutil.hpp>
 
 #include <fc/io/json.hpp>
@@ -117,7 +118,7 @@ full_block_type::~full_block_type()
   full_block->merkle_root = compute_merkle_root(full_transactions);
   //fc::time_point compute_end = fc::time_point::now();
   //full_block->compute_merkle_root_time = compute_end - compute_begin;
-  //fc_ilog(fc::logger::get("worker_thread"), "merkle_root calculation took ${t}μs", ( "t", full_block->compute_merkle_root_time ));
+  //fc_ilog(fc::logger::get("worker_thread"), "merkle_root calculation took ${t}us", ( "t", full_block->compute_merkle_root_time ));
   new_block.transaction_merkle_root = *full_block->merkle_root;
 
   // let's start generating the serialized version of the block:
@@ -208,7 +209,7 @@ const uncompressed_block_data& full_block_type::get_uncompressed_block() const
     decompress_block();
     fc::time_point wait_end = fc::time_point::now();
     fc::microseconds wait_duration = wait_end - wait_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_uncompressed_block()", (wait_duration));
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_uncompressed_block()", (wait_duration));
   }
   return decoded_block_storage->uncompressed_block;
 }
@@ -275,7 +276,7 @@ const compressed_block_data& full_block_type::get_compressed_block() const
     compress_block();
     fc::time_point wait_end = fc::time_point::now();
     fc::microseconds wait_duration = wait_end - wait_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_compressed_block(), compression took ${compression_time}μs",
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_compressed_block(), compression took ${compression_time}us",
             (wait_duration)(compression_time));
   }
   return compressed_block;
@@ -296,7 +297,7 @@ const compressed_block_data& full_block_type::get_alternate_compressed_block() c
   alternate_compress_block();
   fc::time_point wait_end = fc::time_point::now();
   fc::microseconds wait_duration = wait_end - wait_begin;
-  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_alternate_compressed_block(), compression took ${alternate_compression_time}μs",
+  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_alternate_compressed_block(), compression took ${alternate_compression_time}us",
           (wait_duration)(alternate_compression_time));
 
   return alternate_compressed_block;
@@ -439,7 +440,7 @@ const signed_block_header& full_block_type::get_block_header() const
     decode_block_header();
     fc::time_point decode_end = fc::time_point::now();
     fc::microseconds decode_duration = decode_end - decode_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}μs in full_block_type::get_block_header(), header decode took ${decode_block_header_time}μs",
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}us in full_block_type::get_block_header(), header decode took ${decode_block_header_time}us",
             (decode_duration)(decode_block_header_time));
   }
 
@@ -467,6 +468,13 @@ void full_block_type::decode_block() const
     datastream.seekp(signed_block_header_size);
     fc::unsigned_int number_of_transactions;
     fc::raw::unpack(datastream, number_of_transactions);
+    // the vectors below are sized from that count before any transaction is read, so check first that the
+    // bytes left can hold that many transactions: a serialized transaction takes at least as many bytes as an
+    // empty one (reference block, expiration and three empty vectors)
+    static const size_t smallest_transaction_size = fc::raw::pack_size(hive::protocol::signed_transaction());
+    FC_ASSERT(number_of_transactions.value <= datastream.remaining() / smallest_transaction_size,
+              "Block claims ${number_of_transactions} transactions, more than its remaining ${bytes_left} bytes can hold",
+              ("number_of_transactions", number_of_transactions.value)("bytes_left", datastream.remaining()));
     decoded_block_storage->block->transactions.resize(number_of_transactions.value);
     full_transactions.resize(number_of_transactions.value);
     for (unsigned i = 0; i < number_of_transactions.value; ++i)
@@ -507,7 +515,7 @@ const signed_block& full_block_type::get_block() const
     decode_block();
     fc::time_point decode_end = fc::time_point::now();
     fc::microseconds decode_duration = decode_end - decode_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}μs in full_block_type::get_block(), actual decode took ${decode_block_time}μs", 
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}us in full_block_type::get_block(), actual decode took ${decode_block_time}us", 
             (decode_duration)(decode_block_time));
   }
 
@@ -522,7 +530,7 @@ const block_id_type& full_block_type::get_block_id() const
     decode_block_header(); // block_id will be generated as part of decoding the header
     fc::time_point decode_end = fc::time_point::now();
     fc::microseconds decode_duration = decode_end - decode_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}μs in full_block_type::get_block_id(), actual decode took ${decode_block_header_time}μs", 
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${decode_duration}us in full_block_type::get_block_id(), actual decode took ${decode_block_header_time}us", 
             (decode_duration)(decode_block_header_time));
   }
   return block_id;
@@ -568,7 +576,7 @@ const fc::ripemd160& full_block_type::get_legacy_block_message_hash() const
     compute_legacy_block_message_hash();
     fc::time_point wait_end = fc::time_point::now();
     fc::microseconds wait_duration = wait_end - wait_begin;
-    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_legacy_block_message_hash(), computing it took ${compute_legacy_block_message_hash_time}μs", 
+    fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_legacy_block_message_hash(), computing it took ${compute_legacy_block_message_hash_time}us", 
             (wait_duration)(compute_legacy_block_message_hash_time));
   }
   return legacy_block_message_hash;
@@ -600,7 +608,7 @@ const fc::ecc::public_key& full_block_type::get_signing_key() const
   compute_signing_key();
   fc::time_point wait_end = fc::time_point::now();
   fc::microseconds wait_duration = wait_end - wait_begin;
-  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_signing_key(), actual calculation took ${compute_block_signing_key_time}μs",
+  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_signing_key(), actual calculation took ${compute_block_signing_key_time}us",
           (wait_duration)(compute_block_signing_key_time));
   return *block_signing_key;
 }
@@ -619,32 +627,12 @@ uint32_t full_block_type::get_uncompressed_block_size() const
 
 /* static */ checksum_type full_block_type::compute_merkle_root(const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions)
 {
-  if (full_transactions.empty())
-    return checksum_type();
-
   std::vector<digest_type> ids;
   ids.resize(full_transactions.size());
-  std::transform(full_transactions.begin(), full_transactions.end(), ids.begin(), 
+  std::transform(full_transactions.begin(), full_transactions.end(), ids.begin(),
                  [](const std::shared_ptr<full_transaction_type>& transaction) { return transaction->get_merkle_digest(); });
 
-  hive::protocol::serialization_mode_controller::pack_guard guard(hive::protocol::pack_type::legacy);
-
-  vector<digest_type>::size_type current_number_of_hashes = ids.size();
-  while (current_number_of_hashes > 1)
-  {
-    // hash ID's in pairs
-    uint32_t i_max = current_number_of_hashes - (current_number_of_hashes & 1);
-    uint32_t k = 0;
-
-    for (uint32_t i = 0; i < i_max; i += 2)
-      ids[k++] = digest_type::hash(std::make_pair(ids[i], ids[i + 1]));
-
-    if (current_number_of_hashes & 1)
-      ids[k++] = ids[i_max];
-    current_number_of_hashes = k;
-  }
-
-  return checksum_type::hash(ids[0]);
+  return hive::protocol::calculate_merkle_root(std::move(ids));
 }
 
 void full_block_type::compute_merkle_root() const
@@ -673,7 +661,7 @@ const checksum_type& full_block_type::get_merkle_root() const
   compute_merkle_root();
   fc::time_point wait_end = fc::time_point::now();
   fc::microseconds wait_duration = wait_end - wait_begin;
-  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}μs in full_block_type::get_merkle_root(), actual calculation took ${compute_merkle_root_time}μs",
+  fc_ilog(fc::logger::get("worker_thread"), "waited ${wait_duration}us in full_block_type::get_merkle_root(), actual calculation took ${compute_merkle_root_time}us",
           (wait_duration)(compute_merkle_root_time));
   return *merkle_root;
 } FC_CAPTURE_AND_RETHROW() }

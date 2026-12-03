@@ -34,10 +34,37 @@ using hive::protocol::comment_payout_update_operation;
 using hive::protocol::curation_reward_operation;
 using hive::protocol::vesting_shares_split_operation;
 
+namespace {
+
+/**
+  * Comments stay in state only until their cashout (7-day payout window) plus a short time before they are archived,
+  * so the population of comment_index stays bounded. Reserving the hashed lookup's buckets for that population up front
+  * means block processing never pauses to rehash it. Reservation happens once per state; later opens find enough buckets.
+  */
+#ifdef IS_TEST_NET
+constexpr size_t EXPECTED_COMMENTS_IN_STATE = 10000;
+#else
+constexpr size_t EXPECTED_COMMENTS_IN_STATE = 1000000;
+#endif
+
+void reserve_comment_lookup_buckets( database& db )
+{
+  db.with_write_lock( [&]()
+  {
+    auto& idx = db.get_mutable_index< comment_index >().mutable_indices().get< by_permlink >();
+    if( idx.bucket_count() < EXPECTED_COMMENTS_IN_STATE )
+      idx.reserve( EXPECTED_COMMENTS_IN_STATE );
+  } );
+}
+
+} // namespace
+
 void initialize_core_indexes_03( database& db )
 {
   HIVE_ADD_CORE_INDEX(db, block_summary_index);
   HIVE_ADD_CORE_INDEX(db, comment_index);
+  if( !db.is_collecting_state_definitions_only() )
+    reserve_comment_lookup_buckets( db );
   HIVE_ADD_CORE_INDEX(db, comment_vote_index);
   HIVE_ADD_CORE_INDEX(db, comment_cashout_index);
   HIVE_ADD_CORE_INDEX(db, comment_cashout_ex_index);
@@ -58,14 +85,7 @@ const comment_object& database::get_comment_for_payout_time( const comment_objec
 
 const comment_cashout_object* database::find_comment_cashout( comment_id_type comment_id ) const
 {
-  const auto& idx = get_index< comment_cashout_index, by_id >();
-  comment_cashout_object::id_type ccid( comment_id );
-  auto found = idx.find( ccid );
-
-  if( found == idx.end() )
-    return nullptr;
-  else
-    return &( *found );
+  return find< comment_cashout_object >( comment_cashout_object::id_type( comment_id ) );
 }
 
 const comment_cashout_ex_object* database::find_comment_cashout_ex( comment_id_type comment_id ) const
@@ -73,12 +93,9 @@ const comment_cashout_ex_object* database::find_comment_cashout_ex( comment_id_t
   if( has_hardfork( HIVE_HARDFORK_0_19 ) )
     return nullptr;
 
-  const auto& idx = get_index< comment_cashout_ex_index, by_id >();
-  comment_cashout_ex_object::id_type ccid( comment_id );
-  auto found = idx.find( ccid );
-
-  FC_ASSERT( found != idx.end() && "by id" );
-  return &( *found );
+  const comment_cashout_ex_object* found = find< comment_cashout_ex_object >( comment_cashout_ex_object::id_type( comment_id ) );
+  FC_ASSERT( found != nullptr && "by id" );
+  return found;
 }
 
 const comment_object& database::get_comment( const comment_cashout_object& comment_cashout ) const
@@ -454,8 +471,8 @@ void database::process_comment_cashout()
     */
   int count = 0;
   auto block_num = head_block_num();
-  if( _benchmark_dumper.is_enabled() )
-    _benchmark_dumper.begin();
+  static const util::advanced_benchmark_dumper::counter processing_counter( "processing", "hive::protocol::comment_operation" );
+  util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
   while( _current != cidx.end() && _current->get_cashout_time() <= _now )
   {
     if( has_hardfork( HIVE_HARDFORK_0_17__771 ) )
@@ -497,8 +514,8 @@ void database::process_comment_cashout()
 
     _current = cidx.begin();
   }
-  if( _benchmark_dumper.is_enabled() && count )
-    _benchmark_dumper.end( "processing", "hive::protocol::comment_operation", count );
+  if( count )
+    benchmark.stop( processing_counter, count );
 
   // Write the cached fund state back to the database
   modify( rf, [&]( reward_fund_object& rfo )

@@ -33,7 +33,6 @@ generate_get_config(
 SET( STATIC_SOURCES authority_verification_tracer.cpp
    testnet_blockchain_configuration.cpp
    hive_operations.cpp
-   hive_custom_operations.cpp
    dhf_operations.cpp
    types.cpp
    schema_types.cpp
@@ -42,6 +41,7 @@ SET( STATIC_SOURCES authority_verification_tracer.cpp
    transaction.cpp
    transaction_util.cpp
    block.cpp
+   merkle.cpp
    asset.cpp
    version.cpp
    key_utils.cpp
@@ -77,7 +77,7 @@ add_executable( protocol_assertion_id_generator ${ASSERTION_ID_GENERATOR_SOURCE}
 target_link_libraries( protocol_assertion_id_generator PUBLIC fc )
 add_custom_command(
   OUTPUT ${ASSERTION_ID_VERIFICATION_HEADER_SOURCE} ${ASSERTION_ID_WAX_INLINE_SOURCE}
-  COMMAND protocol_assertion_id_generator
+  COMMAND protocol_assertion_id_generator ${ASSERTION_ID_VERIFICATION_HEADER_SOURCE} ${ASSERTION_ID_WAX_INLINE_SOURCE}
   DEPENDS protocol_assertion_id_generator
 )
 # 3. Build the verifier to verify uniqueness of the hashes dumped in previous step.
@@ -105,7 +105,7 @@ endif()
 cmake_policy(SET CMP0041 NEW)
 
 ## SORT .cpp by most likely to change / break compile
-add_library( hive_protocol STATIC ${SOURCES} )
+add_library( hive_protocol ${HIVE_LIBRARY_TYPE} ${SOURCES} )
 
 file(MAKE_DIRECTORY ${BINARY_INCLUDE_DIR})
 
@@ -124,7 +124,7 @@ if( C23_EMBED_SUPPORTED )
   target_compile_options(hive_protocol PRIVATE "--embed-dir=${BINARY_INCLUDE_DIR}")
 endif()
 
-target_link_libraries( hive_protocol PUBLIC hive_schema_core fc_core )
+target_link_libraries( hive_protocol PUBLIC hive_schema_core ${HIVE_FC_CORE_LIBRARY} )
 
 target_link_libraries ( hive_protocol PUBLIC
    $<IF:$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,MODULE_LIBRARY>>, hive_schema_shared_boost, hive_schema>

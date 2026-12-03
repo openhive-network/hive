@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import pytest
-from test_tools.exceptions import ErrorInResponseError
+from hiveio_api import Asset
 
 import test_tools as tt
+from test_tools.exceptions import ErrorInResponseError
 
 # RC amounts have to clear the chain's min_delegation - (account_creation_fee / 3) * vesting_share_price, see
 # libraries/chain/rc/rc_utility.cpp - which is around 3600 RC on a default testnet. They are kept well above
@@ -64,10 +65,7 @@ def test_rc_delegation_to_same_receiver(wallet: tt.Wallet) -> None:
         wallet.api.delegate_rc(accounts[0], [accounts[2]], 5 * DELEGATION)
         wallet.api.delegate_rc(accounts[1], [accounts[2]], DELEGATION)
 
-    assert (
-        int(get_rc_account_info(accounts[2], wallet)["max_rc"])
-        == receiver_base_max_rc + 6 * DELEGATION
-    )
+    assert int(get_rc_account_info(accounts[2], wallet)["max_rc"]) == receiver_base_max_rc + 6 * DELEGATION
 
 
 def test_same_rc_delegation_rejection(wallet: tt.Wallet) -> None:
@@ -119,8 +117,9 @@ def test_out_of_int64_rc_delegation(wallet: tt.Wallet) -> None:
 
     wallet.api.transfer_to_vesting("initminer", accounts[0], tt.Asset.Test(2000))
 
-    with pytest.raises(ErrorInResponseError):
+    with pytest.raises(ErrorInResponseError) as exception:
         wallet.api.delegate_rc(accounts[0], [accounts[1]], 9223372036854775808)
+    assert "amount of rc delegated cannot exceed 9223372036854775807" in str(exception.value)
 
 
 def test_reject_of_delegation_of_delegated_rc(wallet: tt.Wallet) -> None:
@@ -140,7 +139,7 @@ def test_wrong_sign_in_transaction(wallet: tt.Wallet) -> None:
     wallet.api.transfer_to_vesting("initminer", accounts[0], tt.Asset.Test(100))
 
     operation = wallet.api.delegate_rc(accounts[0], [accounts[1]], DELEGATION, broadcast=False)
-    operation["operations"][0][1]["required_posting_auths"][0] = accounts[1]
+    operation["operations"][0]["value"]["required_posting_auths"][0] = accounts[1]
 
     with pytest.raises(ErrorInResponseError):
         wallet.api.sign_transaction(operation)
@@ -178,7 +177,7 @@ def test_multidelegation(node: tt.InitNode, wallet: tt.Wallet) -> None:
         url="https://initminer.com",
         block_signing_key=tt.Account("initminer").public_key,
         props={
-            "account_creation_fee": tt.Asset.TestT(amount=1),
+            "account_creation_fee": Asset.hive.satoshi(1),
             "maximum_block_size": 2097152,
             "hbd_interest_rate": 0,
         },
