@@ -1,3 +1,4 @@
+# private-test-exempt: tests NetworkNodeGetConnectedPeersResponse from hiveio_api._validation.network_node_api and UnexpectedFieldWarning from hiveio_api._base in the same file; both private modules are needed here and no single mirror covers both
 """Responses of `network_node_api.get_connected_peers` - peer details are a free-form object growing with hived."""
 
 from __future__ import annotations
