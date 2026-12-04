@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
+import sys
 import textwrap
 from pathlib import Path
 from typing import Final
 
+import msgspec
 import pytest
 
-from tests.generated_package import require_generated_package
+from tests.generated_package import OPENAPI, require_generated_package
 
 require_generated_package()  # the generator imports the field types of hiveio_api
 
@@ -203,6 +206,88 @@ def test_hand_written_methods_of_models_which_are_not_generated_are_an_error(tmp
     # ACT & ASSERT
     with pytest.raises(ValueError, match=r"Models \['Missing'\] with hand-written methods are not generated"):
         add_model_methods([description], {"Missing": {"__eq__": "hiveio_api._model_methods.status_item_eq"}})
+
+
+def test_free_form_models_are_the_components_declaring_additional_properties(tmp_path: Path) -> None:
+    # ARRANGE
+    openapi = tmp_path / "openapi.json"
+    openapi.write_text(
+        json.dumps({
+            "components": {
+                "schemas": {
+                    "peer_info": {"type": "object", "additionalProperties": True},
+                    "account_default": {"type": "object", "additionalProperties": True},
+                    "strict": {"type": "object", "additionalProperties": False},
+                    "typed_map": {"type": "object", "additionalProperties": {"type": "integer"}},
+                    "plain": {"type": "object"},
+                }
+            }
+        })
+    )
+    from api_generation.free_form_models import free_form_models
+
+    # ACT & ASSERT
+    assert free_form_models(openapi) == {"PeerInfo", "Account"}
+
+
+def test_free_form_models_of_openapi_json_include_peer_info() -> None:
+    # ARRANGE
+    from api_generation.free_form_models import free_form_models
+
+    # ACT & ASSERT
+    assert {"NetworkNodePeerInfo", "NetworkNodeGetInfoResponse"} <= free_form_models(OPENAPI)
+
+
+def test_relaxed_validation_models_accept_unknown_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE
+    module = tmp_path / "network_node_api.py"
+    module.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import msgspec
+
+
+            class StrictBase(msgspec.Struct, forbid_unknown_fields=True):
+                pass
+
+
+            class PeerInfo(StrictBase, kw_only=True):
+                addr: str
+
+
+            class LongNamedResponse(
+                msgspec.Struct,
+                forbid_unknown_fields=True,
+            ):
+                peers: list[PeerInfo]
+
+
+            class Strict(msgspec.Struct, forbid_unknown_fields=True):
+                addr: str
+            """
+        )
+    )
+    from api_generation.free_form_models import allow_unknown_fields
+
+    # ACT
+    relaxed = allow_unknown_fields([module], {"PeerInfo", "LongNamedResponse", "NotGenerated"})
+
+    # ASSERT
+    assert relaxed == {"PeerInfo", "LongNamedResponse"}
+    spec = importlib.util.spec_from_file_location("relaxed_models", module)
+    assert spec is not None
+    assert spec.loader is not None
+    models = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, models)  # msgspec resolves postponed annotations in the module
+    spec.loader.exec_module(models)
+    decoded = msgspec.convert({"peers": [{"addr": "a", "new": 1}], "other": 2}, models.LongNamedResponse)
+    assert decoded.peers[0].addr == "a"
+    with pytest.raises(msgspec.ValidationError, match="unknown field `new`"):
+        msgspec.convert({"addr": "a", "new": 1}, models.Strict)
+    with pytest.raises(msgspec.ValidationError, match="unknown field `new`"):
+        msgspec.convert({"new": 1}, models.StrictBase)
 
 
 def test_root_package_lists_apis_and_exports_validation(tmp_path: Path) -> None:
