@@ -14788,7 +14788,15 @@
                                                 "core_protocol_version": 106,
                                                 "current_head_block": "05f5e3a1c2d9b5e8a6b0f1d3e4c5b6a798877665",
                                                 "current_head_block_number": 99999649,
-                                                "current_head_block_time": "2025-10-07T10:56:03"
+                                                "current_head_block_time": "2025-10-07T10:56:03",
+                                                "last_useful_data_time": "2025-10-07T10:56:03",
+                                                "last_item_exchange_time": "2025-10-07T10:56:03",
+                                                "withholding_strikes": 0,
+                                                "block_fetching_deprioritized": false,
+                                                "block_delivery_ms": 412,
+                                                "transaction_replies_backlogged": false,
+                                                "transaction_replies_refused": 0,
+                                                "transaction_fetching_demoted": false
                                             }
                                         }
                                     ]
@@ -18080,7 +18088,7 @@
             },
             "network_node_peer_info": {
                 "type": "object",
-                "description": "Free-form fc::variant_object with per-peer details built by node_impl::get_connected_peers(). Fields `fc_git_revision_*` and `platform` are present only when the peer reported them.",
+                "description": "Free-form fc::variant_object with per-peer details built by node_impl::get_connected_peers(). Fields `fc_git_revision_*` and `platform` are present only when the peer reported them, `block_delivery_ms` only when the peer's block delivery time is known.",
                 "properties": {
                     "addr": {
                         "type": "string",
@@ -18198,6 +18206,42 @@
                         "type": "string",
                         "format": "date-time",
                         "description": "Timestamp of the last block the peer is known to have (time_point_sec)."
+                    },
+                    "last_useful_data_time": {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Last time the peer delivered a block this node pushed, or when the connection became active if it has not yet (fc::time_point, serialized via time_point_sec)."
+                    },
+                    "last_item_exchange_time": {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Last time the peer relayed a block or block or transaction inventory, or asked for block ids or items; when the connection became active if it has not yet (fc::time_point, serialized via time_point_sec)."
+                    },
+                    "withholding_strikes": {
+                        "type": "integer",
+                        "x-hive-type": "Uint32t",
+                        "description": "Number of recent `item_not_available` answers to items the peer advertised and was asked for."
+                    },
+                    "block_fetching_deprioritized": {
+                        "type": "boolean",
+                        "description": "True if blocks are fetched from this peer only when no other peer has them."
+                    },
+                    "block_delivery_ms": {
+                        "type": "integer",
+                        "x-hive-type": "Int64t",
+                        "description": "Average time the peer takes to deliver a requested block, in milliseconds. Present only when a delivery time is known."
+                    },
+                    "transaction_replies_backlogged": {
+                        "type": "boolean",
+                        "description": "True if the peer answered `item_busy_message` for a transaction this node asked for; no more transactions are asked of it until it delivers one."
+                    },
+                    "transaction_replies_refused": {
+                        "$ref": "#/components/schemas/hive_int",
+                        "description": "Number of transactions the peer asked for that this node had but answered as not available (or busy), because the replies already waiting for the peer were at their limit (uint64)."
+                    },
+                    "transaction_fetching_demoted": {
+                        "type": "boolean",
+                        "description": "True if this node asks the peer for no transactions for now, because it answered `item_not_available` for transactions it advertised."
                     }
                 },
                 "additionalProperties": true
