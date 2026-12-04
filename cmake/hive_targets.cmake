@@ -84,6 +84,15 @@ MACRO( ADD_TARGET_BOOST_LIBRARIES target_name components )
 
 ENDMACRO()
 
+# Drops the library paths a find module cached for package_name, so the next FIND_PACKAGE searches
+# again with the current CMAKE_FIND_LIBRARY_SUFFIXES instead of reusing another lookup's result.
+MACRO( _HIVE_UNSET_PACKAGE_LIBRARIES package_name )
+  FOREACH( _suffix LIBRARY LIBRARY_RELEASE LIBRARY_DEBUG LIBRARIES )
+    UNSET( ${package_name}_${_suffix} CACHE )
+    UNSET( ${package_name}_${_suffix} )
+  ENDFOREACH()
+ENDMACRO()
+
 MACRO( ADD_TARGET_PACKAGE_LIBRARIES target_name _package_name use_static_libs )
 
   SET( ORIGINAL_LIB_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES} )
@@ -100,6 +109,9 @@ MACRO( ADD_TARGET_PACKAGE_LIBRARIES target_name _package_name use_static_libs )
     SET( ${package_name}_USE_STATIC_LIBS FALSE )
   ENDIF ()
 
+  # e.g. FindOpenSSL looking up a static libcrypto caches a static ZLIB_LIBRARY_RELEASE
+  _HIVE_UNSET_PACKAGE_LIBRARIES( ${package_name} )
+
   FIND_PACKAGE( ${_package_name} REQUIRED )
 
   IF (${${package_name}_FOUND})
@@ -112,14 +124,8 @@ MACRO( ADD_TARGET_PACKAGE_LIBRARIES target_name _package_name use_static_libs )
   MESSAGE ( STATUS "Detected ${_package_name} libs: ${${package_name}_LIBRARIES}" )
 
   UNSET (${package_name}_USE_STATIC_LIBS CACHE)
-  UNSET (${package_name}_LIBRARY CACHE)
-  UNSET (${package_name}_LIBRARY_RELEASE CACHE)
-  UNSET (${package_name}_LIBRARIES CACHE)
-
   UNSET (${package_name}_USE_STATIC_LIBS )
-  UNSET (${package_name}_LIBRARIES )
-  UNSET (${package_name}_LIBRARY )
-  UNSET (${package_name}_LIBRARY_RELEASE )
+  _HIVE_UNSET_PACKAGE_LIBRARIES( ${package_name} )
 
   SET( CMAKE_FIND_LIBRARY_SUFFIXES ${ORIGINAL_LIB_SUFFIXES} )
 
