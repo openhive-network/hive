@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, cast
 from api_client_generator.json_rpc import append_endpoint_results
 from api_client_generator.tidy import tidy_with_ruff
 from api_generation.common import pascal_case
-from api_generation.free_form_models import allow_unknown_fields, free_form_models
 from api_generation.generate_client import generate_client
 from api_generation.generate_description import generate_descriptions
 from api_generation.model_methods import add_model_methods
@@ -174,11 +173,6 @@ def generate_models(apis: list[str], base_directory: Path) -> None:
         if variant is PUBLIC:
             add_model_methods([*description_files, *(common_package / f"{module}.py" for module in shared.values())])
         if variant is VALIDATION:
-            relaxed = allow_unknown_fields(
-                [*description_files, *(common_package / f"{module}.py" for module in shared.values())],
-                free_form_models(openapi_json_path),
-            )
-            print(f"validation models accepting unknown fields: {', '.join(sorted(relaxed))}")
             for api, validation_file in zip(apis, description_files, strict=True):
                 append_endpoint_results(validation_file, f"{api}_description")
         tidy_with_ruff(*description_files, common_package)
