@@ -405,16 +405,55 @@ PY
     run_published_dependents_tests
 }
 
-# Installs the built wheel with the published hiveio-test-tools (and the hiveio-beekeepy it depends on) in a fresh
-# virtual environment and imports them - they import modules of hiveio_api kept only for them (deprecated aliases).
+# Prints the published dependents of hiveio-api as `name==version` requirements, one per line, at the versions locked
+# by hive-local-tools. Fails when the lock cannot be read or does not lock all of them.
+published_dependents_requirements() {
+    local lock_file="${HIVE_PROJECT_ROOT}/tests/python/hive-local-tools/poetry.lock"
+    python3 - "${lock_file}" <<'PY'
+from __future__ import annotations
+
+import sys
+import tomllib
+
+DEPENDENTS = ("hiveio-test-tools", "hiveio-wax", "hiveio-beekeepy")
+
+lock_file = sys.argv[1]
+try:
+    with open(lock_file, "rb") as file:
+        packages = tomllib.load(file).get("package", [])
+except (OSError, tomllib.TOMLDecodeError) as exception:
+    raise SystemExit(f"Cannot read {lock_file}: {exception}") from exception
+
+versions = {package.get("name"): package.get("version") for package in packages}
+missing = [name for name in DEPENDENTS if not versions.get(name)]
+if missing:
+    raise SystemExit(f"{lock_file} locks no version of: {', '.join(missing)}")
+for name in DEPENDENTS:
+    print(f"{name}=={versions[name]}")
+PY
+}
+
+# Installs the built wheel with the published hiveio-test-tools (and the hiveio-wax and hiveio-beekeepy it depends on)
+# in a fresh virtual environment and imports them - they import modules of hiveio_api kept only for them (deprecated
+# aliases). The dependents are pinned to the hive-local-tools lock: unpinned, pip takes whatever version sorts highest
+# in the registry, including old builds that do not work with the newest beekeepy.
 run_published_dependents_tests() {
     log_info "Importing published dependents of hiveio-api with the built wheel..."
+    local requirements
+    if ! requirements=$(published_dependents_requirements); then
+        log_error "Cannot read the versions of the published dependents from the hive-local-tools lock - not installing them unpinned"
+        exit 1
+    fi
+    local -a dependents
+    mapfile -t dependents <<< "${requirements}"
+    log_info "Published dependents (hive-local-tools lock): ${dependents[*]}"
+
     local venv_dir
     venv_dir=$(mktemp -d)
     python3 -m venv "${venv_dir}"
 
     # test_tools resolves pytest's own modules (`_pytest.fixtures`) when imported, so pytest has to be installed too
-    "${venv_dir}/bin/pip" install --quiet --extra-index-url "${PUBLISHED_PACKAGES_INDEX_URL}" hiveio-test-tools hiveio-beekeepy pytest
+    "${venv_dir}/bin/pip" install --quiet --extra-index-url "${PUBLISHED_PACKAGES_INDEX_URL}" "${dependents[@]}" pytest
     # the published dependents pin a released hiveio-api - replace it with the built wheel, then add its dependencies
     "${venv_dir}/bin/pip" install --quiet --force-reinstall --no-deps "${WHEEL_OUTPUT_DIR}"/*.whl
     "${venv_dir}/bin/pip" install --quiet --extra-index-url "${PUBLISHED_PACKAGES_INDEX_URL}" "${WHEEL_OUTPUT_DIR}"/*.whl
