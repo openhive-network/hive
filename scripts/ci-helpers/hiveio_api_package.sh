@@ -68,7 +68,7 @@ WHEEL_OUTPUT_DIR=""
 # Package configuration
 PACKAGE_NAME="hiveio-api"
 PACKAGE_REGISTRY_PROJECT_ID=""
-# the group registry of hive packages (hiveio-api-client, hiveio-beekeepy, hiveio-test-tools, ...) - readable anonymously
+# the group registry of hive packages (hiveio-api-client-runtime, hiveio-beekeepy, hiveio-test-tools, ...) - readable anonymously
 PUBLISHED_PACKAGES_INDEX_URL="https://gitlab.syncad.com/api/v4/groups/136/-/packages/pypi/simple"
 
 # Script options
