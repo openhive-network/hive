@@ -32,8 +32,8 @@ poetry-dynamic-versioning = { version = "1.9.1", extras = ["plugin"] }
 
 [tool.poetry.dependencies]
 python = ">=3.12,<4"
-msgspec = "^0.20.0"  # validation (hiveio_api.validation, validation models), also used by hiveio-api-client
-hiveio-api-client = {version = ">=1.7.1.post20261105045512,<2", source = "gitlab-hive"}  # base classes of clients, re-exported by hiveio_api.client
+msgspec = "^0.20.0"  # validation (hiveio_api.validation, validation models), also used by hiveio-api-client-runtime
+hiveio-api-client-runtime = {version = ">=1.7.2.dev0,<2", source = "gitlab-hive", allow-prereleases = true}  # base classes of clients, re-exported by hiveio_api.client
 
 [tool.poetry-dynamic-versioning]
 enable = true

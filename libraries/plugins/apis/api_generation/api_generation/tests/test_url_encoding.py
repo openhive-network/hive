@@ -1,4 +1,4 @@
-"""URLs of hiveio-api-client encoded and decoded by `hiveio_api.validation` (hived's dumped config holds them)."""
+"""URLs of hiveio-api-client-runtime encoded and decoded by `hiveio_api.validation` (hived's dumped config has them)."""
 
 from __future__ import annotations
 

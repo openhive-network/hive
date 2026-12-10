@@ -1,5 +1,6 @@
 """
-Values of API calls with Hive types - the `ValueCodec` hiveio_api installs in hiveio-api-client (`import hiveio_api`).
+Values of API calls with Hive types - the `ValueCodec` hiveio_api installs in hiveio-api-client-runtime
+(`import hiveio_api`).
 
 Parameters are converted by `hiveio_api._base.to_api_builtins` (public models with keys of the API, assets in the form
 of their fields, legacy ones in symbols of the network), validating Hive types (`hiveio_api.fields`, msgspec models) in

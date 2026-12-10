@@ -3,7 +3,7 @@ Encoding of Hive types to JSON by msgspec (`enc_hook`).
 
 Hive types have a fixed JSON form - they encode themselves: types of public models by `to_builtins` (`Asset`,
 `HiveDateTime`), field types unknown to msgspec by `Serializable.serialize` (`JsonString`), and URLs of
-hiveio-api-client (`HttpUrl`, `WsUrl`, `P2PUrl` - not `Serializable` since they moved out of hiveio_api) by
+hiveio-api-client-runtime (`HttpUrl`, `WsUrl`, `P2PUrl` - not `Serializable` since they moved out of hiveio_api) by
 `Url.serialize`.
 """
 
