@@ -10,11 +10,6 @@ from test_tools.exceptions import FailedToStartExecutableError
 if TYPE_CHECKING:
     from pathlib import Path
 
-# test-tools starts an offset node's clock this many seconds before `head block time - offset`
-# (see `get_relative_time_offset_from_timestamp`), while hived refuses to start when its head block
-# is more than `allow_future_time` (also 5 s) ahead of its clock. Offsets are shifted by this lead so
-# a node's clock starts exactly at `head block time - offset`, whatever its startup takes.
-_TEST_TOOLS_TIME_OFFSET_LEAD = 5
 # hived logs the reason for an early exit before its ~55-line shutdown sequence
 _STDERR_TAIL_LINES = 80
 
@@ -36,9 +31,7 @@ def _stderr_tail(stderr: Path) -> str:
 def _prepare_network_with_time_offsets(
     architecture: ttcn.NetworksArchitecture, block_log_directory_name: Path
 ) -> ttcn.NetworksBuilder:
-    time_offsets = [
-        offset - _TEST_TOOLS_TIME_OFFSET_LEAD for offset in ttcn.prepare_time_offsets(architecture.nodes_number)
-    ]
+    time_offsets = ttcn.prepare_time_offsets(architecture.nodes_number)
     capture = _BuilderCapture()
     try:
         return ttcn.run_whole_network(architecture, block_log_directory_name, time_offsets, capture)
