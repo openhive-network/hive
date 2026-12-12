@@ -40,6 +40,7 @@ from typing import (
     Any,
     ClassVar,
     Final,
+    Generic,
     Literal,
     Protocol,
     Self,
@@ -76,6 +77,12 @@ __all__ = [
 
 T = TypeVar("T")
 ModelT = TypeVar("ModelT", bound="DataclassInstance")
+# Type parameters as `TypeVar`s, not in the syntax of PEP 695 (`class C[T]`, `def f[T]`): `typing.get_type_hints()` of
+# Python 3.12.0 - 3.12.3 (e.g. Ubuntu 24.04) cannot resolve them under `from __future__ import annotations` (CPython
+# gh-114053) and raises `NameError` - for every operation of HF26 and every user of the hints of models.
+ValueT = TypeVar("ValueT")
+OperationValueT = TypeVar("OperationValueT", bound="OperationBase")
+OperationT = TypeVar("OperationT")
 
 _Converter = Callable[[object, bool], object]
 
@@ -298,7 +305,7 @@ class VirtualOperationBase(OperationBase):
 
 
 @dataclass(kw_only=True, init=False)
-class Hf26Envelope[ValueT](HiveModel):
+class Hf26Envelope(HiveModel, Generic[ValueT]):
     """
     Value of a variant in HF26 form - `{"type": "<name>", "value": {...}}`, each variant is a subclass.
 
@@ -319,10 +326,10 @@ class Hf26Envelope[ValueT](HiveModel):
         self.value = value
 
 
-def hf26_operation_of[ValueT: OperationBase, OperationT](
+def hf26_operation_of(
     value: OperationBase,
-    operations: Mapping[type[ValueT], Callable[..., OperationT]],
-    value_classes: Mapping[str, type[ValueT]],
+    operations: Mapping[type[OperationValueT], Callable[..., OperationT]],
+    value_classes: Mapping[str, type[OperationValueT]],
 ) -> OperationT:
     """
     The operation of the HF26 form with the given value of any form - used by `hiveio_api.operations.hf26_operation`.
@@ -336,9 +343,9 @@ def hf26_operation_of[ValueT: OperationBase, OperationT](
     return operations[value_class](value=_value_of_class(value, value_class))
 
 
-def legacy_operation_of[ValueT: OperationBase](
-    value: OperationBase, value_classes: Mapping[str, type[ValueT]]
-) -> tuple[str, ValueT]:
+def legacy_operation_of(
+    value: OperationBase, value_classes: Mapping[str, type[OperationValueT]]
+) -> tuple[str, OperationValueT]:
     """
     The operation of the legacy form with the given value of any form - used by `hiveio_api.operations.legacy_operation`.
 
@@ -350,7 +357,7 @@ def legacy_operation_of[ValueT: OperationBase](
     return name, _value_of_class(value, value_classes[name])
 
 
-def _value_of_class[ValueT: OperationBase](value: OperationBase, value_class: type[ValueT]) -> ValueT:
+def _value_of_class(value: OperationBase, value_class: type[OperationValueT]) -> OperationValueT:
     """The value as an instance of the class - built from its builtins when it is of the other form."""
     return value if isinstance(value, value_class) else value_class.from_builtins(value.to_builtins())
 
