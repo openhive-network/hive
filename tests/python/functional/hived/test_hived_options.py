@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import signal
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Final
@@ -9,6 +11,9 @@ from test_tools.exceptions import FailedToStartExecutableError
 
 import test_tools as tt
 from hive_local_tools.functional import connect_nodes
+
+CONCURRENT_REPLAYS: Final[int] = 4
+REPLAY_ROUNDS: Final[int] = 10
 
 
 def test_dump_config() -> None:
@@ -87,6 +92,31 @@ def test_stop_after_replay_in_load_from_snapshot(way_to_stop: dict[str, Any], bl
                 raise
 
     assert not node.is_running()
+
+
+def test_exit_before_sync_replay_exits_with_status_zero(block_log: Path) -> None:
+    # A SIGINT hived sent to itself could still be pending when its signal handlers are removed at the end of a clean
+    # shutdown, and then kill it. Concurrent replays compete for the CPU, which delays the signal handling thread and
+    # would widen that window.
+    nodes = [tt.ApiNode() for _ in range(CONCURRENT_REPLAYS)]
+    for node in nodes:
+        node.run(replay_from=block_log, exit_before_synchronization=True)
+        assert not node.is_running()
+
+    hived = str(tt.paths_to_executables.get_path_of("hived"))
+    for round_number in range(REPLAY_ROUNDS):
+        replays: list[tuple[Path, subprocess.Popen[bytes]]] = []
+        for node in nodes:
+            log = node.directory / f"exit_before_sync_replay_{round_number}.log"
+            command = [hived, "--data-dir", str(node.directory), "--exit-before-sync", "--replay-blockchain"]
+            with log.open("wb") as output:
+                replay = subprocess.Popen(command, cwd=node.directory, stdout=output, stderr=subprocess.STDOUT)
+            replays.append((log, replay))
+
+        for log, replay in replays:
+            exit_status = replay.wait(timeout=120)
+            died_by = f" (killed by {signal.Signals(-exit_status).name})" if exit_status < 0 else ""
+            assert exit_status == 0, f"round {round_number}: hived exited with {exit_status}{died_by}, see {log}"
 
 
 def test_stop_replay_at_given_block(block_log: Path, block_log_length: int) -> None:

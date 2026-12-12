@@ -95,7 +95,15 @@ int main( int argc, char** argv )
 
     BOOST_SCOPE_EXIT(&theApp, &_started_loop)
     {
-      if( theApp.quit() && _started_loop )
+      /*
+        Not quit(): it sends SIGINT to the process, and a SIGINT still pending when wait() removes
+        the signal handlers at the end of shutdown terminates the process, so a clean exit would
+        be reported as death by signal. The interrupt flag alone ends wait().
+      */
+      if( !theApp.is_interrupt_request() )
+        theApp.generate_interrupt_request();
+      theApp.wait();
+      if( theApp.is_thread_closed() && _started_loop )
         ilog("exited cleanly");
     } BOOST_SCOPE_EXIT_END
 

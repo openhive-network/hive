@@ -869,7 +869,9 @@ void chain_plugin_impl::start_write_processing()
       if( exit_at_block > 0 && exit_at_block == last_block_number )
       {
         ilog("Exiting application on user request, because requested block ${exit_at_block} reached (--exit-at-block).", (exit_at_block));
-        theApp.kill();
+        // The flag alone ends application::wait(); a SIGINT sent to ourselves could still be pending
+        // when the signal handlers are removed at the end of shutdown and kill the process.
+        theApp.generate_interrupt_request();
       }
     }
     catch (const fc::exception& e)
@@ -1737,7 +1739,7 @@ void chain_plugin_impl::work()
 
   if (good_bye)
   {
-    theApp.kill();
+    theApp.generate_interrupt_request();
     return;
   }
   else
@@ -2353,8 +2355,6 @@ void chain_plugin::plugin_startup()
   }
 
   ilog("Chain plugin initialization finished...");
-  if( get_app().is_interrupt_request() )
-    get_app().kill();
 }
 
 void chain_plugin::plugin_finalize_startup()
