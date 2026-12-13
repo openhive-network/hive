@@ -78,8 +78,6 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_01_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -149,8 +147,6 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_02_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -272,8 +268,6 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_03_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -393,8 +387,6 @@ BOOST_AUTO_TEST_CASE( multiple_feeding_threads_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -693,8 +685,6 @@ BOOST_AUTO_TEST_CASE( start_before_genesis_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -742,8 +732,6 @@ BOOST_AUTO_TEST_CASE( missing_blocks_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -820,8 +808,6 @@ BOOST_AUTO_TEST_CASE( supplemented_blocks_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -896,8 +882,6 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
 
     BOOST_SCOPE_EXIT( &preparation )
     {
-      preparation.theApp.generate_interrupt_request();
-      preparation.theApp.wait4interrupt_request();
       test::shut_down( preparation.theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -910,8 +894,6 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
     set_genesis_time( preparation.get_genesis_time() );
 
     preparation.generate_blocks( HIVE_MAX_WITNESSES * 3 ); // last 15 is reversible
-    preparation.theApp.generate_interrupt_request();
-    preparation.theApp.wait4interrupt_request();
     test::shut_down( preparation.theApp );
     preparation.db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }
@@ -921,8 +903,6 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1009,8 +989,6 @@ BOOST_AUTO_TEST_CASE( block_conflict_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1147,8 +1125,6 @@ BOOST_AUTO_TEST_CASE( block_lock_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1266,8 +1242,6 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1410,8 +1384,6 @@ BOOST_AUTO_TEST_CASE( slow_obi_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1489,8 +1461,6 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1742,8 +1712,6 @@ BOOST_AUTO_TEST_CASE( colony_pending_backpressure_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -1871,8 +1839,6 @@ BOOST_AUTO_TEST_CASE( colony_expiration_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -2046,8 +2012,6 @@ BOOST_AUTO_TEST_CASE( colony_broadcast_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -2151,8 +2115,6 @@ BOOST_AUTO_TEST_CASE( colony_no_workers_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -2220,8 +2182,6 @@ BOOST_AUTO_TEST_CASE( basic_queen_test )
 
   BOOST_SCOPE_EXIT( this_ )
   {
-    this_->theApp.generate_interrupt_request();
-    this_->theApp.wait4interrupt_request();
     test::shut_down( this_->theApp );
   } BOOST_SCOPE_EXIT_END
 
@@ -2334,8 +2294,6 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
 
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 

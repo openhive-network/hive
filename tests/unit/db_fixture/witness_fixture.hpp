@@ -302,8 +302,6 @@ public:
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 

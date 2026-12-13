@@ -85,6 +85,11 @@ namespace test
 {
   bool _push_block( hive::plugins::chain::chain_plugin& chain, const block_header& header, const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions, const fc::ecc::private_key& signer, uint32_t skip_flags = 0 );
   bool _push_block( hive::plugins::chain::chain_plugin& chain, const std::shared_ptr<full_block_type>& b, uint32_t skip_flags = 0 );
+  /**
+   * Shuts @p app down: requests the interrupt and waits until its plugins finished and
+   * its signals handler thread stopped. Use instead of application::quit(), which also sends the process a SIGINT:
+   * on a loaded host it can still be pending when the shutdown removes the signal handler, and then kills the process
+   */
   void shut_down( appbase::application& app );
 }
 
