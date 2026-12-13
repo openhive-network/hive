@@ -178,8 +178,6 @@ struct p2p_protocol_fixture : public witness_fixture
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -491,8 +489,6 @@ private:
       const fc::optional< fc::logging_config > logging_config = source.get_logging_config();
       if( logging_config )
         _source_logging_config = *logging_config;
-      source.theApp.generate_interrupt_request();
-      source.theApp.wait4interrupt_request();
       test::shut_down( source.theApp );
       source.db = nullptr;
     }
@@ -728,8 +724,6 @@ struct second_node : public witness_fixture
 
   void stop()
   {
-    theApp.generate_interrupt_request();
-    theApp.wait4interrupt_request();
     test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }
@@ -764,8 +758,6 @@ struct restartable_node : public witness_fixture
 
   void stop()
   {
-    theApp.generate_interrupt_request();
-    theApp.wait4interrupt_request();
     test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }

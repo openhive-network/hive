@@ -14,8 +14,6 @@ struct p2p_flush_delay_fixture : public witness_fixture
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
       this_->db = nullptr; // prevent fixture destructor from accessing database after it was closed
     } BOOST_SCOPE_EXIT_END

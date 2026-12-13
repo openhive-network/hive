@@ -93,8 +93,6 @@ BOOST_AUTO_TEST_CASE( inventory_limit_deferral_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
@@ -291,8 +289,6 @@ BOOST_AUTO_TEST_CASE( block_request_test )
   {
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
