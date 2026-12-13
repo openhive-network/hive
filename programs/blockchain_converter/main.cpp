@@ -49,7 +49,15 @@ int main( int argc, char** argv )
 
     BOOST_SCOPE_EXIT(&bc_converter_app)
     {
-      if( bc_converter_app.quit() )
+      /*
+        Not quit(): it sends SIGINT to the process, and a SIGINT still pending when wait() removes
+        the signal handlers at the end of shutdown terminates the process, so a clean exit would
+        be reported as death by signal. The interrupt flag alone ends wait().
+      */
+      if( !bc_converter_app.is_interrupt_request() )
+        bc_converter_app.generate_interrupt_request();
+      bc_converter_app.wait();
+      if( bc_converter_app.is_thread_closed() )
         ilog("exited cleanly");
     } BOOST_SCOPE_EXIT_END
 

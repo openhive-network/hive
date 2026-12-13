@@ -496,12 +496,12 @@ void transaction_builder::build_transaction()
     {
       elog( "Exception during building transaction: ${d} transaction: ${t}",
         ( "d", ex.to_string() )( "t", _tx ) );
-      _common.theApp.kill();
+      _common.theApp.generate_interrupt_request();
     }
     catch( ... )
     {
       elog( "Unknown exception during building transaction ${t}", ( "t", _tx ) );
-      _common.theApp.kill();
+      _common.theApp.generate_interrupt_request();
     }
     while( false );
   }
