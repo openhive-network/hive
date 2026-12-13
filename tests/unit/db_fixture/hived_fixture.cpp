@@ -41,6 +41,13 @@ hived_fixture::~hived_fixture()
   exit(1);
 }
 
+void hived_fixture::quit_app()
+{
+  if( !theApp.is_interrupt_request() )
+    theApp.generate_interrupt_request();
+  theApp.wait( true );
+}
+
 void hived_fixture::set_logging_config( const fc::optional< fc::logging_config > common_logging_config )
 {
   // If the config is filled by another hived_fixture...

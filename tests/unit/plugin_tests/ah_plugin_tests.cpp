@@ -315,7 +315,7 @@ BOOST_FIXTURE_TEST_CASE( ah_rocksdb_files_do_not_track_block_count, witness_fixt
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->theApp.quit( true );
+      this_->quit_app();
     } BOOST_SCOPE_EXIT_END
 
     const uint32_t COLONY_START = 25;
@@ -428,7 +428,7 @@ BOOST_FIXTURE_TEST_CASE( ah_rocksdb_files_do_not_track_block_count, witness_fixt
 
     _future.wait();
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );

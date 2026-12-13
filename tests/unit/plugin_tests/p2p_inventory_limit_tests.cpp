@@ -95,7 +95,7 @@ BOOST_AUTO_TEST_CASE( inventory_limit_deferral_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->theApp.quit( true );
+      this_->quit_app();
     } BOOST_SCOPE_EXIT_END
 
     // The node listens on loopback only, for the peers this test runs in-process. They hold the
@@ -273,7 +273,7 @@ BOOST_AUTO_TEST_CASE( inventory_limit_deferral_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -293,7 +293,7 @@ BOOST_AUTO_TEST_CASE( block_request_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->theApp.quit( true );
+      this_->quit_app();
     } BOOST_SCOPE_EXIT_END
 
     const std::string p2p_parameters = R"({"listen_endpoint":"127.0.0.1:0","accept_incoming_connections":true})";
@@ -383,7 +383,7 @@ BOOST_AUTO_TEST_CASE( block_request_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
