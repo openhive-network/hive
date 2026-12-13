@@ -39,13 +39,6 @@ public:
   hived_fixture( bool remove_db_files = true, bool disable_p2p = true, fc::path data_dir = fc::path() );
   virtual ~hived_fixture();
 
-  /**
-   * @brief Shuts the application down by its interrupt flag and waits for the shutdown to finish.
-   * @note  Use instead of theApp.quit(): it sends SIGINT to the process, and a SIGINT still pending
-   *        when the signal handlers are removed at the end of shutdown kills the test binary.
-   */
-  void quit_app();
-
   typedef std::vector< std::pair< std::string, std::vector< std::string > > > config_arg_override_t;
   typedef config_arg_override_t::value_type config_line_t;
   /** 
@@ -92,6 +85,7 @@ namespace test
 {
   bool _push_block( hive::plugins::chain::chain_plugin& chain, const block_header& header, const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions, const fc::ecc::private_key& signer, uint32_t skip_flags = 0 );
   bool _push_block( hive::plugins::chain::chain_plugin& chain, const std::shared_ptr<full_block_type>& b, uint32_t skip_flags = 0 );
+  void shut_down( appbase::application& app );
 }
 
 struct json_rpc_database_fixture : public hived_fixture

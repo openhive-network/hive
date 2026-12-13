@@ -41,13 +41,6 @@ hived_fixture::~hived_fixture()
   exit(1);
 }
 
-void hived_fixture::quit_app()
-{
-  if( !theApp.is_interrupt_request() )
-    theApp.generate_interrupt_request();
-  theApp.wait( true );
-}
-
 void hived_fixture::set_logging_config( const fc::optional< fc::logging_config > common_logging_config )
 {
   // If the config is filled by another hived_fixture...
@@ -396,6 +389,12 @@ bool _push_block( hive::plugins::chain::chain_plugin& chain, const std::shared_p
 {
   existing_block_flow_control block_ctrl( b );
   return chain.push_block( block_ctrl, skip_flags);
+}
+
+void shut_down( appbase::application& app )
+{
+  app.generate_interrupt_request();
+  app.wait( true );
 }
 
 } // namespace test
