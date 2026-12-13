@@ -313,8 +313,6 @@ BOOST_FIXTURE_TEST_CASE( ah_rocksdb_files_do_not_track_block_count, witness_fixt
 
     BOOST_SCOPE_EXIT( this_ )
     {
-      this_->theApp.generate_interrupt_request();
-      this_->theApp.wait4interrupt_request();
       test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
