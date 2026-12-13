@@ -156,7 +156,7 @@ void queen_plugin_impl::on_fail_apply_block( const chain::block_notification& no
   // plugin (those blocks also should not fail since they are produced from the same transactions
   // as QUEEN would, only earlier)
   elog( "Failed to apply block with QUEEN active. Closing." );
-  theApp.kill();
+  theApp.generate_interrupt_request();
 }
 
 void queen_plugin_impl::prepare_for_new_block()
@@ -165,7 +165,7 @@ void queen_plugin_impl::prepare_for_new_block()
   if( _db.head_block_time() >= _witness.get_production_data().next_slot_time )
   {
     elog( "QUEEN: internal error - wrong order of calls. Closing." );
-    theApp.kill();
+    theApp.generate_interrupt_request();
     return;
   }
 
@@ -198,7 +198,7 @@ void queen_plugin_impl::prepare_for_new_block()
       break;
     case witness::block_production_condition::low_participation:
       elog( "QUEEN: participation rate dropped below required level. Closing." );
-      theApp.kill();
+      theApp.generate_interrupt_request();
       break;
     default:
       // produced - how?! produce_in_next_slot is ( condition == produced )
@@ -210,7 +210,7 @@ void queen_plugin_impl::prepare_for_new_block()
       // exception_producing_block - only used by disabled witness plugin production loop
       elog( "QUEEN: internal error - impossible block condition detected (${c}). Closing.",
         ( "c", (int)production_data.condition ) );
-      theApp.kill();
+      theApp.generate_interrupt_request();
       break;
     }
   }
@@ -218,7 +218,7 @@ void queen_plugin_impl::prepare_for_new_block()
   if( i == HIVE_MAX_WITNESSES )
   {
     elog( "QUEEN: active schedule contains no witness that we can sign block for. Closing." );
-    theApp.kill();
+    theApp.generate_interrupt_request();
   }
 }
 

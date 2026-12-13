@@ -170,7 +170,7 @@ BOOST_AUTO_TEST_CASE( pacemaker_basic_test )
     } );
 
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     ilog( "Test done" );
   }

@@ -175,7 +175,7 @@ namespace detail {
     }
 
     if( !theApp.is_interrupt_request() )
-      theApp.kill();
+      theApp.generate_interrupt_request();
   }
 
   void block_log_conversion_plugin_impl::close()

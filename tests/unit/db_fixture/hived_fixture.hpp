@@ -39,6 +39,13 @@ public:
   hived_fixture( bool remove_db_files = true, bool disable_p2p = true, fc::path data_dir = fc::path() );
   virtual ~hived_fixture();
 
+  /**
+   * @brief Shuts the application down by its interrupt flag and waits for the shutdown to finish.
+   * @note  Use instead of theApp.quit(): it sends SIGINT to the process, and a SIGINT still pending
+   *        when the signal handlers are removed at the end of shutdown kills the test binary.
+   */
+  void quit_app();
+
   typedef std::vector< std::pair< std::string, std::vector< std::string > > > config_arg_override_t;
   typedef config_arg_override_t::value_type config_line_t;
   /** 

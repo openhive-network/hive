@@ -107,7 +107,7 @@ struct p2p_inbound_accept_fixture : public witness_fixture
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->theApp.quit( true );
+      this_->quit_app();
     } BOOST_SCOPE_EXIT_END
 
     initialize( 3, {}, { "initminer" }, { config_line_t( { "p2p-parameters", { one_slot_p2p_parameters } } ) } );
@@ -132,7 +132,7 @@ struct p2p_inbound_accept_fixture : public witness_fixture
 
     _future.wait();
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
   }

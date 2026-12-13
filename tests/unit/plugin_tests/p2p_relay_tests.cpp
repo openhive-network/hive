@@ -78,7 +78,7 @@ struct relay_node : public witness_fixture
   {
     theApp.generate_interrupt_request();
     theApp.wait4interrupt_request();
-    theApp.quit( true );
+    quit_app();
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }
 
