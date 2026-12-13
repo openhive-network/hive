@@ -304,7 +304,7 @@ public:
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize();
@@ -374,7 +374,7 @@ public:
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );

@@ -35,7 +35,7 @@ uint32_t check_colony_expiration( const hive::chain::block_read_i& block_reader,
 void check_colony_expiration_refused( witness_fixture& fixture, uint32_t expiration )
 {
   // joins the signals handler thread that initialize() started, as the other tests do
-  BOOST_SCOPE_EXIT( &fixture ) { fixture.quit_app(); } BOOST_SCOPE_EXIT_END
+  BOOST_SCOPE_EXIT( &fixture ) { test::shut_down( fixture.theApp ); } BOOST_SCOPE_EXIT_END
 
   BOOST_CHECK_EXCEPTION( fixture.initialize( 3, {}, { "initminer" }, {
       hived_fixture::config_line_t( { "plugin", { HIVE_COLONY_PLUGIN_NAME } } ),
@@ -80,7 +80,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_01_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     set_default_expiration( HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION );
@@ -135,7 +135,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_01_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -151,7 +151,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_02_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     set_default_expiration( HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION );
@@ -258,7 +258,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_02_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -274,7 +274,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_03_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     set_default_expiration( HIVE_MAX_TIME_UNTIL_SIGNATURE_EXPIRATION );
@@ -379,7 +379,7 @@ BOOST_AUTO_TEST_CASE( witness_basic_with_runtime_expiration_03_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -395,7 +395,7 @@ BOOST_AUTO_TEST_CASE( multiple_feeding_threads_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     configuration_data.min_root_comment_interval = fc::seconds( 3 * HIVE_BLOCK_INTERVAL );
@@ -675,7 +675,7 @@ BOOST_AUTO_TEST_CASE( multiple_feeding_threads_test )
     _future_03.wait();
     _future_04.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed[ FEEDER_COUNT ] );
     BOOST_REQUIRE( test_passed[ ALICE ] );
@@ -695,7 +695,7 @@ BOOST_AUTO_TEST_CASE( start_before_genesis_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( 3, { "wit1", "wit2", "wit3", "wit4", "wit5", "wit6", "wit7", "wit8", "wit9", "wita",
@@ -728,7 +728,7 @@ BOOST_AUTO_TEST_CASE( start_before_genesis_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -744,7 +744,7 @@ BOOST_AUTO_TEST_CASE( missing_blocks_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( -HIVE_MAX_WITNESSES * 2 * HIVE_BLOCK_INTERVAL,
@@ -801,7 +801,7 @@ BOOST_AUTO_TEST_CASE( missing_blocks_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -822,7 +822,7 @@ BOOST_AUTO_TEST_CASE( supplemented_blocks_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( -HIVE_MAX_WITNESSES * 2 * HIVE_BLOCK_INTERVAL,
@@ -878,7 +878,7 @@ BOOST_AUTO_TEST_CASE( supplemented_blocks_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -898,7 +898,7 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
     {
       preparation.theApp.generate_interrupt_request();
       preparation.theApp.wait4interrupt_request();
-      preparation.quit_app();
+      test::shut_down( preparation.theApp );
     } BOOST_SCOPE_EXIT_END
 
     preparation.initialize( -HIVE_MAX_WITNESSES * 3 * HIVE_BLOCK_INTERVAL,
@@ -912,7 +912,7 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
     preparation.generate_blocks( HIVE_MAX_WITNESSES * 3 ); // last 15 is reversible
     preparation.theApp.generate_interrupt_request();
     preparation.theApp.wait4interrupt_request();
-    preparation.quit_app();
+    test::shut_down( preparation.theApp );
     preparation.db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }
   FC_LOG_AND_RETHROW()
@@ -923,7 +923,7 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( 0, // already set
@@ -989,7 +989,7 @@ BOOST_FIXTURE_TEST_CASE( not_synced_start_test, restart_witness_fixture )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1011,7 +1011,7 @@ BOOST_AUTO_TEST_CASE( block_conflict_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( -HIVE_MAX_WITNESSES * 2 * HIVE_BLOCK_INTERVAL,
@@ -1129,7 +1129,7 @@ BOOST_AUTO_TEST_CASE( block_conflict_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1149,7 +1149,7 @@ BOOST_AUTO_TEST_CASE( block_lock_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( -HIVE_MAX_WITNESSES * 2 * HIVE_BLOCK_INTERVAL,
@@ -1246,7 +1246,7 @@ BOOST_AUTO_TEST_CASE( block_lock_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1268,7 +1268,7 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( -HIVE_MAX_WITNESSES * 2 * HIVE_BLOCK_INTERVAL,
@@ -1392,7 +1392,7 @@ BOOST_AUTO_TEST_CASE( block_lag_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1412,7 +1412,7 @@ BOOST_AUTO_TEST_CASE( slow_obi_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize();
@@ -1475,7 +1475,7 @@ BOOST_AUTO_TEST_CASE( slow_obi_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1491,7 +1491,7 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     configuration_data.min_root_comment_interval = fc::seconds( 3 );
@@ -1725,7 +1725,7 @@ BOOST_AUTO_TEST_CASE( colony_basic_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1744,7 +1744,7 @@ BOOST_AUTO_TEST_CASE( colony_pending_backpressure_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     const uint32_t COLONY_START = 24; // after first schedule sets block size to default 128kB
@@ -1852,7 +1852,7 @@ BOOST_AUTO_TEST_CASE( colony_pending_backpressure_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -1873,7 +1873,7 @@ BOOST_AUTO_TEST_CASE( colony_expiration_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     const uint32_t COLONY_START = 24; // after first schedule sets block size to default 128kB
@@ -2001,7 +2001,7 @@ BOOST_AUTO_TEST_CASE( colony_expiration_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -2048,7 +2048,7 @@ BOOST_AUTO_TEST_CASE( colony_broadcast_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     const uint32_t COLONY_START = 24; // colony takes only accounts older than LIB as workers
@@ -2132,7 +2132,7 @@ BOOST_AUTO_TEST_CASE( colony_broadcast_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
@@ -2153,7 +2153,7 @@ BOOST_AUTO_TEST_CASE( colony_no_workers_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     configuration_data.min_root_comment_interval = fc::seconds( 3 );
@@ -2205,7 +2205,7 @@ BOOST_AUTO_TEST_CASE( colony_no_workers_test )
     theApp.wait4interrupt_request();
     // the block that activated 'colony' should finish properly
     BOOST_REQUIRE_EQUAL( db->head_block_num(), COLONY_START );
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     ilog( "Test done" );
   }
@@ -2222,7 +2222,7 @@ BOOST_AUTO_TEST_CASE( basic_queen_test )
   {
     this_->theApp.generate_interrupt_request();
     this_->theApp.wait4interrupt_request();
-    this_->quit_app();
+    test::shut_down( this_->theApp );
   } BOOST_SCOPE_EXIT_END
 
   initialize( 1,
@@ -2317,7 +2317,7 @@ BOOST_AUTO_TEST_CASE( basic_queen_test )
 
   _future.wait();
   theApp.wait4interrupt_request();
-  quit_app();
+  test::shut_down( theApp );
   db = nullptr; // prevent fixture destructor from accessing database after it was closed
   BOOST_REQUIRE( test_passed );
   ilog( "Test done" );
@@ -2336,7 +2336,7 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
     {
       this_->theApp.generate_interrupt_request();
       this_->theApp.wait4interrupt_request();
-      this_->quit_app();
+      test::shut_down( this_->theApp );
     } BOOST_SCOPE_EXIT_END
 
     initialize( 3, {}, {}, {
@@ -2506,7 +2506,7 @@ BOOST_AUTO_TEST_CASE( colony_queen_test )
 
     _future.wait();
     theApp.wait4interrupt_request();
-    quit_app();
+    test::shut_down( theApp );
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
