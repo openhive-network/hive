@@ -65,6 +65,11 @@ namespace chain {
   using hive::protocol::block_header_extensions;
   using abstract_plugin = appbase::abstract_plugin;
 
+  /** Exit code of hived when it stops because migrating the irreversible state failed (requested by
+      hive::utilities::request_failure_exit()). Kept distinct from hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE.
+  */
+  constexpr int IRREVERSIBLE_STATE_MIGRATION_FAILED_EXIT_CODE = 79;
+
   struct prepare_snapshot_supplement_notification;
   struct load_snapshot_supplement_notification;
 
