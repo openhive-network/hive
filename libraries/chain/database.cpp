@@ -47,6 +47,8 @@
 #include <hive/chain/rc/rc_objects.hpp>
 #include <hive/chain/rc/rc_objects_multiindex.hpp>
 
+#include <hive/utilities/failure_exit.hpp>
+
 #include <fc/uint128.hpp>
 
 #include <fc/container/deque.hpp>
@@ -3386,7 +3388,7 @@ void database::migrate_irreversible_state(uint32_t old_last_irreversible)
   FC_CAPTURE_CALL_LOG_AND_RETHROW( [this]()
   {
     elog( "An error occurred during migrating an irreversible state. The node will be closed." );
-    theApp.generate_interrupt_request();
+    hive::utilities::request_failure_exit( theApp, IRREVERSIBLE_STATE_MIGRATION_FAILED_EXIT_CODE );
   }, ( new_last_irreversible )( old_last_irreversible ) )
 }
 

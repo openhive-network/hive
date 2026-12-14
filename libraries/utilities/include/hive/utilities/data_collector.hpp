@@ -4,6 +4,7 @@
 
 #include <boost/signals2.hpp>
 
+#include <atomic>
 #include <utility>
 
 namespace hive { namespace utilities {
@@ -52,12 +53,24 @@ struct statuses_signal_manager
       new_fork_signal(fork_item{block_num, block_id});
   }
 
+  /// Records exit_code unless a code was recorded before; returns whether it was recorded. See failure_exit.hpp.
+  bool record_failure_exit_code( const int exit_code )
+  {
+    int none = 0;
+    return failure_exit_code.compare_exchange_strong( none, exit_code );
+  }
+
+  /// The recorded failure exit code, 0 when none was recorded.
+  int get_failure_exit_code() const { return failure_exit_code.load(); }
+
 private:
 
   new_webserver_signal_t new_webserver_signal{};
   new_status_signal_t new_status_signal{};
   new_information_signal_t new_information_signal{};
   new_fork_signal_t new_fork_signal{};
+
+  std::atomic_int failure_exit_code{0};
 
 };
 
