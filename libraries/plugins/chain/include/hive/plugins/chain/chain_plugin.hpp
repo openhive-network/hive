@@ -25,6 +25,7 @@ class state_snapshot_provider;
     so that an orchestrator can stop restarting it. Not 2: appbase returns 1-4 for command line errors.
 */
 constexpr int STARTUP_REFUSED_EXIT_CODE = 78;
+static_assert( STARTUP_REFUSED_EXIT_CODE != hive::chain::IRREVERSIBLE_STATE_MIGRATION_FAILED_EXIT_CODE );
 
 namespace detail
 { 
