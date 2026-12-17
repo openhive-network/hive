@@ -115,7 +115,8 @@ def test_public_fields_do_not_load_validating_types() -> None:
         check=True,
     )
 
-    # ASSERT - msgspec itself is loaded by hiveio-api-client (the codec `import hiveio_api` installs), not by the fields
+    # ASSERT - msgspec itself is loaded by hiveio-api-client-runtime (the codec `import hiveio_api` installs),
+    # not by the fields
     assert result.stdout.strip() == (
         "['hiveio_api.fields', 'hiveio_api.fields.hive_constants', 'hiveio_api.fields.hive_datetime', "
         "'hiveio_api.fields.public', 'hiveio_api.fields.public._asset_info', 'hiveio_api.fields.public._assets', "

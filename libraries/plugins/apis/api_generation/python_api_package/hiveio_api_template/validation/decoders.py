@@ -2,7 +2,7 @@
 Decoding of Hive types from JSON by msgspec (`dec_hook`).
 
 Hive types have a fixed JSON form - types of hand-written models unknown to msgspec (`HiveDateTime`, `JsonString`)
-decode themselves (`Serializable.deserialize`), URLs of hiveio-api-client (`HttpUrl`, `WsUrl`, `P2PUrl` - not
+decode themselves (`Serializable.deserialize`), URLs of hiveio-api-client-runtime (`HttpUrl`, `WsUrl`, `P2PUrl` - not
 `Serializable` since they moved out of hiveio_api) are built from their serialized form. Validation models need no
 hooks - their forms (`hiveio_api.fields.validation`) are checked by msgspec itself.
 """
