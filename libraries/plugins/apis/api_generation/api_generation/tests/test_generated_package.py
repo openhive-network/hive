@@ -158,7 +158,7 @@ def test_importing_and_building_responses_does_not_load_validation_machinery() -
     # ACT
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
 
-    # ASSERT - msgspec itself is loaded by hiveio-api-client (its default codec), not by hiveio_api
+    # ASSERT - msgspec itself is loaded by hiveio-api-client-runtime (its default codec), not by hiveio_api
     assert result.stdout.strip() == "[]"
 
 
@@ -274,7 +274,8 @@ def test_infrastructure_of_clients_is_the_runtime_package_imported_when_used() -
     # ACT
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
 
-    # ASSERT - the objects of hiveio-api-client (not copies), so handles and clients of both packages work together
+    # ASSERT - the objects of hiveio-api-client-runtime (not copies), so handles and clients of both packages
+    # work together
     not_loaded, not_the_same, exported = result.stdout.splitlines()
     assert not_loaded == "[]"
     assert not_the_same == "[]"
@@ -289,7 +290,7 @@ def test_package_holds_no_copy_of_the_runtime_of_clients() -> None:
     copies = [name for name in runtime_modules if (PACKAGE_DIR / name).exists()]
     utilities = sorted(path.name for path in (PACKAGE_DIR / "_utilities").glob("*.py"))
 
-    # ASSERT - hiveio-api-client owns them, `_utilities` keeps only the deprecated alias of its lazy imports
+    # ASSERT - hiveio-api-client-runtime owns them, `_utilities` keeps only the deprecated alias of its lazy imports
     assert copies == []
     assert utilities == ["__init__.py", "smart_lazy_import.py"]
 
