@@ -360,6 +360,28 @@ struct p2p_protocol_fixture : public witness_fixture
     return peer.received_as< T >()[ before ];
   }
 
+  /**
+   * Has the node measure @p source's delivery time of @p block, which @p source advertises and is asked for: @p rival
+   * advertises the block once the request came, and @p source sends its copy @p delay after the request, but not before
+   * the node answered a current_time_request @p rival sent after its advertisement. The node handles a connection's
+   * messages in order, so by then it has the advertisement: the copy is one another peer could give. The request and
+   * the reply are polled for each millisecond, as the polling adds to the time measured
+   */
+  void measure_block_delivery( test_peer& source, fc::microseconds delay, test_peer& rival, const block_ptr& block )
+  {
+    const item_hash_t id( block->get_block_id() );
+    const fc::microseconds interval = fc::milliseconds( 1 );
+    source.ignore( fetch_items_message_type );
+    source.advertise( block_message_type, { id } );
+    BOOST_REQUIRE( wait_until( [&]() { return times_requested( source, id ) != 0; }, reply_timeout, interval ) );
+    rival.advertise( block_message_type, { id } );
+    const size_t replies = rival.count( current_time_reply_message_type );
+    rival.send( current_time_request_message( fc::time_point::now() ) );
+    BOOST_REQUIRE( wait_until( [&]() { return rival.count( current_time_reply_message_type ) > replies; }, reply_timeout, interval ) );
+    fc::sleep_until( first_request_time( source, id ) + delay );
+    source.send( block_message( block ) );
+  }
+
   /// Requires the node to close @p peer's connection with a closing_connection_message whose reason contains @p reason
   static void require_closed_with( const test_peer& peer, const std::string& reason )
   {
@@ -7251,13 +7273,11 @@ BOOST_AUTO_TEST_CASE( slow_first_block_advertiser_asked_after_a_faster_one_test 
     fast->advertise( block_message_type, { id( 7 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
     holding->answer_after( fetch_items_message_type, held_for );
-    fast->answer_after( fetch_items_message_type, answers_in );
 
     // the fast peer's time is measured: the holding peer advertises the block while its copy is on the way
-    fast->advertise( block_message_type, { id( 8 ) } );
-    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *fast, id( 8 ) ) != 0; }, reply_timeout ) );
-    holding->advertise( block_message_type, { id( 8 ) } );
+    measure_block_delivery( *fast, answers_in, *holding, chain[ 7 ] );
     BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    fast->answer_after( fetch_items_message_type, answers_in );
     BOOST_REQUIRE_EQUAL( times_requested( *holding, id( 8 ) ), 0u );
 
     for( uint32_t num = 9; num <= 13; ++num )
@@ -7320,18 +7340,16 @@ BOOST_AUTO_TEST_CASE( fast_block_source_that_never_advertises_first_stops_delayi
     auto lan = connect_live_peer( "peer answering in 2 ms that advertises blocks last", chain );
     lan->advertise( block_message_type, { id( 7 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
-    remote->answer_after( fetch_items_message_type, fc::milliseconds( 150 ) );
+    const fc::microseconds remote_answers_in = fc::milliseconds( 150 );
+    remote->answer_after( fetch_items_message_type, remote_answers_in );
 
     // each is measured: the other advertises the block while its copy is on the way
-    lan->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
-    lan->advertise( block_message_type, { id( 8 ) } );
-    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *lan, id( 8 ) ) != 0; }, reply_timeout ) );
-    remote->advertise( block_message_type, { id( 8 ) } );
+    measure_block_delivery( *lan, fc::milliseconds( 20 ), *remote, chain[ 7 ] );
     BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
-    remote->advertise( block_message_type, { id( 9 ) } );
-    BOOST_REQUIRE( wait_until( [&]() { return times_requested( *remote, id( 9 ) ) != 0; }, reply_timeout ) );
-    lan->advertise( block_message_type, { id( 9 ) } );
+    lan->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
+    measure_block_delivery( *remote, remote_answers_in, *lan, chain[ 8 ] );
     BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
+    remote->answer_after( fetch_items_message_type, remote_answers_in );
     lan->answer_after( fetch_items_message_type, fc::milliseconds( 2 ) );
     BOOST_REQUIRE_GT( peer_info( *remote )[ "block_delivery_ms" ].as_int64(),
                       GRAPHENE_NET_SLOW_BLOCK_SOURCE_FACTOR * peer_info( *lan )[ "block_delivery_ms" ].as_int64() + GRAPHENE_NET_SLOW_BLOCK_SOURCE_MARGIN_MS );
