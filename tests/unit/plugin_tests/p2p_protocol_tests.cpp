@@ -7441,12 +7441,16 @@ BOOST_AUTO_TEST_CASE( unmeasured_block_source_ranked_after_a_measured_fast_one_t
     auto fast = connect_live_peer( "peer measured fast", chain );
     fast->advertise( block_message_type, { id( 7 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 7 ), "head is " << get_block_num() );
-    // measured: another peer advertises the block while its copy is on the way
-    fast->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
+    // measured: another peer advertises the block while its copy is on the way. The copy is held until the node
+    // answered a request sent after that advertisement on the same connection, so it has the advertisement by then
+    fast->ignore( fetch_items_message_type );
     fast->advertise( block_message_type, { id( 8 ) } );
     BOOST_REQUIRE( wait_until( [&]() { return times_requested( *fast, id( 8 ) ) != 0; }, reply_timeout ) );
     withholding->advertise( block_message_type, { id( 8 ) } );
+    request< current_time_reply_message >( *withholding, current_time_request_message( fc::time_point::now() ) );
+    fast->send( block_message( chain[ 7 ] ) );
     BOOST_REQUIRE_MESSAGE( head_reaches( 8 ), "head is " << get_block_num() );
+    fast->answer_after( fetch_items_message_type, fc::milliseconds( 20 ) );
     auto unmeasured = connect_live_peer( "proven peer not measured", chain );
     unmeasured->advertise( block_message_type, { id( 9 ) } );
     BOOST_REQUIRE_MESSAGE( head_reaches( 9 ), "head is " << get_block_num() );
