@@ -44,15 +44,16 @@
 
 namespace p2p_tests {
 
-/// Polls @p condition until it holds or @p timeout passes; true if it holds
-inline bool wait_until( const std::function< bool() >& condition, fc::microseconds timeout )
+/// Polls @p condition each @p interval until it holds or @p timeout passes; true if it holds
+inline bool wait_until( const std::function< bool() >& condition, fc::microseconds timeout,
+                        fc::microseconds interval = fc::milliseconds( 20 ) )
 {
   const fc::time_point deadline = fc::time_point::now() + timeout;
   while( !condition() )
   {
     if( fc::time_point::now() >= deadline )
       return false;
-    fc::usleep( fc::milliseconds( 20 ) );
+    fc::usleep( interval );
   }
   return true;
 }
