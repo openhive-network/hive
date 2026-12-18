@@ -6,6 +6,16 @@
 
 There are two release procedures, depending on if the release is a major or minor release. Every major release (i.e. change from 1.26.x -> 1.27.0) enforces a hard fork and earlier hived versions will stop working when the hard fork is triggered. If the release is a minor release, i.e. 1.27.0 -> 1.27.1, hived versions coming from 1.27.x release line will work together, altough upgrading from one version to another may require a full replay of the hived node. Every release should have a proper tag created for it (tagging a commit in the `master` branch).
 
+### Releasing
+
+A release tag `X.Y.Z` must point to a commit whose mainnet `HIVE_BLOCKCHAIN_VERSION` is `X.Y.Z`: it is what `get_version` reports as `blockchain_version` and what witnesses broadcast as `running_version`. In `libraries/protocol/include/hive/protocol/config.hpp` that is the define under `/// Hive mainnet`, not the testnet or mirrornet one.
+
+1. Bump the mainnet `HIVE_BLOCKCHAIN_VERSION` to `X.Y.Z` in its own commit.
+2. On that commit, run `scripts/ci-helpers/check_tag_version.sh X.Y.Z`; it must pass.
+3. Tag that commit `X.Y.Z` and push the tag.
+
+The first job of every tag pipeline (`check_tag_version`) runs the same check, and the build, image, npm and PyPI jobs wait for it, so a final `X.Y.Z` tag that does not match fails before anything is published. Delete such a tag and recreate it on the bump commit. Release candidates (`X.Y.Z-suffix`) may precede the bump, since a hardfork release candidate cannot declare the new version for mainnet early: for them the check only reports a mismatch. Tags that are not versions are not checked.
+
 ### Feature Branches
 
 All changes should be developed in their own branch. These branches should branch off `develop` and then be merged back into the actual head of the `develop` branch when the given feature implementation is ready. The naming scheme we use is the issue number, then a dash, followed by a shorthand description of the issue. For example, issue 22 is to allow the removal of an upvote. Branch `22-undo-vote` was used to develop the patch for this issue. If a branch is being developed by a single programmer, we often prefix the branch name with the programmer's initials.
