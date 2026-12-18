@@ -29,6 +29,16 @@ Regular (non-AIDEV) merge requests follow `doc/git-guidelines.md`. On the AIDEV 
 
 In text that goes to GitLab (issues, merge requests, notes, commit messages), a bare `#123` links issue 123 and `!123` links merge request 123. Use them only for real references; write block numbers as `b#123`.
 
+## Releasing
+
+Before creating a release tag `X.Y.Z` (see `doc/git-guidelines.md`, "Releasing"):
+
+1. Bump the mainnet `HIVE_BLOCKCHAIN_VERSION` in `libraries/protocol/include/hive/protocol/config.hpp` (the define under `/// Hive mainnet`, not testnet or mirrornet) to `X.Y.Z`, in its own commit.
+2. On that commit run `scripts/ci-helpers/check_tag_version.sh X.Y.Z`; it must pass.
+3. Tag that commit.
+
+The tag pipeline's first job, `check_tag_version`, repeats the check and fails a mismatching final `X.Y.Z` tag before anything is built or published; `X.Y.Z-suffix` tags only report a mismatch.
+
 ## Build Commands
 
 ### Building from Source (Ubuntu 24.04 LTS)
