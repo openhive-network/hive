@@ -809,4 +809,4 @@ typing-extensions = ">=4.12.0"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14,<4"
-content-hash = "35824a3f738df9096ef9ec9cb3e846fbc408456d14f580bbc8b6061b5a5870c1"
+content-hash = "d5994b3858d119ceee3be865f4f80fdf226de92655e5feca6d72f46835dbf4f8"
