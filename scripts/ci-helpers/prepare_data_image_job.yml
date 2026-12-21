@@ -65,6 +65,11 @@ include:
       #     - Small gap: use cached image (skip)
       #     - Medium gap: re-tag cached image to current commit
       #     - Large gap: force rebuild (fail-safe)
+      #
+      # The cached image is looked up as develop-<sha> before <sha> (reusable_image_utils.sh), and develop
+      # pipelines create develop-<sha> for the image of their last source commit: the registry cleanup keeps
+      # develop-.+ tags but deletes bare <sha> tags after 7 days, which would leave reusing pipelines and their
+      # test jobs with a tag that may vanish under them.
 
       set -euo pipefail
 
@@ -87,13 +92,10 @@ include:
       curl -fsSL "$SCRIPT_URL" -o /tmp/smart-image-build.sh
       chmod +x /tmp/smart-image-build.sh
 
-      # Fetch helper scripts
+      # shellcheck source=reusable_image_utils.sh
+      source "$SCRIPTS_PATH/ci-helpers/reusable_image_utils.sh"
       CI_SCRIPTS_DIR="/tmp/common-ci-scripts"
-      mkdir -p "$CI_SCRIPTS_DIR"
-      for script in find-last-source-commit.sh get-cached-image.sh; do
-        curl -fsSL "${COMMON_CI_URL}/-/raw/${COMMON_CI_REF}/scripts/bash/$script" -o "$CI_SCRIPTS_DIR/$script"
-        chmod +x "$CI_SCRIPTS_DIR/$script"
-      done
+      fetch_common_ci_scripts
 
       echo -e "\e[0Ksection_end:$(date +%s):smart_build_setup\r\e[0K"
 
@@ -101,58 +103,27 @@ include:
       # Step 1: Find last source commit and check for cached image
       # =========================================================================
 
-      # Get source patterns from single source of truth
-      SOURCE_PATTERNS=$("$SCRIPTS_PATH/ci-helpers/source-patterns.sh")
-
-      # tests/unit/ holds C++ sources compiled into the chain_test and plugin_test binaries,
-      # which ship inside the testnet image. Leaving them out here means a commit that only
-      # changes unit tests reuses an image built before them, and the pipeline then reports
-      # success having never compiled or run the changed tests. skip_rules.yml already counts
-      # tests/unit/ as source for the same reason; this keeps the image cache consistent with it.
-      # Added here rather than in source-patterns.sh so that mainnet builds, which carry no test
-      # binaries, and downstream consumers looking up plain hived images are left alone.
-      if [[ "$HIVE_NETWORK_TYPE" == "testnet" ]]; then
-        SOURCE_PATTERNS="${SOURCE_PATTERNS},tests/unit/"
-      fi
-
-      # Find the last commit that changed source files
-      IFS=',' read -ra PATTERN_ARRAY <<< "$SOURCE_PATTERNS"
-      LAST_SOURCE_COMMIT=$("$CI_SCRIPTS_DIR/find-last-source-commit.sh" --dir="$SUBMODULE_DIR" --full --quiet "${PATTERN_ARRAY[@]}")
-      LAST_SOURCE_SHORT=$("$CI_SCRIPTS_DIR/find-last-source-commit.sh" --dir="$SUBMODULE_DIR" --quiet "${PATTERN_ARRAY[@]}")
+      SOURCE_PATTERNS=$(image_source_patterns "$HIVE_NETWORK_TYPE")
+      LAST_SOURCE_COMMIT=$(last_source_commit "$SUBMODULE_DIR" "$HIVE_NETWORK_TYPE" --full)
+      LAST_SOURCE_SHORT=$(last_source_commit "$SUBMODULE_DIR" "$HIVE_NETWORK_TYPE")
 
       echo "Last source commit: $LAST_SOURCE_COMMIT (short: $LAST_SOURCE_SHORT)"
       echo "Current commit: $CI_COMMIT_SHA (short: $CI_COMMIT_SHORT_SHA)"
 
-      # Build image path based on network type
-      if [[ "$HIVE_NETWORK_TYPE" == "testnet" ]]; then
-        IMAGE_SUBPATH="testnet"
-        IMAGE_REGISTRY="registry.gitlab.syncad.com/hive/hive/testnet"
-      elif [[ "$HIVE_NETWORK_TYPE" == "mirrornet" ]]; then
-        IMAGE_SUBPATH="mirrornet"
-        IMAGE_REGISTRY="registry.gitlab.syncad.com/hive/hive/mirrornet"
-      else
-        IMAGE_SUBPATH=""
-        IMAGE_REGISTRY="registry.gitlab.syncad.com/hive/hive"
-      fi
+      IMAGE_REGISTRY=$(image_repository "registry.gitlab.syncad.com/hive/hive" "$HIVE_NETWORK_TYPE")
+      IMAGE_SUBPATH="${IMAGE_REGISTRY#registry.gitlab.syncad.com/hive/hive}"
+      IMAGE_SUBPATH="${IMAGE_SUBPATH#/}"
 
       # Login to registry
       echo "$REGISTRY_PASS" | docker login -u "$REGISTRY_USER" registry.gitlab.syncad.com --password-stdin
 
-      # Check if cached image exists for the last source commit
-      CACHE_ENV=$(mktemp)
-      if [[ -n "$IMAGE_SUBPATH" ]]; then
-        "$CI_SCRIPTS_DIR/get-cached-image.sh" --commit="$LAST_SOURCE_SHORT" \
-          --registry="registry.gitlab.syncad.com/hive/hive" --image="$IMAGE_SUBPATH" \
-          --output="$CACHE_ENV" --quiet || true
-      else
-        "$CI_SCRIPTS_DIR/get-cached-image.sh" --commit="$LAST_SOURCE_SHORT" \
-          --registry="registry.gitlab.syncad.com/hive/hive" \
-          --output="$CACHE_ENV" --quiet || true
-      fi
-      source "$CACHE_ENV"
-      rm -f "$CACHE_ENV"
-
+      # Check if a cached image exists for the last source commit
+      CACHE_HIT=false
       CACHED_IMAGE_NAME="${IMAGE_REGISTRY}:${LAST_SOURCE_SHORT}"
+      if REUSABLE_IMAGE_NAME=$(resolve_reusable_image "$IMAGE_REGISTRY" "$LAST_SOURCE_SHORT"); then
+        CACHE_HIT=true
+        CACHED_IMAGE_NAME="$REUSABLE_IMAGE_NAME"
+      fi
       echo "Cache check: CACHE_HIT=${CACHE_HIT:-false}, CACHED_IMAGE_NAME=$CACHED_IMAGE_NAME"
 
       # =========================================================================
@@ -240,7 +211,7 @@ include:
           echo "HIVED_IMAGE_NAME=$CACHED_IMAGE_NAME" > docker_image_name.env
           echo "HIVED_INSTANCE=$CACHED_IMAGE_NAME" >> docker_image_name.env
           echo "HIVED_REGISTRY_PATH=$IMAGE_REGISTRY" >> docker_image_name.env
-          echo "HIVED_REGISTRY_TAG=$LAST_SOURCE_SHORT" >> docker_image_name.env
+          echo "HIVED_REGISTRY_TAG=${CACHED_IMAGE_NAME##*:}" >> docker_image_name.env
           echo "HIVED_COMMIT=$LAST_SOURCE_COMMIT" >> docker_image_name.env
           echo "BUILD_ACTION=skip" >> docker_image_name.env
           ;;
@@ -252,7 +223,23 @@ include:
       esac
 
       # =========================================================================
-      # Step 4: Finalize
+      # Step 4: Keep develop's image of its last source commit
+      # =========================================================================
+
+      # Whatever the action, the image named in the dotenv holds the build of the last source commit.
+      if [[ "${CI_COMMIT_BRANCH:-}" == "develop" ]]; then
+        DEVELOP_IMAGE_NAME="${IMAGE_REGISTRY}:${DEVELOP_TAG_PREFIX}${LAST_SOURCE_SHORT}"
+        if docker manifest inspect "$DEVELOP_IMAGE_NAME" >/dev/null 2>&1; then
+          echo "$DEVELOP_IMAGE_NAME already exists"
+        else
+          BUILT_IMAGE_NAME=$(sed -n 's/^HIVED_IMAGE_NAME=//p' docker_image_name.env)
+          echo "Tagging $BUILT_IMAGE_NAME as $DEVELOP_IMAGE_NAME"
+          docker buildx imagetools create -t "$DEVELOP_IMAGE_NAME" "$BUILT_IMAGE_NAME"
+        fi
+      fi
+
+      # =========================================================================
+      # Step 5: Finalize
       # =========================================================================
 
       chmod -Rc a+rwx "$BINARY_CACHE_PATH"

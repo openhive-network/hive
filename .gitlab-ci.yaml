@@ -56,6 +56,11 @@ variables:
   # detection, the static linking check and the multiarch (cross) builds stand down; nothing else changes.
   HIVE_BUILD_SHARED_LIBS: "OFF"
 
+  # develop-<sha> tags of the hived images (kept by the registry cleanup policy) older than this many days are deleted
+  # by prune_develop_images; set DEVELOP_IMAGE_PRUNE_DRY_RUN to "true" to only list them
+  DEVELOP_IMAGE_MAX_AGE_DAYS: "60"
+  DEVELOP_IMAGE_PRUNE_DRY_RUN: "false"
+
   # Set to "true" to run poetry update and test with latest dependency versions
   TEST_WITH_LATEST_DEPENDENCIES: "false"
   STATIC_ANALYSIS_WITH_LATEST_DEPENDENCIES: "false"
@@ -205,6 +210,29 @@ cleanup_old_hived_cache:
     - data-cache-storage
     - $RUNNER_TRUST
 
+# develop pipelines tag the hived images of their last source commit develop-<sha> (prepare_data_image_job.yml), which
+# the registry cleanup policy keeps: expire them here, never the tags of develop's current last source commits.
+# The image builder token deletes the tags, as in delete-image.sh (CI_JOB_TOKEN cannot).
+prune_develop_images:
+  stage: cleanup
+  image: alpine:latest
+  needs: []
+  allow_failure: true  # Expiring old tags must not fail develop; a failure still shows as a warning
+  variables:
+    GIT_SUBMODULE_STRATEGY: "none"
+    REGISTRY_PASS: $HIVED_CI_IMGBUILDER_PASSWORD
+  rules:
+    - if: $HIVE_BUILD_SHARED_LIBS == "ON"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "develop"
+  before_script:
+    - apk add --no-cache bash coreutils curl git jq
+    - git config --global --add safe.directory '*'
+  script:
+    - ./scripts/ci-helpers/prune_develop_images.sh
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
 
 testnet_node_build:
   extends:

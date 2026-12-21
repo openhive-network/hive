@@ -4,13 +4,17 @@
 # Usage: Called by quick_test_setup CI job when QUICK_TEST=true
 #
 # Environment Variables:
-#   QUICK_TEST_BINARY_COMMIT - Specific commit to use (optional, auto-detected if not set)
+#   QUICK_TEST_BINARY_COMMIT - Specific commit to use (optional; by default the last commit of the checkout
+#                              that changed the testnet image's sources, as testnet_node_build would reuse)
 #   QUICK_TEST_JOBS          - Additional jobs to run (comma-separated, e.g., "test_tools_tests")
 #   QUICK_TEST_BLOCK_LOG_IMAGE - Test block log image for test_tools_tests (required if running that job)
 
 set -euo pipefail
 
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
+
+# shellcheck source=./reusable_image_utils.sh
+source "$SCRIPTPATH/reusable_image_utils.sh"
 
 # JSON parsing helper (works without jq or Python, uses grep/sed)
 json_extract_first_sha() {
@@ -80,61 +84,52 @@ get_latest_testnet_tag() {
     fi
 }
 
-# Determine which commit to use for binaries
-resolve_binary_commit() {
+# Determine which image to take the binaries from
+resolve_binary_image() {
+    local repository="${REGISTRY}/testnet"
     local commit=""
+    local image=""
 
     if [[ -n "${QUICK_TEST_BINARY_COMMIT:-}" ]]; then
         commit="$QUICK_TEST_BINARY_COMMIT"
         echo "Using provided commit: $commit" >&2
     else
-        echo "Auto-detecting latest testnet image from registry..." >&2
-        commit=$(get_latest_testnet_tag)
+        commit=$(last_source_commit "${CI_PROJECT_DIR:-$(pwd)}" testnet)
+        echo "Last commit changing the testnet image's sources: $commit" >&2
+    fi
 
-        if [[ -n "$commit" ]]; then
-            echo "Found testnet image tag: $commit" >&2
+    if image=$(resolve_reusable_image "$repository" "$commit"); then
+        echo "$image"
+        return
+    fi
+
+    # A manual quick test may run binaries of another commit; a tests-only pipeline (TESTS_ONLY) must not, and
+    # detect_changes enables it only when the image of the last source commit exists.
+    if [[ -z "${QUICK_TEST_BINARY_COMMIT:-}" && "${QUICK_TEST:-false}" == "true" ]]; then
+        echo "WARNING: no testnet image of $commit, auto-detecting a testnet image from the registry..." >&2
+        local tag
+        tag=$(get_latest_testnet_tag)
+        if [[ -n "$tag" ]]; then
+            echo "Found testnet image tag: $tag" >&2
+            echo "${repository}:${tag}"
+            return
         fi
     fi
 
-    if [[ -z "$commit" ]]; then
-        echo "ERROR: Could not find any testnet images in registry."
-        echo "Please specify QUICK_TEST_BINARY_COMMIT manually, or run a full pipeline first."
-        echo ""
-        echo "To find available commits, run: ./scripts/ci-helpers/list-hive-binaries.sh"
-        exit 1
-    fi
-
-    echo "$commit"
+    echo "ERROR: No testnet image of commit $commit in the registry (looked for ${DEVELOP_TAG_PREFIX}$commit and $commit)." >&2
+    echo "It may have been cleaned up from the registry. Run the pipeline with FORCE_FULL_PIPELINE=true to rebuild it," >&2
+    echo "or specify QUICK_TEST_BINARY_COMMIT manually." >&2
+    echo "" >&2
+    echo "To find available commits, run: ./scripts/ci-helpers/list-hive-binaries.sh" >&2
+    exit 1
 }
 
 # Extract binaries from Docker image
 extract_binaries() {
-    local commit="$1"
-    local image="${REGISTRY}/testnet:${commit}"
+    local image="$1"
 
     echo ""
     echo "=== Retrieving binaries from $image ==="
-
-    # Login to registry if credentials available
-    local registry_pass="${REGISTRY_PASS:-${HIVED_CI_IMGBUILDER_PASSWORD:-}}"
-    local registry_user="${REGISTRY_USER:-${HIVED_CI_IMGBUILDER_USER:-gitlab-ci-token}}"
-    if [[ -n "$registry_pass" ]]; then
-        echo "$registry_pass" | \
-            docker login -u "$registry_user" "${REGISTRY%%/*}" --password-stdin 2>/dev/null || true
-    fi
-
-    # Check if image exists
-    if ! docker manifest inspect "$image" >/dev/null 2>&1; then
-        echo "ERROR: Image not found: $image"
-        echo ""
-        echo "This could mean:"
-        echo "  1. The commit $commit never had a successful testnet build"
-        echo "  2. The image was cleaned up from the registry"
-        echo ""
-        echo "Try a different commit with: QUICK_TEST_BINARY_COMMIT=<sha>"
-        echo "To list available commits: ./scripts/ci-helpers/list-hive-binaries.sh"
-        exit 1
-    fi
 
     # Create output directory
     mkdir -p "$BINARY_PATH"
@@ -167,22 +162,32 @@ EOF
 }
 
 # Main
-BINARY_COMMIT=$(resolve_binary_commit)
+# Login to registry if credentials available
+registry_pass="${REGISTRY_PASS:-${HIVED_CI_IMGBUILDER_PASSWORD:-}}"
+registry_user="${REGISTRY_USER:-${HIVED_CI_IMGBUILDER_USER:-gitlab-ci-token}}"
+if [[ -n "$registry_pass" ]]; then
+    echo "$registry_pass" | \
+        docker login -u "$registry_user" "${REGISTRY%%/*}" --password-stdin 2>/dev/null || true
+fi
+
+BINARY_IMAGE=$(resolve_binary_image)
+BINARY_COMMIT="${BINARY_IMAGE##*:}"
+BINARY_COMMIT="${BINARY_COMMIT#"$DEVELOP_TAG_PREFIX"}"
 
 # Export resolved commit for downstream jobs
 if [[ -n "${CI_PROJECT_DIR:-}" ]]; then
     echo "QUICK_TEST_RESOLVED_COMMIT=$BINARY_COMMIT" > "${CI_PROJECT_DIR}/quick_test.env"
     # The image the binaries come from, for jobs that run the testnet image instead of its binaries
-    echo "HIVED_IMAGE_NAME=${REGISTRY}/testnet:${BINARY_COMMIT}" >> "${CI_PROJECT_DIR}/quick_test.env"
+    echo "HIVED_IMAGE_NAME=${BINARY_IMAGE}" >> "${CI_PROJECT_DIR}/quick_test.env"
     echo ""
     echo "Resolved commit exported to quick_test.env: $BINARY_COMMIT"
 fi
 
-extract_binaries "$BINARY_COMMIT"
+extract_binaries "$BINARY_IMAGE"
 
 echo ""
 echo "=== Quick Test Setup Complete ==="
-echo "Binary commit: $BINARY_COMMIT"
+echo "Binary image: $BINARY_IMAGE"
 echo "Binary path: $BINARY_PATH"
 echo ""
 echo "Ready to run unit tests with pre-built binaries."
