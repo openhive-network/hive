@@ -118,7 +118,7 @@ IFS=',' read -ra SOURCE_PATTERNS <<< "$("$SCRIPTPATH/source-patterns.sh")"
 # Testnet images ship the chain_test/plugin_test binaries compiled from tests/unit/,
 # so those sources must be part of the cache key or a unit-test-only change reuses an
 # image built before it and the pipeline never runs the changed tests. Mirrors the
-# same append in prepare_data_image_job.yml (mainnet images carry no test binaries).
+# same append in reusable_image_utils.sh (mainnet images carry no test binaries).
 if [[ "${NETWORK_TYPE:-}" == testnet* ]]; then
     SOURCE_PATTERNS+=("tests/unit/")
 fi
