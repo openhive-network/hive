@@ -9,8 +9,12 @@
 #      wheel differs from it and runs generator tests (no build)
 #   4. If not: generates package, runs generator tests, builds wheel, runs package tests, and deploys to registry
 #
+# A pipeline of a protected tag that can generate the package (--operations-description) always takes path 4: the
+# wheel of a release is built from its tag, because any pipeline, of any branch, may have put that version in the
+# registry before.
+#
 # The build_wheel.env artifact is always created with the resolved version.
-# When the version exists in the registry, the build is skipped.
+# When the version exists in the registry, the build is skipped (except on a protected tag, above).
 # In CI (CI set) a version marked dirty - tracked files modified in the work tree - fails the job.
 #
 # Usage:
@@ -35,6 +39,8 @@
 # Environment variables (GitLab CI):
 #   CI_API_V4_URL               GitLab API URL (required for registry operations)
 #   CI_JOB_TOKEN                GitLab CI job token (required for registry operations)
+#   CI_COMMIT_TAG,              a protected tag (both set, the latter to "true") is always built, see above
+#   CI_COMMIT_REF_PROTECTED
 #
 # Output:
 #   - Generated package:  ${API_GENERATION_DIR}/python_api_package/
@@ -95,7 +101,7 @@ log_error()   { echo -e "${TXT_RED}$*${TXT_CLEAR}"; }
 
 # Prints usage information extracted from script header comments.
 show_help() {
-    head -53 "$0" | grep -E '^#' | sed 's/^# \?//'
+    head -59 "$0" | grep -E '^#' | sed 's/^# \?//'
     exit 0
 }
 
@@ -147,6 +153,14 @@ has_registry_access() {
     [[ -n "${CI_API_V4_URL:-}" ]] && \
     [[ -n "${CI_JOB_TOKEN:-}" ]] && \
     [[ -n "${PACKAGE_REGISTRY_PROJECT_ID:-}" ]]
+}
+
+# Returns 0 in a pipeline of a protected tag that can generate the package. Its wheel is the release: it must come
+# from this commit and this job, while a wheel of the same version in the registry may come from any pipeline.
+builds_release_from_its_tag() {
+    [[ -n "${CI_COMMIT_TAG:-}" ]] && \
+    [[ "${CI_COMMIT_REF_PROTECTED:-}" == "true" ]] && \
+    [[ -n "${OPT_OPERATIONS_DESCRIPTION}" ]]
 }
 
 # Returns the GitLab API base URL for package operations.
@@ -519,6 +533,11 @@ try_download_existing_package() {
 
     if [[ -n "${OPT_SKIP_REGISTRY_CHECK}" ]]; then
         log_info "Registry check skipped (--skip-registry-check)"
+        return 1
+    fi
+
+    if builds_release_from_its_tag; then
+        log_info "Protected tag ${CI_COMMIT_TAG}: the wheel is built here, not taken from the registry"
         return 1
     fi
 

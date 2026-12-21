@@ -19,6 +19,7 @@
 #   3. If exists: downloads the wheel and, given OPERATIONS_DESCRIPTION, generates the package, fails when the
 #      wheel differs from it and runs generator tests (no build)
 #   4. If not: generates package, runs generator tests, builds wheel, runs package tests, and deploys to registry
+# On a protected tag, given OPERATIONS_DESCRIPTION, it always builds (4): the wheel of a release comes from its tag.
 #
 # Downstream test jobs install hiveio-api from registry using WHEEL_BUILD_VERSION.
 #
