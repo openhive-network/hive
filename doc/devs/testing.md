@@ -90,4 +90,4 @@ To list recent testnet images available for Quick Test:
 
 - Binaries must exist in the registry from a previous successful pipeline
 - If your changes affect hived behavior, results may not reflect current code
-- Auto-detection uses the most recent testnet image tag
+- Auto-detection uses the testnet image of the last commit that changed its sources (tagged `develop-<sha>` or `<sha>`); a manual Quick Test falls back to some other testnet image in the registry when that one is missing
