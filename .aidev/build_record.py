@@ -24,6 +24,7 @@ writing its header first when TSV is empty or missing.
 from __future__ import annotations
 
 import argparse
+import operator
 import os
 import sys
 
@@ -76,9 +77,8 @@ def phases(lines: list[str], wall_ms: int, jobs: int, build_dir: str) -> dict[st
     edges = [(start, end, _kind(output, build_dir)) for start, end, output in _edges(lines)]
     events: list[tuple[int, int, str]] = []
     for start, end, kind in edges:
-        events.append((start, 1, kind))
-        events.append((end, -1, kind))
-    events.sort(key=lambda e: (e[0], e[1]))
+        events.extend(((start, 1, kind), (end, -1, kind)))
+    events.sort(key=operator.itemgetter(0, 1))
     running = {"compile": 0, "link": 0, "other": 0}
     spent = {"compile": 0, "link": 0, "other": 0}
     full_width = 0
