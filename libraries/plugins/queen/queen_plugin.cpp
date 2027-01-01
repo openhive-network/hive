@@ -207,6 +207,7 @@ void queen_plugin_impl::prepare_for_new_block()
       // not_time_yet - only used by disabled witness plugin production loop
       // lag - only used by disabled witness plugin production loop
       // wait_for_genesis - only used by disabled witness plugin production loop
+      // wait_for_write_processing - only used by disabled witness plugin production loop
       // exception_producing_block - only used by disabled witness plugin production loop
       elog( "QUEEN: internal error - impossible block condition detected (${c}). Closing.",
         ( "c", (int)production_data.condition ) );

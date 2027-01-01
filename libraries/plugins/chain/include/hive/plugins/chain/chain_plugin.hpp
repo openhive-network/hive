@@ -166,6 +166,9 @@ public:
 
   void finish_request();
   bool is_finished_write_processing() const;
+  /// true once the writer thread has been started (stays true after it finishes); is_finished_write_processing()
+  /// is also true before that, so only both together mean write processing has ended
+  bool is_write_processing_started() const;
 
   /// The bytes of transactions pending as of the end of the last write queue item; safe to call without a lock from any thread
   uint64_t get_published_pending_transactions_size() const;
