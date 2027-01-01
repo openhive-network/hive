@@ -27,7 +27,6 @@
 #include <graphene/net/core_messages.hpp>
 #include <graphene/net/message.hpp>
 #include <hive/chain/full_block.hpp>
-#include <hive/chain/blockchain_worker_thread_pool.hpp>
 
 #include <hive/siphash/siphash.hpp>
 
@@ -282,7 +281,7 @@ namespace graphene { namespace net {
     memcpy(data.data() + uncompressed_data.raw_size, &msg.full_block->get_block_id(), sizeof(block_id_type));
   }
 
-  block_message message::as_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const
+  block_message message::as_block_message() const
   {
     try {
       FC_ASSERT(msg_type == block_message::type);
@@ -305,9 +304,9 @@ namespace graphene { namespace net {
       // out of the block data itself, so we can just ignore it instead of unpacking it
       // memcpy(&message.block_id, data.data() + uncompressed_block.raw_size, sizeof(block_id_type));
 
-      // begin processing the block in the worker threads
+      // not given to the worker threads here: node_impl::process_block_message() does it once it found
+      // the block was requested
       std::shared_ptr<full_block_type> full_block = full_block_type::create_from_uncompressed_block_data(std::move(uncompressed_block.raw_bytes), uncompressed_block.raw_size);
-      thread_pool.enqueue_work(full_block, hive::chain::blockchain_worker_thread_pool::data_source_type::block_received_from_p2p);
 
       return block_message(full_block);
     } FC_RETHROW_EXCEPTIONS(warn, "error unpacking network message as a block_message");
@@ -337,7 +336,7 @@ namespace graphene { namespace net {
     size = data.size();
   }
 
-  compressed_block_message message::as_compressed_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const
+  compressed_block_message message::as_compressed_block_message() const
   {
     try {
       FC_ASSERT(msg_type == compressed_block_message::type);
@@ -358,11 +357,11 @@ namespace graphene { namespace net {
       std::unique_ptr<char[]> compressed_data_bytes(new char[compressed_data_size]);
       memcpy(compressed_data_bytes.get(), &data[COMPRESSED_BLOCK_COMPRESSION_METADATA_SIZE], compressed_data_size);
 
-      // begin processing the block in the worker threads
+      // not given to the worker threads here: node_impl::process_block_message() does it once it found
+      // the block was requested
       std::shared_ptr<full_block_type> full_block = full_block_type::create_from_compressed_block_data(std::move(compressed_data_bytes), 
                                                                                                        compressed_data_size, 
                                                                                                        block_attributes);
-      thread_pool.enqueue_work(full_block, hive::chain::blockchain_worker_thread_pool::data_source_type::block_received_from_p2p);
 
       return compressed_block_message(full_block);
     } FC_RETHROW_EXCEPTIONS(warn, "error unpacking network message as a compressed_block_message");
