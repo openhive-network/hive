@@ -2999,7 +2999,7 @@ BOOST_AUTO_TEST_CASE( fetch_blocks_test )
     connect_active( *old );
     old->send( fetch_items_message( block_message_type, { block_id( 2 ) } ) );
     BOOST_REQUIRE( old->wait_for( block_message_type, reply_timeout ) );
-    const block_message delivered = old->received( block_message_type ).front().msg.as_block_message( *thread_pool );
+    const block_message delivered = old->received( block_message_type ).front().msg.as_block_message();
     BOOST_CHECK( delivered.full_block->get_block_id() == block_id( 2 ) );
     BOOST_CHECK_EQUAL( old->count( compressed_block_message_type ), 0u );
 
@@ -3383,6 +3383,49 @@ BOOST_AUTO_TEST_CASE( unrequested_block_test )
     connect_active( *peer );
     peer->send( block_message( chain[ 0 ] ) );
     require_closed_with( *peer, "You sent me a block that I didn't ask for" );
+  } );
+}
+
+/// Neither form of an unrequested block holding a signed transaction gets its transaction pre-processed: with the
+/// worker threads recovering the signatures of block transactions, none is recovered for it
+BOOST_AUTO_TEST_CASE( unrequested_block_transactions_not_preprocessed_test )
+{
+  const std::vector< block_ptr > chain = generate_chain( 1 );
+  start_node();
+  thread_pool->set_p2p_force_validate();
+  run( [&]()
+  {
+    const auto with_transfer = [&]( const std::string& memo )
+    {
+      const full_transaction_ptr transfer = build_transfer( HIVE_INIT_MINER_NAME, HIVE_NULL_ACCOUNT, ASSET( "0.001 TESTS" ), memo,
+                                                            get_default_expiration() );
+      BOOST_REQUIRE_EQUAL( transfer->get_transaction().signatures.size(), 1u );
+      return hive::chain::full_block_type::create_from_block_header_and_transactions( chain[ 0 ]->get_block_header(), { transfer },
+                                                                                       &init_account_priv_key );
+    };
+    const block_ptr plain = with_transfer( "plain" );
+    const block_ptr compressed = with_transfer( "compressed" );
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+
+    auto plain_peer = make_peer( "pushy plain peer" );
+    connect_active( *plain_peer );
+    plain_peer->send( block_message( plain ) );
+    require_closed_with( *plain_peer, "You sent me a block that I didn't ask for" );
+
+    auto compressed_peer = make_peer( "pushy compressed peer" );
+    connect_active( *compressed_peer );
+    compressed_peer->send( message( compressed->get_compressed_block() ) );
+    require_closed_with( *compressed_peer, "You sent me a block that I didn't ask for" );
+
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+
+    // the same signature is recovered for a copy of the transaction, so the count would show one
+    const full_transaction_ptr copy = hive::chain::full_transaction_type::create_from_serialized_transaction(
+      plain->get_full_transactions().front()->get_serialized_transaction().begin,
+      plain->get_full_transactions().front()->get_transaction_size(), false );
+    copy->get_signature_keys();
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before + 1 );
   } );
 }
 
@@ -4976,6 +5019,79 @@ BOOST_AUTO_TEST_CASE( malformed_fast_confirm_refused_at_the_api_test )
     BOOST_CHECK( thrown );
     fc::usleep( quiet_period );
     BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+  } );
+}
+
+/// The broadcast API refuses a transaction larger than maximum_block_size - 256 as too large before the worker threads
+/// get it (no key is recovered from it), and passes one of exactly that size on to them
+BOOST_AUTO_TEST_CASE( oversized_transaction_refused_at_the_api_test )
+{
+  start_node( "", true );
+  run( [&]()
+  {
+    fc::sleep_until( get_genesis_time() + HIVE_BLOCK_INTERVAL );
+    wait_for_block_num( 1 );
+    const uint32_t maximum_block_size = get_chain_plugin().get_published_maximum_block_size();
+    BOOST_REQUIRE_GT( maximum_block_size, 256u );
+    const size_t limit = maximum_block_size - 256;
+
+    // signed, with a custom_json whose json is a string padded so the transaction has @p size bytes
+    const auto of_size = [&]( size_t size, const std::string& id )
+    {
+      custom_json_operation op;
+      op.required_posting_auths.insert( HIVE_INIT_MINER_NAME );
+      op.id = id;
+      size_t padding = size;
+      for( int attempt = 0; attempt < 4; ++attempt )
+      {
+        op.json = "\"" + std::string( padding, 'a' ) + "\"";
+        const full_transaction_ptr built = build_transaction( op, get_default_expiration() );
+        if( built->get_transaction_size() == size )
+          return built->get_transaction();
+        padding = padding + size - built->get_transaction_size();
+      }
+      BOOST_FAIL( "could not build a transaction of " << size << " bytes" );
+      return signed_transaction();
+    };
+    const auto broadcast = [&]( const signed_transaction& tx )
+    {
+      full_transaction_ptr result;
+      get_chain_plugin().determine_encoding_and_accept_transaction( result, tx, []( bool ) {},
+                                                                    hive::plugins::chain::chain_plugin::lock_type::fc );
+    };
+
+    const signed_transaction oversized = of_size( limit + 1, "oversized" );
+    const uint64_t recovered_before = hive::chain::full_transaction_type::get_number_of_signatures_recovered();
+    bool thrown = false;
+    try
+    {
+      broadcast( oversized );
+    }
+    catch( const fc::assert_exception& e )
+    {
+      thrown = true;
+      BOOST_CHECK_MESSAGE( e.to_detail_string().find( "Transaction too large" ) != std::string::npos, e.to_detail_string() );
+    }
+    BOOST_CHECK( thrown );
+    fc::usleep( quiet_period );
+    BOOST_CHECK_EQUAL( hive::chain::full_transaction_type::get_number_of_signatures_recovered(), recovered_before );
+
+    // what the chain then makes of it (resource credits for its size, say) is not the size check's
+    std::optional< std::string > at_limit_error;
+    try
+    {
+      broadcast( of_size( limit, "at the limit" ) );
+    }
+    catch( const fc::exception& e )
+    {
+      at_limit_error = e.to_detail_string();
+    }
+    BOOST_CHECK_MESSAGE( !at_limit_error || at_limit_error->find( "Transaction too large" ) == std::string::npos,
+                         at_limit_error.value_or( "" ) );
+    BOOST_CHECK( wait_until( [&]()
+    {
+      return hive::chain::full_transaction_type::get_number_of_signatures_recovered() > recovered_before;
+    }, reply_timeout ) );
   } );
 }
 
@@ -7885,7 +8001,7 @@ BOOST_AUTO_TEST_CASE( fork_block_refused_for_its_producer_and_unlinked_block_ser
     observer->send( fetch_items_message( block_message_type, { unchecked->get_block_id() } ) );
     BOOST_REQUIRE( observer->wait_for( compressed_block_message_type, reply_timeout ) );
     const compressed_block_message served =
-      observer->received( compressed_block_message_type ).back().msg.as_compressed_block_message( *thread_pool );
+      observer->received( compressed_block_message_type ).back().msg.as_compressed_block_message();
     BOOST_CHECK( served.full_block->get_block_id() == unchecked->get_block_id() );
     require_kept( *observer );
   } );

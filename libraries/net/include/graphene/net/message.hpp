@@ -31,7 +31,6 @@
 
 namespace hive { namespace chain {
   struct compressed_block_data;
-  class blockchain_worker_thread_pool;
 } }
 
 namespace graphene { namespace net {
@@ -120,8 +119,8 @@ namespace graphene { namespace net {
               );
      }
      
-     block_message as_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const;
-     compressed_block_message as_compressed_block_message( hive::chain::blockchain_worker_thread_pool& thread_pool ) const;
+     block_message as_block_message() const;
+     compressed_block_message as_compressed_block_message() const;
      trx_message as_trx_message() const;
   };
 

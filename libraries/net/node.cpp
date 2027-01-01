@@ -7746,7 +7746,7 @@ namespace graphene { namespace net {
       {
       case core_message_type_enum::block_message_type:
         {
-          graphene::net::block_message message(message_to_process.as_block_message( _thread_pool ));
+          graphene::net::block_message message(message_to_process.as_block_message());
           full_block = message.full_block;
           legacy_message_hash = actual_message_hash;
           // remove this check, just needed during initial development
@@ -7755,7 +7755,7 @@ namespace graphene { namespace net {
         }
       case core_message_type_enum::compressed_block_message_type:
         {
-          graphene::net::compressed_block_message message(message_to_process.as_compressed_block_message( _thread_pool ));
+          graphene::net::compressed_block_message message(message_to_process.as_compressed_block_message());
           full_block = message.full_block;
           ++originating_peer->compressed_blocks_received_from_peer;
           break;
@@ -7781,6 +7781,7 @@ namespace graphene { namespace net {
           originating_peer->last_sync_item_received_time = fc::time_point::now();
           originating_peer->last_sync_progress_time = originating_peer->last_sync_item_received_time;
           _active_sync_requests.erase(full_block->get_block_id());
+          _thread_pool.enqueue_work(full_block, hive::chain::blockchain_worker_thread_pool::data_source_type::block_received_from_p2p);
           process_block_during_sync(originating_peer, full_block);
           if (originating_peer->idle())
           {
@@ -7831,6 +7832,7 @@ namespace graphene { namespace net {
         auto item_iter = originating_peer->items_requested_from_peer.find(requested_item);
         if (item_iter != originating_peer->items_requested_from_peer.end())
         {
+          _thread_pool.enqueue_work(full_block, hive::chain::blockchain_worker_thread_pool::data_source_type::block_received_from_p2p);
           // judged by when the copy completed after the request left us (the request's time in our send queue is not
           // the peer's), against the deadline that had another advertiser asked for it; only if another peer
           // advertised the block too, as a copy only one peer could give is no comparison

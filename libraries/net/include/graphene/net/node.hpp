@@ -66,6 +66,10 @@ namespace appbase {
   class application;
 }
 
+namespace hive { namespace chain {
+  class blockchain_worker_thread_pool;
+} }
+
 namespace graphene { namespace net {
 
   using fc::variant_object;
