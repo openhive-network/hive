@@ -27,8 +27,23 @@ import argparse
 import os
 import sys
 
-COLUMNS = ("step", "configure_s", "ninja_s", "compile_s", "link_s", "other_s", "idle_s", "edges",
-           "parallelism", "full_width_s", "jobs", "nproc", "load_start", "load_mean", "load_max")
+COLUMNS = (
+    "step",
+    "configure_s",
+    "ninja_s",
+    "compile_s",
+    "link_s",
+    "other_s",
+    "idle_s",
+    "edges",
+    "parallelism",
+    "full_width_s",
+    "jobs",
+    "nproc",
+    "load_start",
+    "load_mean",
+    "load_max",
+)
 _LIBRARY_SUFFIXES = (".a", ".so")
 _OBJECT_SUFFIXES = (".o", ".obj")
 
@@ -124,16 +139,24 @@ def main() -> int:
     p = phases(sys.stdin.readlines(), args.wall_ms, args.jobs, args.build_dir)
     load_start, load_mean, load_max = _loads(args.loads)
     row = {
-        "step": args.step, "configure_s": args.configure_s, "ninja_s": f"{args.wall_ms / 1000:.1f}",
+        "step": args.step,
+        "configure_s": args.configure_s,
+        "ninja_s": f"{args.wall_ms / 1000:.1f}",
         **{k: f"{p[k]:.1f}" for k in ("compile_s", "link_s", "other_s", "idle_s", "parallelism", "full_width_s")},
-        "edges": str(p["edges"]), "jobs": str(args.jobs), "nproc": str(args.nproc),
-        "load_start": load_start, "load_mean": load_mean, "load_max": load_max,
+        "edges": str(p["edges"]),
+        "jobs": str(args.jobs),
+        "nproc": str(args.nproc),
+        "load_start": load_start,
+        "load_mean": load_mean,
+        "load_max": load_max,
     }
-    print(f"build: phases: configure {row['configure_s']} s, ninja {row['ninja_s']} s (compiling {row['compile_s']} s,"
-          f" linking {row['link_s']} s, other {row['other_s']} s, nothing running {row['idle_s']} s);"
-          f" {row['edges']} edges at parallelism {row['parallelism']} of {row['jobs']} jobs,"
-          f" {row['full_width_s']} s at full width; load {load_start} at the start, mean {load_mean},"
-          f" max {load_max}, nproc {row['nproc']}")
+    print(
+        f"build: phases: configure {row['configure_s']} s, ninja {row['ninja_s']} s (compiling {row['compile_s']} s,"
+        f" linking {row['link_s']} s, other {row['other_s']} s, nothing running {row['idle_s']} s);"
+        f" {row['edges']} edges at parallelism {row['parallelism']} of {row['jobs']} jobs,"
+        f" {row['full_width_s']} s at full width; load {load_start} at the start, mean {load_mean},"
+        f" max {load_max}, nproc {row['nproc']}"
+    )
     new = not os.path.exists(args.record) or os.path.getsize(args.record) == 0
     with open(args.record, "a") as f:
         if new:
