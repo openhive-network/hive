@@ -8,7 +8,9 @@
 # (e.g. "witness_tests/witness_basic_test" or "!witness_tests"), in file order.
 # Without it, every top-level suite of the binary is a unit. Results are named
 # after the binary (chain_test_results.xml, plugin_test_results.xml, ...) and
-# written next to it.
+# written next to it, or to RESULTS_DIR when set, with each unit's wall and CPU
+# seconds (<name>_times.tsv).
+# Exits 0 when every unit passed, 1 when one failed, 130 when interrupted.
 #
 # parallelism is a number, or a file holding one that is read again each time
 # a unit ends (GNU parallel's procfile), so a caller can change it mid-run.
@@ -42,21 +44,22 @@ kill_tree() {
     kill -$sig $pid 2>/dev/null || true
 }
 
-# Handle Ctrl-C: kill all child processes
+# On an interrupt, or an early exit on an error, kill all test processes. An
+# interrupt exits 130; any other exit keeps its code (1 when a unit failed).
 cleanup() {
     local exit_code=$?
     trap - INT TERM EXIT
-    # Only show interrupt message and kill processes if actually interrupted
-    if [ $exit_code -ne 0 ] || [ -n "$INTERRUPTED" ]; then
+    if [ -n "$INTERRUPTED" ]; then
         echo ""
         echo "Interrupted, killing all test processes..."
-        if [ -n "$PARALLEL_PID" ]; then
-            kill_tree $PARALLEL_PID TERM
-            sleep 0.5
-            kill_tree $PARALLEL_PID KILL
-        fi
-        exit 130
+        exit_code=130
     fi
+    if [ -n "$PARALLEL_PID" ] && [ $exit_code -ne 0 ]; then
+        kill_tree $PARALLEL_PID TERM
+        sleep 0.5
+        kill_tree $PARALLEL_PID KILL
+    fi
+    exit $exit_code
 }
 interrupt_handler() {
     INTERRUPTED=1
@@ -111,6 +114,15 @@ completed_without_crash() {  # JUNIT_LOG
     [ -s "$1" ] && ! grep -qE '<error[[:space:]>/]|"(fatal error|unexpected exception|uncaught exception|system error|system fatal error)"' "$1"
 }
 
+# The user plus system CPU seconds in FILE, the output of the `times` builtin
+# (its second line: the shell's waited-for children and theirs).
+children_cpu_seconds() {  # FILE
+    awk 'NR == 2 {
+        cpu = 0
+        for (i = 1; i <= 2; i++) { split($i, t, /[ms]/); cpu += t[1] * 60 + t[2] }
+        printf "%.3f", cpu }' "$1"
+}
+
 # Run one unit under its own timeout. A unit that completed without a crash
 # (passed, or failed only its checks) is an observation; one that was
 # killed, crashed or threw is not, since its duration says nothing of how long
@@ -122,6 +134,10 @@ run_unit() {  # SEQ UNIT TIMEOUT_SECONDS
         --log_format=JUNIT --log_sink="${NAME}_$1.xml" --log_level=error > "${NAME}_$1.log" 2>&1
     ret=$?
     took_ms=$(( $(date +%s%3N) - start ))
+    # in this shell, not a subshell, whose `times` would not count the unit
+    times > "${NAME}_$1.cpu"
+    printf '%s\t%d.%03d\t%s\t%s\n' "$2" $(( took_ms / 1000 )) $(( took_ms % 1000 )) \
+        "$(children_cpu_seconds "${NAME}_$1.cpu")" "$ret" > "${NAME}_$1.time"
     # timeout exits 124, or 137 when its TERM had to be followed by KILL
     if [ "$ret" -eq 124 ] || { [ "$ret" -eq 137 ] && [ "$took_ms" -ge $(( $3 * 1000 )) ]; }; then
         echo "Unit $2 killed at its timeout of $3s"
@@ -186,8 +202,10 @@ NAME=$(basename "$CHAIN_TEST")
 echo "Using $NAME: $CHAIN_TEST"
 echo "Parallelism: $PARALLELISM"
 
-# Use the directory where the test binary resides for output
-OUTPUT_DIR=$(dirname "$CHAIN_TEST")
+# Use the directory where the test binary resides for output, unless RESULTS_DIR
+# names another (two runs of one binary at the same time need one each)
+OUTPUT_DIR="${RESULTS_DIR:-$(dirname "$CHAIN_TEST")}"
+mkdir -p "$OUTPUT_DIR"
 CHAIN_TEST_TMPDIR=$(mktemp -d -t "${NAME}_tmp.XXXXXX")
 echo "Output directory: $OUTPUT_DIR"
 echo "Temp directory: $CHAIN_TEST_TMPDIR"
@@ -223,7 +241,7 @@ set +e
 
 cd "$CHAIN_TEST_TMPDIR"
 # Data directories are per job number: unit names may hold '/' or '!'.
-export -f run_unit completed_without_crash timed_out_report xml_escape
+export -f run_unit children_cpu_seconds completed_without_crash timed_out_report xml_escape
 export CHAIN_TEST_TMPDIR CHAIN_TEST_ABS NAME UNIT_DEFAULT_MS
 parallel -j "$PARALLELISM" --joblog "${NAME}_parallel.log" --termseq TERM,200,KILL,25 --colsep '\t' \
     run_unit {#} {1} {2} < "$CHAIN_TEST_TMPDIR/${NAME}_timeouts.tsv" &
@@ -247,11 +265,19 @@ done
 echo '</testsuites>' >> "$RESULTS"
 echo "=== Merged XML size: $(wc -c < "$RESULTS") bytes ===" >&2
 
+# Each unit's wall and CPU seconds, longest first: a unit whose CPU time is a
+# small part of its wall time spends it waiting (sleeps, timeouts, the network).
+TIMES="${NAME}_times.tsv"
+printf 'unit\twall_s\tcpu_s\texit\n' > "$TIMES"
+cat "${NAME}"_[0-9]*.time 2>/dev/null | sort -t$'\t' -k2,2gr >> "$TIMES"
+echo "=== Longest units (wall s, CPU s) ==="
+awk -F'\t' 'NR > 1 && NR <= 11 { printf "  %8s %8s  %s\n", $2, $3, $1 }' "$TIMES"
+
 # Combine logs (only numbered files)
 cat "${NAME}"_[0-9]*.log > "${NAME}.log" 2>/dev/null || true
 
 # Copy results to output directory
-cp "$RESULTS" "${NAME}.log" "${NAME}_parallel.log" "$OUTPUT_DIR_ABS/"
+cp "$RESULTS" "${NAME}.log" "${NAME}_parallel.log" "$TIMES" "$OUTPUT_DIR_ABS/"
 
 # Copy individual files to subdirectory for debugging (only numbered files)
 mkdir -p "$OUTPUT_DIR_ABS/${NAME}_logs"

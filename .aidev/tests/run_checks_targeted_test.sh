@@ -28,8 +28,10 @@ printf '#!/bin/sh\nexit 0\n' > "$fakes/cmake"
 printf '#!/bin/sh\n[ "$1" = --version ] && echo "sccache 0.14 (fake)"\n[ "$2" = --stats-format=json ] && exit 1\nexit 0\n' > "$fakes/sccache"
 cat > "$fakes/ninja" <<'EOF'
 #!/usr/bin/env bash
-# ninja -j N -l N TARGET...: each target appears as a file, a test binary as the fake Boost one
-shift 4
+# ninja -j N TARGET...: each target appears as a file, a test binary as the fake Boost one;
+# ninja -t TOOL does nothing
+[ "$1" = -t ] && exit 0
+shift 2
 echo "$*" >> "$FAKE_CALLS/ninja"
 for t in "$@"; do
     case "$t" in
@@ -79,7 +81,7 @@ EOF
 chmod +x "$fakes"/* "$scratch/venv/bin/python3"
 
 cd "$repo" || exit 1
-cp "$here/run-checks.sh" "$here/build-jobs.sh" "$here/integration.sh" "$here/junit_cases.py" .aidev/
+cp "$here/run-checks.sh" "$here/build-jobs.sh" "$here/build_record.py" "$here/integration.sh" "$here/junit_cases.py" .aidev/
 printf 'branches:\n  integration: "aidev/integration"\n' > .aidev/project.yaml
 for m in libraries/fc libraries/appbase libraries/vendor/rocksdb libraries/vendor/zstd libraries/chain/compression_dictionaries; do
     mkdir -p "$m" && touch "$m/x"
@@ -105,6 +107,10 @@ expect "steps alone: the build step builds every target" "chain_test plugin_test
     "$(cat "$calls/ninja")"
 expect "steps alone: chain-smoke runs basic_tests" "chain_test basic_tests" "$(cat "$calls/boost")"
 expect "steps alone: reports in the suite's directory" yes "$([ -f test-results/plain/junit.xml ] && echo yes)"
+has "steps alone: the build's phases in its log" "build: phases: configure " test-results/plain/build.log
+expect "steps alone: the build's row in build-record.tsv" "build 1" \
+    "$(awk -F'\t' 'NR == 2 { print $1, $11 }' test-results/plain/build-record.tsv)"
+has "steps alone: the build's phases at the end of the output" "== build phases" "$scratch/out"
 expect "steps alone: no targeted directory" no "$([ -e test-results/targeted ] && echo yes || echo no)"
 expect "steps alone: built under CI's paths" yes "$([ -x "$scratch/home/build/tests/unit/chain_test" ] && ! grep -q "cannot use CI" "$scratch/out" && echo yes)"
 expect "an unknown step is refused" 2 "$(checks plain nosuchstep)"

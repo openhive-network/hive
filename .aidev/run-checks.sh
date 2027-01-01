@@ -61,9 +61,13 @@
 #
 # Reports go to test-results/<suite>/: junit.xml (one case per step) plus each
 # test binary's own junit report, timings.tsv, each step's wall time,
-# sccache.tsv, the compiler cache each building step used, and sccache-hits.tsv,
-# how many of its compiles that cache served; the run's output ends with both, a
-# hit rate under half named a cold cache.
+# sccache.tsv, the compiler cache each building step used, sccache-hits.tsv,
+# how many of its compiles that cache served, and build-record.tsv, where each
+# build's time went (configuration, compiling or fetching from the cache,
+# linking, nothing running), its parallelism, job count and the host's load; the
+# run's output ends with them, a hit rate under half named a cold cache. The
+# test steps that run units in parallel also write <step>-units.tsv, each unit's
+# wall and CPU seconds, longest first.
 #
 # Each test unit runs under its own timeout (scripts/run_chain_tests_parallel.sh),
 # widened under AIDEV's adaptive timeouts; see .aidev/README.md.
@@ -118,6 +122,7 @@ cases="$out/cases.tsv"; : > "$cases"
 timings="$out/timings.tsv"; printf 'step\tseconds\texit\n' > "$timings"
 sccache_record="$out/sccache.tsv"; printf 'step\tbackend\taddress\tupstream\n' > "$sccache_record"
 sccache_hits_record="$out/sccache-hits.tsv"; printf 'step\tcompiles\thits\thit_rate\n' > "$sccache_hits_record"
+export BUILD_RECORD="$out/build-record.tsv"  # build_ninja's row per build (.aidev/build-jobs.sh)
 date +%s > "$out/started-at"  # the slot's start, for a later suite's time budget
 cpus="$(nproc)"
 test_jobs="${HIVE_TEST_JOBS:-$(( cpus < 8 ? cpus : 8 ))}"
@@ -336,12 +341,19 @@ submodules_checked_out() {
 # TESTNET (ON|OFF). The arguments match the build stage of the Dockerfile (keep them in
 # sync), so sccache shares CI's cache; precompiled headers are off there for the reason
 # its comment gives, a stale .gch failing the build with "redefinition of class".
+# Sets what build_ninja records of the build that follows: its step and the
+# configuration's seconds.
 configure() {
     submodules_checked_out || return 1
     mkdir -p "$bld" && cd "$bld" || return 1
+    local t0 rc=0 ms
+    t0="$(date +%s%3N)"
     cmake -DCMAKE_BUILD_TYPE=Release -GNinja \
         -DBUILD_HIVE_TESTNET="$1" -DHIVE_CONVERTER_BUILD=OFF -DHIVE_LINT=OFF \
-        -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON "$src"
+        -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON "$src" || rc=$?
+    ms=$(( $(date +%s%3N) - t0 ))
+    BUILD_CONFIGURE_SECONDS="$(( ms / 1000 )).$(( ms % 1000 / 100 ))" BUILD_STEP="${name:-build}"
+    return "$rc"
 }
 
 build() (  # a subshell: the `cd` below must not move the steps that follow
@@ -586,15 +598,17 @@ chain_tests() {
     local rc=0
     scripts/run_chain_tests_parallel.sh "$exe" "$test_slots" || rc=$?
     cp "$(dirname "$exe")"/chain_test_results.xml "$out/chain-tests.xml" 2>/dev/null || true
+    cp "$(dirname "$exe")"/chain_test_times.tsv "$out/chain-tests-units.tsv" 2>/dev/null || true
     return "$rc"
 }
 
 # plugin_test's --run_test units: the suites other than witness_tests stay one
 # process, because snapshots_tests fails without the suites before it; each
 # witness_tests case (real-time block production, each in its own HIVE_TEMPDIR,
-# p2p on no fixed port) is its own. colony_basic_test alone takes ~7.5 min, the
-# rest together less, so it starts first and bounds the step. Its units' timeout
-# floor is 900 s: chain_test's 600 s leaves colony_basic_test too little headroom.
+# p2p on no fixed port) is its own. colony_basic_test alone takes ~7.5 min (it
+# drives 3 s blocks through seven witness schedules), the rest together less, so
+# it starts first and bounds the step. Its units' timeout floor is 900 s:
+# chain_test's 600 s leaves colony_basic_test too little headroom.
 # p2p_protocol_tests is disabled by default (CI runs it in a job of its own), so
 # "!witness_tests" leaves it out; each of its cases is a unit of its own too.
 plugin_units() {  # BINARY
@@ -609,14 +623,64 @@ plugin_units() {  # BINARY
               for (i = 1; i <= m; i++) print "p2p_protocol_tests/" p2p[i] }'
 }
 
+# The units in two pools, each its own run_chain_tests_parallel.sh: the rest in
+# the step's share of the test processes, at once, and the p2p_protocol_tests
+# cases in HIVE_P2P_TEST_JOBS processes (default: HIVE_TEST_JOBS' own default)
+# of their own. The p2p cases spend nearly all their time waiting (the node's
+# timeouts and quiet periods, against the wall clock: ~2460 s of wall time,
+# ~3% of it CPU, in 225 cases; steem-9, 2027-01-01), so beside the witness
+# cases they fit under colony_basic_test instead of after it. The p2p pool
+# starts once the step has every test process (the steps beside it have
+# ended), at once when it runs alone: its cases start a node every few seconds,
+# and started beside chain-tests they took chain-tests from 133 s to 304 s and
+# failed seven timing-sensitive cases of both pools while it ran.
 plugin_tests() {
     local exe; exe="$(bin plugin_test)"
     [ -n "$exe" ] || { echo "no built plugin_test under $bld/tests"; return 1; }
-    local units="$out/plugin-tests-units.txt" rc=0
-    plugin_units "$exe" > "$units" || return 1
-    scripts/run_chain_tests_parallel.sh "$exe" "$test_slots" "$units" 900 || rc=$?
-    cp "$(dirname "$exe")"/plugin_test_results.xml "$out/plugin-tests.xml" 2>/dev/null || true
-    return "$rc"
+    local units="$out/plugin-tests-units.txt" p2p_units="$out/plugin-tests-p2p-units.txt"
+    # beside the binary, as a single run's: every file in $out is an artefact
+    local results; results="$(dirname "$exe")/plugin-tests-pools"
+    local rc=0 p2p_rc=0 p2p_pid pool
+    plugin_units "$exe" > "$units.all" || return 1
+    grep -v '^p2p_protocol_tests/' "$units.all" > "$units"
+    grep '^p2p_protocol_tests/' "$units.all" > "$p2p_units"
+    rm -f "$units.all"
+    rm -rf "$results"; mkdir -p "$results/main" "$results/p2p" || return 1
+    if [ -s "$p2p_units" ]; then
+        { when_alone
+          RESULTS_DIR="$results/p2p" scripts/run_chain_tests_parallel.sh "$exe" "${HIVE_P2P_TEST_JOBS:-$test_jobs}" \
+              "$p2p_units" 900; } > "$results/p2p.log" 2>&1 &
+        p2p_pid=$!
+    fi
+    if [ -s "$units" ]; then
+        RESULTS_DIR="$results/main" scripts/run_chain_tests_parallel.sh "$exe" "$test_slots" "$units" 900 \
+            > "$results/main.log" 2>&1 || rc=$?
+    fi
+    [ -z "${p2p_pid:-}" ] || wait "$p2p_pid" || p2p_rc=$?
+    for pool in main p2p; do
+        [ ! -f "$results/$pool.log" ] || { echo "=== $pool pool"; cat "$results/$pool.log"; }
+    done
+    { echo '<?xml version="1.0" encoding="UTF-8"?>'; echo '<testsuites>'
+      sed -n '/<testsuite/,/<\/testsuite>/p' "$results"/{main,p2p}/plugin_test_results.xml 2>/dev/null
+      echo '</testsuites>'; } > "$out/plugin-tests.xml"
+    { printf 'unit\twall_s\tcpu_s\texit\n'
+      tail -q -n +2 "$results"/{main,p2p}/plugin_test_times.tsv 2>/dev/null | sort -t$'\t' -k2,2gr; } \
+        > "$out/plugin-tests-units.tsv"
+    # the pools' verdicts last, where the step's failure text (its log's tail) shows them
+    for pool in main p2p; do
+        [ ! -f "$results/$pool.log" ] || grep -h -e '^=== .*\(passed\|FAILED\) ===$' -e '^  - .*(exit code: ' "$results/$pool.log" \
+            | sed "s/^/$pool pool: /"
+    done
+    [ "$rc" -eq 0 ] && [ "$p2p_rc" -eq 0 ]
+}
+
+# Returns once this step runs alone: at once when its test processes are a
+# number, else when concurrently() has given it all $test_jobs of them.
+when_alone() {
+    local t0=$SECONDS
+    [ -f "$test_slots" ] || return 0
+    while [ -f "$test_slots" ] && [ "$(cat "$test_slots" 2>/dev/null || echo 0)" -lt "$test_jobs" ]; do sleep 2; done
+    echo "started after $((SECONDS - t0)) s, when the steps beside this one had ended"
 }
 
 run() {  # STEP
@@ -659,7 +723,7 @@ concurrently() {  # STEP...: sharing $test_jobs, a step's share handed on when i
     slots="$(mktemp -d)" || return 1
     share_slots "$slots" "$@"
     for s in "$@"; do
-        setsid "$BASH" -c "set -uo pipefail; $(declare -p out cases timings sccache_record sccache_hits_record src bld step_skipped); $(declare -f)"'
+        setsid "$BASH" -c "set -uo pipefail; $(declare -p out cases timings sccache_record sccache_hits_record src bld step_skipped test_jobs); $(declare -f)"'
             test_slots="$1"; run "$2"' step "$slots/$s" "$s" < /dev/null &
         step_of[$!]="$s"
     done
@@ -834,6 +898,7 @@ if [ "${#selectors[@]}" -gt 0 ]; then
     echo "== wall time per case (seconds):" >&2
     cat "$timings" >&2
     [ "$(wc -l < "$sccache_hits_record")" -le 1 ] || { echo "== compiler cache hits:"; cat "$sccache_hits_record"; } >&2
+    [ ! -s "$BUILD_RECORD" ] || { echo "== build phases (seconds):"; cat "$BUILD_RECORD"; } >&2
     [ ! -s "$cases" ] || python3 .aidev/junit_cases.py "$out/junit.xml" "targeted-$suite" "$cases"
     echo "== targeted run $( [ "$status" -eq 0 ] && echo passed || echo FAILED ) (reports in $out): it is not a result of suite $suite or of any step; the slot's gates run its steps" >&2
     exit "$status"
@@ -863,6 +928,7 @@ printf 'total\t%s\t%s\n' "$SECONDS" "$status" >> "$timings"
 echo "== wall time per step (seconds):" >&2
 cat "$timings" >&2
 [ "$(wc -l < "$sccache_record")" -le 1 ] || { echo "== compiler cache:"; cat "$sccache_record"; } >&2
+[ ! -s "$BUILD_RECORD" ] || { echo "== build phases (seconds; .aidev/build_record.py):"; cat "$BUILD_RECORD"; } >&2
 if [ "$(wc -l < "$sccache_hits_record")" -gt 1 ]; then
     echo "== compiler cache hits:"
     cat "$sccache_hits_record"
