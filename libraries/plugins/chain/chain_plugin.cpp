@@ -194,6 +194,7 @@ class chain_plugin_impl
     bool                             exit_before_sync = false;
     bool                             force_replay = false;
     bool                             validate_during_replay = false;
+    bool                             validate_operations_during_replay = false;
     uint32_t                         benchmark_interval = 0;
     uint32_t                         flush_interval = 0;
     uint32_t                         live_flush_interval = 1;
@@ -1013,6 +1014,7 @@ void chain_plugin_impl::initial_settings()
   db_open_args.stop_replay_at = stop_replay_at;
   db_open_args.force_replay = force_replay;
   db_open_args.validate_during_replay = validate_during_replay;
+  db_open_args.validate_operations_during_replay = validate_operations_during_replay;
   db_open_args.benchmark_is_enabled = benchmark_is_enabled;
   db_open_args.database_cfg = database_config;
   db_open_args.replay_in_memory = replay_in_memory;
@@ -1545,8 +1547,16 @@ uint32_t chain_plugin_impl::reindex_internal( const open_args& args,
       chain::database::skip_tapos_check |
       chain::database::skip_merkle_check |
       chain::database::skip_witness_schedule_check |
-      chain::database::skip_authority_check |
-      chain::database::skip_validate; /// no need to validate operations
+      chain::database::skip_authority_check;
+    if (args.validate_operations_during_replay)
+      ulog("Validating operations during replay at user request; signatures, authorities, TaPoS, duplicates, "
+           "merkle roots and witness schedule are not checked");
+    else
+    {
+      skip_flags |= chain::database::skip_validate; /// no need to validate operations
+      ulog("Replaying without validation of operations, signatures, authorities, TaPoS, duplicates, "
+           "merkle roots and witness schedule");
+    }
   }
 
   uint32_t last_block_num = block_reader.head_block()->get_block_num();
@@ -1909,6 +1919,7 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
       ("exit-before-sync", bpo::bool_switch()->default_value(false), "Exits before starting sync, handy for dumping snapshot without starting replay")
       ("force-replay", bpo::bool_switch()->default_value(false), "Before replaying clean all old files. If specifed, `--replay-blockchain` flag is implied")
       ("validate-during-replay", bpo::bool_switch()->default_value(false), "Runs all validations that are normally turned off during replay")
+      ("validate-operations-during-replay", bpo::bool_switch()->default_value(false), "Runs validation of operations during replay, but leaves signatures, authorities and the other checks skipped as in an ordinary replay. Cannot be used with --validate-during-replay")
       ("advanced-benchmark", "Measure execution time of evaluators, automatic processing and plugin reactions to notifications. Times collected since start are written to " ADVANCED_BENCHMARK_FILE_NAME " in data dir every set-benchmark-interval blocks and at the end of each phase (replay, sync, live).")
       ("set-benchmark-interval", bpo::value<uint32_t>(), "Print time and memory usage every given number of blocks")
       ("dump-memory-details", bpo::bool_switch()->default_value(false), "Dump database objects memory usage info to " BENCHMARK_FILE_NAME " in data dir, one json record per line: every set-benchmark-interval blocks and summary at the end of each phase (initial, replay, sync, live).")
@@ -1999,6 +2010,10 @@ void chain_plugin::plugin_initialize(const variables_map& options)
   my->force_replay        = options.count( "force-replay" ) ? options.at( "force-replay" ).as<bool>() : false;
   my->validate_during_replay =
     options.count( "validate-during-replay" ) ? options.at( "validate-during-replay" ).as<bool>() : false;
+  my->validate_operations_during_replay = options.count( "validate-operations-during-replay" ) ?
+    options.at( "validate-operations-during-replay" ).as<bool>() : false;
+  FC_ASSERT( !( my->validate_during_replay && my->validate_operations_during_replay ),
+    "--validate-during-replay and --validate-operations-during-replay cannot be used together" );
   my->replay              = options.at( "replay-blockchain").as<bool>() || my->force_replay;
   my->resync              = options.at( "resync-blockchain").as<bool>();
   my->stop_at_block       = options.count( "stop-at-block" ) ? options.at( "stop-at-block" ).as<uint32_t>() : 0;
@@ -2222,6 +2237,8 @@ void chain_plugin::plugin_initialize(const variables_map& options)
 
   if (my->validate_during_replay)
     get_thread_pool().set_validate_during_replay();
+  if (my->validate_operations_during_replay)
+    get_thread_pool().set_validate_operations_during_replay();
 
 
   block_flow_control::set_auto_report(options.at("block-stats-report-type").as<std::string>(),

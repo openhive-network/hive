@@ -49,6 +49,7 @@ struct blockchain_worker_thread_pool::impl
 
   bool p2p_force_validate = false;
   bool validate_during_replay = false;
+  bool validate_operations_during_replay = false;
   bool is_block_producer = false;
   std::optional<uint32_t> last_checkpoint;
 
@@ -247,13 +248,16 @@ void blockchain_worker_thread_pool::impl::perform_work(const std::weak_ptr<full_
         }
 
         // precompute some stuff we'll need for validating the block
-        if (validate_during_replay)
+        if (validate_during_replay || validate_operations_during_replay)
         {
           // now we have the full_transactions, get started working on them
           FC_ASSERT( enqueue_work && "Not set" );
           enqueue_work(full_block->get_full_transactions(),
             blockchain_worker_thread_pool::data_source_type::transaction_inside_block_for_replay,
             full_block->get_block_num());
+        }
+        if (validate_during_replay)
+        {
           full_block->compute_signing_key();
           full_block->compute_merkle_root();
         }
@@ -341,15 +345,15 @@ void blockchain_worker_thread_pool::impl::perform_work(const work_request_type::
       }
       break;
     case blockchain_worker_thread_pool::data_source_type::transaction_inside_block_for_replay:
-      // by default very little checking is done during replay, unless you specify --validate_during_replay
-      // NOTE: currently, transactions aren't enqueued unless validate_during_replay is true, so this
-      // check is redundant.  But if you do add some work that needs to happen when validate_during_replay
-      // is false, you'll need to change the block's perform_work to enqueue transactions
-      if (validate_during_replay)
+      // by default very little checking is done during replay, unless you specify --validate-during-replay
+      // or --validate-operations-during-replay
+      // NOTE: currently, transactions aren't enqueued unless one of them is set, so this check is redundant.
+      // But if you do add some work that needs to happen when neither is set, you'll need to change the
+      // block's perform_work to enqueue transactions
+      if (validate_during_replay || validate_operations_during_replay)
       {
         try
         {
-          // validate is always called during reindex and normal block processing
           full_transaction->precompute_validation();
         }
         catch (...)
@@ -359,7 +363,10 @@ void blockchain_worker_thread_pool::impl::perform_work(const work_request_type::
           // full_transaction will cache any exceptions thrown now and rethrow them when and if the blockchain
           // makes the corresponding call during the course of apply_transaction.
         }
-
+      }
+      // signatures and authorities are checked only by the full validation
+      if (validate_during_replay)
+      {
         try
         {
           full_transaction->compute_signature_keys();
@@ -523,6 +530,11 @@ void blockchain_worker_thread_pool::set_p2p_force_validate()
 void blockchain_worker_thread_pool::set_validate_during_replay()
 {
   my->validate_during_replay = true;
+}
+
+void blockchain_worker_thread_pool::set_validate_operations_during_replay()
+{
+  my->validate_operations_during_replay = true;
 }
 
 void blockchain_worker_thread_pool::set_is_block_producer()

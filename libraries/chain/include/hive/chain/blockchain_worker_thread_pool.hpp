@@ -69,6 +69,9 @@ public:
 
   void set_p2p_force_validate();
   void set_validate_during_replay();
+  /// during replay, precompute validate() of transactions, but not their signatures, authorities,
+  /// the block's signing key or merkle root
+  void set_validate_operations_during_replay();
   void set_is_block_producer();
   void set_last_checkpoint(uint32_t last_checkpoint);
 
