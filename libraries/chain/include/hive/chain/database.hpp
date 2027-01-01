@@ -135,6 +135,7 @@ namespace chain {
     uint32_t stop_replay_at = 0;
     bool force_replay = false;
     bool validate_during_replay = false;
+    bool validate_operations_during_replay = false;
   };
 
   /**
