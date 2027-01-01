@@ -16,9 +16,12 @@ one on `aidev/integration` (web or API) before merging its MR.
 
 `.aidev/run-checks.sh <suite> <step>[,<step>...]...` runs the named steps and writes
 `test-results/<suite>/junit.xml`, one test case per step, plus each test
-binary's own junit report, `timings.tsv`, each step's wall time, and `sccache.tsv`,
-the compiler cache each building step used (both also printed at the end of the
-output). Steps joined by commas run at the same time and share
+binary's own junit report, `timings.tsv`, each step's wall time, `sccache.tsv`,
+the compiler cache each building step used, and `build-record.tsv`, where each
+build's time went (below; all three also printed at the end of the output).
+`chain-tests` and `plugin-tests` write `<step>-units.tsv`, each test unit's wall
+and CPU seconds, longest first: a unit whose CPU time is a small part of its wall
+time spends it waiting. Steps joined by commas run at the same time and share
 `HIVE_TEST_JOBS` test processes (default: min(8, nproc)) evenly; when one ends, the
 others take over its share (the step's `run_chain_tests_parallel.sh` reads its
 parallelism from a file GNU parallel re-reads as each unit ends), and the log says
@@ -41,7 +44,7 @@ is the same text.
 | `chain-smoke` | `chain_test --run_test=basic_tests` (includes the state-definition tests) |
 | `chain-tests` | every `chain_test` suite in parallel (`scripts/run_chain_tests_parallel.sh`, CI's `chain_test`) |
 | `plugin-api` | `plugin_test` without `witness_tests` (CI's `plugin_test_api`) |
-| `plugin-tests` | all of `plugin_test` (CI's `plugin_test_api` + `plugin_test_witness` + `plugin_test_p2p_protocol`) in parallel: the suites other than `witness_tests` and `p2p_protocol_tests` as one process, each case of those two as its own |
+| `plugin-tests` | all of `plugin_test` (CI's `plugin_test_api` + `plugin_test_witness` + `plugin_test_p2p_protocol`) in parallel: the suites other than `witness_tests` and `p2p_protocol_tests` as one process, each case of those two as its own; the `p2p_protocol_tests` cases in a pool of their own (below) |
 | `integration` | off unless `HIVE_AIDEV_INTEGRATION=1`; the `tests/integration` scripts the diff selects, each against a hived image built from the checkout (below) |
 | `hived-testnet`, `hived-mainnet` | `hived`, `cli_wallet` and `shared_memory_file_util` with CI's arguments, into `<report dir>/bin` (what `integration` builds an image from; its `hived-*` suites' directories are not declared artefacts) |
 | `wallet-patterns` | the cli_wallet Python pattern tests (CI's `python_pattern_testnet_tests`) against the testnet `hived`, `cli_wallet` and `get_dev_key` it builds with `hived-testnet`'s arguments (below) |
@@ -89,6 +92,19 @@ when run without the suites before it (it passes in the full `!witness_tests` or
 (`HIVE_TEMPDIR`) and its p2p node listens on no fixed port. `p2p_protocol_tests` is disabled
 by default, so `!witness_tests` (and `plugin-api`) leaves it out; so is `p2p_relay_tests`, which
 only `p2p-relay` runs.
+
+`plugin-tests` runs its units in two pools at the same time. `witness_tests` and the other
+suites share the step's test processes, `colony_basic_test` first: it drives 3 s blocks through
+seven witness schedules, ~450 s, and no packing makes the step shorter than it. The 225
+`p2p_protocol_tests` cases run in `HIVE_P2P_TEST_JOBS` processes of their own (default: min(8,
+nproc), outside the steps' shared `HIVE_TEST_JOBS`): they mostly wait for the node's timeouts
+and quiet periods (~3% of their wall time is CPU; the longest, `stalled_head_restarts_sync_test`,
+~130 s), so in a pool of their own they fit beside `colony_basic_test` (~360 s at 8) instead of
+after it. That pool starts once `plugin-tests` runs alone, when the steps beside it have ended
+(at once when it is the only step): its cases start a node every few seconds, and started
+beside `chain-tests` they made it take 304 s instead of 133 s and failed timing-sensitive cases
+of both pools while it ran. Each case is still its own process, as in CI: each starts its own
+node, so a case cannot affect another through node-wide state.
 
 ## Targeted runs
 
@@ -325,10 +341,24 @@ which run as root, get a copy of its tracked files at that path: a root-owned
 Each build's ninja runs `min(nproc, usable memory / HIVE_BUILD_JOB_MEMORY_MB)`
 jobs (at least 1; 2048 MB per job by default, 2560 MB in `full`'s `default` and
 `baseline`), the usable memory being the
-container's cgroup limit less its usage, else the host's `MemAvailable`, and
-`-l nproc`; the step's log says `build: N jobs (...)`. `HIVE_BUILD_JOBS`
-overrides the count (`.aidev/build-jobs.sh`, tested by
-`.aidev/tests/build_jobs_test.sh`).
+container's cgroup limit less its usage, else the host's `MemAvailable`; the
+step's log says `build: N jobs (...)`. `HIVE_BUILD_JOBS` overrides the count
+(`.aidev/build-jobs.sh`, tested by `.aidev/tests/build_jobs_test.sh`). There is
+no load limit (`ninja -l`): under one, ninja starts no job while the host's load
+average is above it unless none is running, so on a host another workload keeps
+above its thread count a build of cache hits ran one job at a time (637 s instead
+of ~80 s, #1306).
+
+Each build also records where its time went (`.aidev/build_record.py`, tested by
+`.aidev/tests/build_record_test.sh`), in its log (`build: phases: ...`) and as a
+row of `build-record.tsv`: the configuration's seconds; ninja's, split into
+compiling (an object file being compiled or fetched from the compiler cache),
+linking (a library or executable), other edges (code generation, external
+projects) and nothing running (ninja loading and checking the tree, or
+waiting); the parallelism its edges reached against its job count, and how long
+it ran at full width; and the host's one-minute load at the start, its mean and
+its maximum (sampled every 5 s), with `nproc`. A build far from its job count
+with nothing failing says it waited; with the load beside it, on what.
 
 AIDEV caps, deprioritises and reaps only the suite's own container; the step's
 builds and the scripts' nodes are the host daemon's. So the step, and the scripts
