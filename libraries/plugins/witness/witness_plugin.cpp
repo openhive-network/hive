@@ -410,6 +410,18 @@ class witness_plugin_impl
       return block_production_condition::wait_for_genesis;
     }
 
+    // the loop is scheduled in plugin_startup(), before chain plugin starts its writer thread in finalize startup;
+    // until then is_finished_write_processing() is already true (so shutdown does not wait for a writer that never
+    // started), and a generation request would be refused as if we were exiting
+    if( !_chain_plugin.is_write_processing_started() )
+    {
+      if( theApp.is_interrupt_request() )
+        ilog( "ending block_production_loop" );
+      else
+        schedule_production_loop();
+      return block_production_condition::wait_for_write_processing;
+    }
+
     block_production_condition result;
     fc::mutable_variant_object capture;
     bool stop = false;
@@ -476,6 +488,8 @@ class witness_plugin_impl
       case block_production_condition::exception_producing_block:
         break;
       case block_production_condition::wait_for_genesis:
+        break;
+      case block_production_condition::wait_for_write_processing:
         break;
     }
 

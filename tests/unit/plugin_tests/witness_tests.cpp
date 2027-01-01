@@ -49,6 +49,33 @@ void check_colony_expiration_refused( witness_fixture& fixture, uint32_t expirat
     } );
 }
 
+// Started after witness plugin (it depends on it), holds the startup for a while before chain plugin starts its
+// writer thread in finalize startup, so witness production loop (scheduled in witness plugin_startup) ticks several
+// times first, as it can on a node with slowly starting plugins; optionally ends the startup with an interrupt
+// request, so the writer thread never starts
+class delayed_startup_plugin : public appbase::plugin< delayed_startup_plugin >
+{
+public:
+  APPBASE_PLUGIN_REQUIRES( (hive::plugins::witness::witness_plugin) )
+
+  static const std::string& name() { static std::string name = "delayed_startup"; return name; }
+
+  fc::microseconds delay = fc::milliseconds( 1500 );
+  bool interrupt_at_startup = false;
+
+  virtual void set_program_options( appbase::options_description&, appbase::options_description& ) override {}
+  virtual void plugin_initialize( const appbase::variables_map& ) override {}
+  virtual void plugin_startup() override
+  {
+    fc::usleep( delay );
+    if( interrupt_at_startup )
+      get_app().generate_interrupt_request();
+  }
+  virtual void plugin_shutdown() override {}
+};
+
+const hived_fixture::config_line_t delayed_startup_line( { "plugin", { delayed_startup_plugin::name() } } );
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE( witness_tests, witness_fixture )
@@ -722,6 +749,87 @@ BOOST_AUTO_TEST_CASE( start_before_genesis_test )
     db = nullptr; // prevent fixture destructor from accessing database after it was closed
     BOOST_REQUIRE( test_passed );
     ilog( "Test done" );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( production_tick_before_write_processing_test )
+{
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      test::shut_down( this_->theApp );
+    } BOOST_SCOPE_EXIT_END
+
+    theApp.register_plugin< delayed_startup_plugin >();
+    // genesis in the past, so the early ticks don't just wait for genesis time
+    initialize( -HIVE_BLOCK_INTERVAL, {}, { "initminer" }, { delayed_startup_line } );
+    BOOST_REQUIRE( get_chain_plugin().is_write_processing_started() );
+    BOOST_REQUIRE( !theApp.is_interrupt_request() );
+
+    const uint32_t start_block_num = get_block_num();
+    wait_for_block_num( start_block_num + 2 );
+    BOOST_REQUIRE( !theApp.is_interrupt_request() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( shutdown_before_write_processing_test )
+{
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      test::shut_down( this_->theApp );
+    } BOOST_SCOPE_EXIT_END
+
+    theApp.register_plugin< delayed_startup_plugin >().interrupt_at_startup = true;
+    initialize( -HIVE_BLOCK_INTERVAL, {}, { "initminer" }, { delayed_startup_line } );
+    // same as hived: shutdown waits for the writer thread to finish, which must not hang when it never started
+    theApp.finish_request = [this]() { get_chain_plugin().finish_request(); };
+
+    BOOST_REQUIRE( theApp.is_interrupt_request() );
+    BOOST_REQUIRE( !get_chain_plugin().is_write_processing_started() );
+    BOOST_REQUIRE( get_chain_plugin().is_finished_write_processing() );
+    fc::usleep( fc::seconds( 1 ) ); // let production loop tick
+    BOOST_REQUIRE_EQUAL( get_block_num(), 0u );
+
+    test::shut_down( theApp );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( stop_at_block_ends_production_test )
+{
+  try
+  {
+    BOOST_SCOPE_EXIT( this_ )
+    {
+      test::shut_down( this_->theApp );
+    } BOOST_SCOPE_EXIT_END
+
+    const uint32_t stop_block_num = 3;
+    initialize( -HIVE_BLOCK_INTERVAL, {}, { "initminer" },
+      { config_line_t( { "stop-at-block", { std::to_string( stop_block_num ) } } ) } );
+    theApp.finish_request = [this]() { get_chain_plugin().finish_request(); };
+
+    wait_for_block_num( stop_block_num );
+    const fc::time_point deadline = fc::time_point::now() + fc::seconds( 10 );
+    while( !get_chain_plugin().is_finished_write_processing() && fc::time_point::now() < deadline )
+      fc::usleep( fc::milliseconds( 50 ) );
+    BOOST_REQUIRE( get_chain_plugin().is_write_processing_started() );
+    BOOST_REQUIRE( get_chain_plugin().is_finished_write_processing() );
+
+    // production loop ended with write processing: no more blocks, and it does not try to generate one either
+    // (a refused generation request would end the node with an interrupt request)
+    fc::usleep( fc::seconds( 2 * HIVE_BLOCK_INTERVAL ) );
+    BOOST_REQUIRE_EQUAL( get_block_num(), stop_block_num );
+    BOOST_REQUIRE( !theApp.is_interrupt_request() );
+
+    test::shut_down( theApp );
+    db = nullptr; // prevent fixture destructor from accessing database after it was closed
   }
   FC_LOG_AND_RETHROW()
 }

@@ -389,6 +389,8 @@ class chain_plugin_impl
     {
       /// Flag should be set to true, to allow immediate exit on scenarios where writer thread didn't start yet
       std::atomic_bool        status{true};
+      /// Tells "writer thread not started yet" (status is true, started is false) from "write processing finished"
+      std::atomic_bool        started{false};
       std::mutex              mtx;
       std::condition_variable cv;
     } finish;
@@ -593,6 +595,8 @@ void chain_plugin_impl::disable_p2p( bool also_disable_work )
 void chain_plugin_impl::start_write_processing()
 {
   finish.status = false;
+  // set after status is cleared, so whoever sees started also sees status of the running writer
+  finish.started = true;
   write_processor_thread = std::make_shared<std::thread>([&]()
   {
     try
@@ -2728,6 +2732,11 @@ void chain_plugin::finish_request()
 bool chain_plugin::is_finished_write_processing() const
 {
   return my->finish.status.load();
+}
+
+bool chain_plugin::is_write_processing_started() const
+{
+  return my->finish.started.load();
 }
 
 uint64_t chain_plugin::get_published_pending_transactions_size() const
