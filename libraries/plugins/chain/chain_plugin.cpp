@@ -2526,17 +2526,34 @@ void chain_plugin::queue_transaction( const std::shared_ptr<transaction_flow_con
   }
 }
 
+namespace {
+
+/// Throws fc::assert_exception unless @p full_transaction fits the limit database::process_non_fast_confirm_transaction()
+/// applies, maximum_block_size - 256; no limit while @p maximum_block_size is not published yet (0)
+void require_acceptable_api_transaction_size( const full_transaction_type& full_transaction, uint32_t maximum_block_size )
+{
+  if( maximum_block_size == 0 )
+    return;
+  const size_t trx_size = full_transaction.get_transaction_size();
+  const size_t trx_size_limit = maximum_block_size > 256 ? maximum_block_size - 256 : 0;
+  FC_ASSERT( trx_size <= trx_size_limit, "Transaction too large - size = ${trx_size}, limit ${trx_size_limit}",
+             (trx_size)(trx_size_limit) );
+}
+
+} // namespace
+
 void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_ptr& result, const hive::protocol::signed_transaction& trx,
   std::function< void( bool hf26_auth_fail )> on_full_trx, const lock_type lock /* = lock_type::boost */)
 { try {
   // the only reason we'd be getting something in singed_transaction form is from the API, coming in as json.
   // A fast-confirm is refused by its shape before anything recovers a key, and is not given to the worker pool: its
   // one signature is checked only if the approval can change something (database::process_fast_confirm_transaction()).
-  // A transaction with more signatures than its authorities can use is refused before that too
+  // A transaction with more signatures than its authorities can use, or larger than the chain takes, is refused before that too
   const bool fast_confirm = hive::chain::holds_block_approval( trx );
   result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::hf26, true /* cache this transaction */);
   hive::chain::require_acceptable_fast_confirm_shape( *result );
   hive::chain::require_acceptable_pending_signature_count( *result );
+  require_acceptable_api_transaction_size( *result, get_published_maximum_block_size() );
   on_full_trx( false );
   if( !fast_confirm )
     get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
@@ -2549,6 +2566,7 @@ void chain_plugin::determine_encoding_and_accept_transaction( full_transaction_p
     on_full_trx( true );
     result = full_transaction_type::create_from_signed_transaction( trx, hive::protocol::pack_type::legacy, true /* cache this transaction */);
     hive::chain::require_acceptable_fast_confirm_shape( *result );
+    require_acceptable_api_transaction_size( *result, get_published_maximum_block_size() );
     on_full_trx( false );
     if( !fast_confirm )
       get_thread_pool().enqueue_work(result, blockchain_worker_thread_pool::data_source_type::standalone_transaction_received_from_api);
