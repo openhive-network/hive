@@ -90,6 +90,77 @@ when run without the suites before it (it passes in the full `!witness_tests` or
 by default, so `!witness_tests` (and `plugin-api`) leaves it out; so is `p2p_relay_tests`, which
 only `p2p-relay` runs.
 
+## Targeted runs
+
+To check one test while writing it, give `run-checks.sh` a test selector instead of
+(or after) steps:
+
+    .aidev/run-checks.sh <suite> [<step>...] <selector>...
+    aidev test run --slot quick --with-stack -- <selector>...
+
+| Selector | Runs |
+|---|---|
+| `chain_test:<filter>`, `plugin_test:<filter>` | that binary with `--run_test=<filter>`: a suite, `suite/case`, or any Boost filter. A suite disabled by default (`p2p_protocol_tests`, `p2p_relay_tests`) runs when named. |
+| `tests/python/<path>[::<test>]` | that pytest file, directory or test, in the image's test-tools environment, as `wallet-patterns` runs its tests: against a testnet `hived`, `cli_wallet` and `get_dev_key` it builds. Under `tests/python/functional/p2p_load` it runs as `p2p-load` does: `-m "not testnet"`, no hived built. |
+
+Any argument of those forms makes the run targeted: the steps beside the selectors
+are not run, and the output says which were left out. That is how the wrapper's form
+works: `aidev test run --slot quick -- <selector>` appends the selector to the slot's
+own steps (`quick p2p-load build chain-smoke,plugin-api <selector>`). `full` has
+several suites, so there name one: `aidev test run --slot full --suite default --
+<selector>`.
+
+- It builds only the targets the selectors need (`chain_test`, `plugin_test`, or
+  `hived cli_wallet get_dev_key`), all in one ninja run, in the build directory and
+  with the cmake arguments and compiler cache of the `build` step, then runs each
+  selector as one junit case named after it. Each case's output names the test cases
+  it ran.
+- A selector that matches nothing fails, naming it: a Boost filter Boost rejects
+  (exit 200, "no test cases matching filter"), a Python path that does not exist or
+  lies outside `tests/python/`, a test pytest cannot collect (exit 4 or 5), and any
+  selector that passes with no test case in its junit report. Python paths are
+  checked before anything is built.
+- A failing case fails the run (exit 1) and its output carries the failure.
+- `snapshots_tests` fails without the `plugin_test` suites before it (above); selected
+  alone it still runs, with a note in its log saying so.
+- Reports go to `test-results/targeted/<suite>/`, never to `test-results/<suite>/`,
+  so a targeted run cannot replace a suite's reports. The run ends with `targeted run
+  passed` or `FAILED` and says it is not a result of the suite or of any step. AIDEV
+  leaves pass-through runs (`aidev test run ... -- ...`) out of gate reuse, so the
+  quick, full and canary gates still run their own steps; run `aidev test affected`
+  once when the test is done.
+
+Without a selector every step runs as before. `.aidev/tests/run_checks_targeted_test.sh`
+tests the targeted mode with cmake, ninja, sccache, a Boost binary and test-tools faked.
+
+**Build directory.** Each `aidev test run` call gets a new container, and the build
+directory (`/home/hived/build`) is inside it, so through the wrapper every call
+configures and fetches each object it needs from the compiler cache; the saving is
+building one test binary instead of the build step's four targets, and running one
+case instead of whole steps. Called again inside one container, the script reuses the
+source mirror and build directory an earlier call made of the same checkout (it used
+to fall back to `./build`), so ninja rebuilds only what changed.
+
+**Time** (steem-9, 2027-01-01, warm compiler cache; each `aidev test run --slot quick
+--with-stack -- <selector>` a new container, the time the script's own, beside the step the
+test belongs to):
+
+| Selector | Build | Test | Whole run | The step(s) it replaces |
+|---|---|---|---|---|
+| `chain_test:basic_tests/parse_size_test` | 80 s (`chain_test`) | 0 s | 81 s | `build` + `chain-smoke` 15 s; `chain-tests` in `full` |
+| `plugin_test:json_rpc/basic_validation` | 73 s (`plugin_test`) | 0 s | 74 s | `build` + `plugin-api` 85 s; `plugin-tests` in `full` |
+| `tests/python/.../test_get_open_orders.py::test_get_open_orders_json_format` | 63 s (`hived cli_wallet get_dev_key`) | 8 s | 72 s | `wallet-patterns`, ~150 s warm (below) |
+| all three at once | 124 s | 9 s | 133 s | |
+
+The quick slot itself on the same host and day took 1010 s: `build` 920 s at a 100%
+cache hit rate, under a load average of 28-39 from other suites (warm and unloaded
+it took 76 s at 12 jobs, `project.yaml`), then `chain-smoke` 15 s and `plugin-api` 85 s at the same time. In
+one container (the script run twice with `docker run` on steem-9 against the site's
+WebDAV cache), a second call with nothing changed took 5 s (ninja has nothing to do);
+after a one-line change to `parse_size_test` it recompiled one unit, a cache miss, and
+took 202 s: that chain_test unit's compile and the link dominate, so a changed test
+costs about as much in a fresh container as in a reused one.
+
 ## Wallet pattern tests
 
 `tests/python/api_tests/python_patterns_tests/cli_wallet_tests` compares the

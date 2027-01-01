@@ -22,6 +22,7 @@ When you are running as an AIDEV workflow:
 - Don't open merge requests, monitor CI pipelines, switch branches, rebase or force-push; AIDEV integrates the result.
 - Don't pick up other issues. If you find an unrelated defect, describe it in your result instead of fixing it here.
 - Build and run the relevant unit tests yourself before finishing (see below); the gates repeat them.
+- While writing or fixing a test, run just that test with a selector (`aidev test run --slot quick --with-stack -- chain_test:<suite>/<case>`, `plugin_test:<suite>/<case>` or `tests/python/<path>::<test>`; `.aidev/README.md`, "Targeted runs"): it builds only what the test needs and runs nothing else. Run the affected steps once at the end (`aidev test affected`); a targeted run is not a slot result and no gate reuses it.
 
 On either path, a change that alters a state object (anything stored in `shared_memory.bin`) invalidates existing node state: say so in the commit message ("Invalidates chain state") so maintainers can label and tag it.
 
