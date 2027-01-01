@@ -67,11 +67,52 @@
 #
 # Each test unit runs under its own timeout (scripts/run_chain_tests_parallel.sh),
 # widened under AIDEV's adaptive timeouts; see .aidev/README.md.
+#
+# Targeted mode: any argument that is a test selector turns the run into one of
+# only the selected tests, the steps named beside them not run (AIDEV's
+# `aidev test run --slot <slot> -- <selector>` appends the selector to the
+# slot's steps):
+#
+#   .aidev/run-checks.sh <suite> [<step>...] <selector>...
+#
+#   chain_test:<run_test>, plugin_test:<run_test>
+#                     that Boost binary with --run_test=<run_test> (a suite, a
+#                     suite/case, or any Boost filter); a suite disabled by
+#                     default (p2p_protocol_tests, p2p_relay_tests) runs when named
+#   tests/python/<path>[::<test>]
+#                     that pytest file, directory or test, in the image's
+#                     test-tools environment, against a testnet hived, cli_wallet
+#                     and get_dev_key it builds (under tests/python/functional/p2p_load,
+#                     as p2p-load: -m "not testnet" and no hived)
+#
+# It builds only the targets the selectors need, in the build directory and
+# with the compiler cache the build step uses, then runs each selector as one
+# case. A selector that matches no test fails, naming it. Reports go to
+# test-results/targeted/<suite>/, never to the suite's own directory: a targeted
+# run is not a result of the suite or of any step.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-suite="${1:?usage: $0 <suite> <step>...}"; shift
-out="$PWD/test-results/$suite"
+suite="${1:?usage: $0 <suite> <step>... [<selector>...]}"; shift
+
+selector_kind() {  # ARG: boost, pytest, or nothing for a step
+    case "$1" in
+        chain_test:*|plugin_test:*) echo boost ;;
+        tests/python/*|*.py|*.py::*) echo pytest ;;
+    esac
+}
+
+selectors=()
+step_args=()
+for arg in "$@"; do
+    if [ -n "$(selector_kind "$arg")" ]; then selectors+=("$arg"); else step_args+=("$arg"); fi
+done
+set -- "${step_args[@]}"
+if [ "${#selectors[@]}" -gt 0 ]; then
+    out="$PWD/test-results/targeted/$suite"
+else
+    out="$PWD/test-results/$suite"
+fi
 rm -rf "$out"; mkdir -p "$out"
 cases="$out/cases.tsv"; : > "$cases"
 timings="$out/timings.tsv"; printf 'step\tseconds\texit\n' > "$timings"
@@ -131,21 +172,32 @@ link_gitdirs() {
 # $src mirrors the checkout entry by entry. Its `.git` points at a container-local
 # directory holding HEAD as a detached hash: CMake reads HEAD's ref straight from
 # the git directory (a worktree on a branch keeps its refs elsewhere) and joins
-# the `gitdir:` to the directory even when it is absolute.
+# the `gitdir:` to the directory even when it is absolute. A mirror an earlier
+# run in this container made of this checkout is brought up to date and reused,
+# so a later run builds incrementally in the same build directory.
 mirror_source() {
     local entry
-    mkdir "$src" || return 1
+    if [ -e "$src" ]; then
+        [ "$(readlink "$src/.aidev")" = "$PWD/.aidev" ] || return 1
+        for entry in "$src"/* "$src"/.[!.]*; do
+            [ -L "$entry" ] && [ ! -e "$entry" ] && rm -f "$entry"
+        done
+    else
+        mkdir "$src" || return 1
+    fi
     for entry in "$PWD"/* "$PWD"/.[!.]*; do
-        [ -e "$entry" ] && [ "${entry##*/}" != .git ] && ln -s "$entry" "$src/${entry##*/}"
+        [ -e "$entry" ] && [ "${entry##*/}" != .git ] && [ ! -L "$src/${entry##*/}" ] && ln -s "$entry" "$src/${entry##*/}"
     done
-    mkdir -p /home/hived/.source-git && git rev-parse HEAD > /home/hived/.source-git/HEAD || return 1
+    mkdir -p "$hived_home/.source-git" && git rev-parse HEAD > "$hived_home/.source-git/HEAD" || return 1
     echo "gitdir: ../.source-git" > "$src/.git"  # relative: fc's CMake joins it to the directory
 }
 
-src=/home/hived/source
-bld=/home/hived/build
-if ! { [ -w /home/hived ] && [ ! -e "$src" ] && mirror_source && link_gitdirs; }; then
-    echo "cannot use CI's paths under /home/hived (uid $(id -u)); building in $PWD/build" >&2
+# CI's home; HIVE_CHECKS_HOME moves it for .aidev/tests/run_checks_targeted_test.sh.
+hived_home="${HIVE_CHECKS_HOME:-/home/hived}"
+src="$hived_home/source"
+bld="$hived_home/build"
+if ! { [ -w "$hived_home" ] && mirror_source && link_gitdirs; }; then
+    echo "cannot use CI's paths under $hived_home (uid $(id -u)); building in $PWD/build" >&2
     src="$PWD"; bld="$PWD/build"
 fi
 # sccache 0.14+ (ci-base-image pypa_2_28-pg18-6 on); an older one ignores it. The
@@ -176,7 +228,7 @@ record() {
 
 step() {
     local name="$1"; shift
-    local log="$out/$name.log" t0=$SECONDS rc=0 took
+    local log="$out/${name//[^A-Za-z0-9_.-]/_}.log" t0=$SECONDS rc=0 took
     echo "== $name" >&2
     "$@" > "$log" 2>&1 < /dev/null || rc=$?
     took=$((SECONDS - t0))
@@ -629,6 +681,163 @@ concurrently() {  # STEP...: sharing $test_jobs, a step's share handed on when i
     [ "$ran" -eq 1 ] || return "$step_skipped"
     return "$rc"
 }
+
+# --- targeted mode -------------------------------------------------------------
+
+# The build step's configuration and compiler cache, building only TARGET...
+targeted_build() (  # TARGET...; a subshell, as build's
+    sccache_backend
+    configure ON || return 1
+    local rc=0
+    sccache --zero-stats > /dev/null 2>&1 || true
+    build_ninja "$@" || rc=$?
+    sccache_hits
+    return "$rc"
+)
+
+no_match() {  # SELECTOR WHY
+    echo "selector $1 matches no test: $2"
+    return 1
+}
+
+# The cases a selector ran, from its junit report, named in its log (which
+# targeted() repeats in the run's output); a passing selector that ran none
+# fails, so a targeted run never passes with nothing run.
+ran_cases() {  # SELECTOR JUNIT RC
+    local n
+    n="$(python3 - "$@" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+selector, junit = sys.argv[1:3]
+try:
+    cases = [c for c in ET.parse(junit).iter("testcase") if c.find("skipped") is None]
+except (OSError, ET.ParseError):
+    cases = []
+names = [f'{c.get("classname", "")}/{c.get("name", "")}'.strip("/") for c in cases]
+more = f", ... ({len(names) - 20} more)" if len(names) > 20 else ""
+print(f"== {selector}: ran {len(names)} test case(s){': ' if names else ''}{', '.join(names[:20])}{more}", file=sys.stderr)
+print(len(names))
+PY
+)"
+    [ "$3" -ne 0 ] || [ "$n" != 0 ] || no_match "$1" "it ran no test case"
+}
+
+# Boost exits 200 ("Test setup error") when --run_test matches no test unit.
+targeted_boost() {  # SELECTOR
+    local sel="$1" binary="${1%%:*}" filter="${1#*:}" exe tmp rc=0 xml
+    [ -n "$filter" ] || no_match "$sel" "no --run_test filter after '$binary:'" || return 1
+    exe="$(bin "$binary")"
+    [ -n "$exe" ] || { echo "no built $binary under $bld/tests"; return 1; }
+    [[ "$binary" != plugin_test || "$filter" != *snapshots_tests* ]] \
+        || echo "note: snapshots_tests fails without the plugin_test suites that run before it (plugin-api runs them together), so run alone it may fail whatever the change"
+    xml="$out/${sel//[^A-Za-z0-9_.-]/_}.xml"
+    tmp="$(mktemp -d -t targeted.XXXXXX)" || return 1
+    echo "running: $exe --run_test=$filter"
+    HIVE_TEMPDIR="$tmp" "$exe" "--run_test=$filter" "--logger=HRF,test_suite,stdout:JUNIT,error,$xml" \
+        --report_level=short 2>&1 | tee "$tmp.out" || rc=$?
+    rm -rf "$tmp"
+    if [ "$rc" -eq 200 ] || grep -q 'no test cases matching filter' "$tmp.out"; then
+        rm -f "$tmp.out"
+        no_match "$sel" "$binary --run_test=$filter selects no test case (Boost exit $rc)"
+        return 1
+    fi
+    rm -f "$tmp.out"
+    ran_cases "$sel" "$xml" "$rc" || return 1
+    return "$rc"
+}
+
+# As wallet-patterns runs its tests: from a copy of what pytest reads of
+# tests/python (the selected file's top two directories and the __init__.py,
+# conftest.py and pytest.ini above them), in the image's test-tools environment.
+targeted_pytest() {  # SELECTOR
+    local sel="$1" work="$out.work" rc=0
+    rm -rf "$work"
+    targeted_pytest_in "$sel" "$work" || rc=$?
+    [ "$rc" -eq 0 ] || keep_failed_node_logs "$out/${sel//[^A-Za-z0-9_.-]/_}.xml" "$work" \
+        "$out/${sel//[^A-Za-z0-9_.-]/_}-nodes"
+    rm -rf "$work"
+    return "$rc"
+}
+
+targeted_pytest_in() (  # SELECTOR WORK; a subshell: it moves into the copy
+    local sel="$1" work="$2" py="${HIVE_TEST_TOOLS_VENV:-/opt/test-tools-venv}/bin/python3"
+    local path="${1%%::*}" tools="$PWD/tests/python/hive-local-tools" rel top f missing marker=() programs=()
+    rel="${path#tests/python/}"
+    top="tests/python/${rel%%/*}"
+    [[ "$rel" == */*/* ]] && top="$top/$(cut -d/ -f2 <<< "$rel")"
+    export PYTHONDONTWRITEBYTECODE=1
+    if ! missing="$("$py" -c 'import test_tools, pytest, xdist, pytest_timeout' 2>&1)"; then
+        echo "$missing"
+        echo "test_tools_unavailable: $py cannot import test-tools and its pytest plugins (.aidev/runtime/Dockerfile), so $sel cannot run"
+        return 1
+    fi
+    mkdir -p "$work" || return 1
+    for f in tests/python/{__init__.py,conftest.py,pytest.ini} "tests/python/${rel%%/*}"/{__init__.py,conftest.py}; do
+        [ ! -f "$f" ] || cp --parents "$f" "$work/" || return 1
+    done
+    cp -r --parents "$top" "$work/" || return 1
+    if [[ "$path/" == tests/python/functional/p2p_load/* ]]; then
+        marker=(-m "not testnet")
+    else
+        programs=(HIVED_PATH="$bld/programs/hived/hived" CLI_WALLET_PATH="$bld/programs/cli_wallet/cli_wallet"
+            GET_DEV_KEY_PATH="$bld/programs/util/get_dev_key")
+    fi
+    cd "$work/tests/python" || return 1
+    env "${programs[@]}" TEST_TOOLS_NODE_DEFAULT_WAIT_FOR_LIVE_TIMEOUT=60 \
+        PYTHONPATH="$tools:$tools/tests_api${PYTHONPATH:+:$PYTHONPATH}" \
+        timeout 720 "$py" -m pytest -p no:cacheprovider -v --timeout=600 -n "$test_jobs" "${marker[@]}" \
+        --junitxml="$out/${sel//[^A-Za-z0-9_.-]/_}.xml" "${sel#tests/python/}" || rc=$?
+    case "$rc" in
+        4) no_match "$sel" "pytest cannot collect it (exit 4)" ;;
+        5) no_match "$sel" "pytest collected no test (exit 5)${marker[*]:+, under ${marker[*]}}" ;;
+        *) ran_cases "$sel" "$out/${sel//[^A-Za-z0-9_.-]/_}.xml" "$rc" || return 1
+           return "$rc" ;;
+    esac
+)
+
+# Checks every selector before building anything, builds what they need, runs
+# each as a case. Exits 0 only when every selector ran a test and passed.
+targeted() {
+    local sel targets=() rc=0 t
+    echo "== targeted run: ${selectors[*]}" >&2
+    [ "$#" -eq 0 ] || echo "== not running the steps given beside the selectors: $*" >&2
+    for sel in "${selectors[@]}"; do
+        case "$(selector_kind "$sel")" in
+            boost) targets+=("${sel%%:*}") ;;
+            pytest)
+                if [[ "$sel" != tests/python/?* ]]; then
+                    echo "selector $sel matches no test: a Python selector is a path under tests/python/" >&2; rc=1
+                elif [ ! -e "${sel%%::*}" ]; then
+                    echo "selector $sel matches no test: there is no ${sel%%::*}" >&2; rc=1
+                elif [[ "${sel%%::*}/" != tests/python/functional/p2p_load/* ]]; then
+                    targets+=(hived cli_wallet get_dev_key)
+                fi ;;
+        esac
+    done
+    [ "$rc" -eq 0 ] || return 1
+    read -ra targets <<< "$(printf '%s\n' "${targets[@]}" | awk 'NF && !seen[$0]++' | tr '\n' ' ')"
+    if [ "${#targets[@]}" -gt 0 ]; then
+        step build targeted_build "${targets[@]}" || { echo "== the build failed, so no selector ran" >&2; return 1; }
+    fi
+    for sel in "${selectors[@]}"; do
+        t=targeted_pytest; [ "$(selector_kind "$sel")" = boost ] && t=targeted_boost
+        step "$sel" "$t" "$sel" || rc=1
+        grep -F "== $sel: ran " "$out/${sel//[^A-Za-z0-9_.-]/_}.log" >&2
+    done
+    return "$rc"
+}
+
+if [ "${#selectors[@]}" -gt 0 ]; then
+    targeted "$@"; status=$?
+    printf 'total\t%s\t%s\n' "$SECONDS" "$status" >> "$timings"
+    echo "== wall time per case (seconds):" >&2
+    cat "$timings" >&2
+    [ "$(wc -l < "$sccache_hits_record")" -le 1 ] || { echo "== compiler cache hits:"; cat "$sccache_hits_record"; } >&2
+    [ ! -s "$cases" ] || python3 .aidev/junit_cases.py "$out/junit.xml" "targeted-$suite" "$cases"
+    echo "== targeted run $( [ "$status" -eq 0 ] && echo passed || echo FAILED ) (reports in $out): it is not a result of suite $suite or of any step; the slot's gates run its steps" >&2
+    exit "$status"
+fi
 
 for group in "$@"; do
     IFS=, read -ra group_steps <<< "$group"
